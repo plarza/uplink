@@ -414,7 +414,7 @@ fn table(mut k: kit.Kit, b: gfx.Box, top: f32, rows: [(str, str)]) -> f32 needs 
     y
 }
 /// The other thing a button may say in the same place.
-priv fn other(s: str) -> str { match s { "Call" => "Cancel call", "Set picture" => "Change picture", "Join" => "Joined", _ => "" } }
+priv fn other(s: str) -> str { match s { "Call" => "Cancel", "Set picture" => "Change picture", "Join" => "Joined", _ => "" } }
 /// Buttons side by side, going to another row when there is no room. One that can say two things is as wide as the longer,
 /// and one with nothing to do is grey in its place.
 fn deeds(mut k: kit.Kit, b: gfx.Box, mut y: f32, list: [(str, str, act.Cmd)]) needs { mac.Sys } {
@@ -422,14 +422,14 @@ fn deeds(mut k: kit.Kit, b: gfx.Box, mut y: f32, list: [(str, str, act.Cmd)]) ne
     let start = x
     for n in 0..list.len() {
         let (icon, words, cmd) = list[n].clone()
-        let w = std.f32.round(std.f32.max(k.l.width(words, kit.BASE), k.l.width(other(words), kit.BASE)) + 44.0)
+        let w = std.f32.round(std.f32.max(k.l.width(words, kit.BASE), k.l.width(other(words), kit.BASE)) + 36.0)
         let on = !(cmd is .None)
-        if x > start && x + w > b.right() - 8.0 { x = start; y += 34.0 }
+        if x > start && x + w > b.right() - 4.0 { x = start; y += 34.0 }
         let r = gfx.box(x, y, w, 28.0)
         if k.push("deed $n", r, "", on, false) { k.chosen = .Some(cmd) }
-        k.icon_in(icon, gfx.box(r.x + 9.0, r.y + 5.5, 17.0, 17.0), if on { 1.0 } else { 0.4 })
-        let _ = k.mid(words, r.x + 32.0, r.y + 14.0, kit.BASE, if on { kit.TEXT } else { gfx.ink(0x838383) })
-        x += w + 7.0
+        k.icon_in(icon, gfx.box(r.x + 7.0, r.y + 5.5, 17.0, 17.0), if on { 1.0 } else { 0.4 })
+        let _ = k.mid(words, r.x + 28.0, r.y + 14.0, kit.BASE, if on { kit.TEXT } else { gfx.ink(0x838383) })
+        x += w + 6.0
     }
     y += 34.0
 }
@@ -479,7 +479,7 @@ fn info_view(mut k: kit.Kit, mut a: App, b: gfx.Box) needs { mac.Sys } {
             let _ = k.mid("${v.to_u32()}%", bar.right() + 14.0, y + 10.0, kit.BASE, SOFT)
             y += 34.0
             let list: Vec<(str, str, act.Cmd)> = []
-            if a.conns[at].ringing.contains(id) { list.push(("phone_down", "Cancel call", .HangUp)) } else { list.push(("phone", "Call", .Call { client: id })) }
+            if a.conns[at].ringing.contains(id) { list.push(("phone_down", "Cancel", .HangUp)) } else { list.push(("phone", "Call", .Call { client: id })) }
             list.push(("bubble", "Message", .Chat { client: id }))
             list.push(("poke", "Poke", .Poke { client: id }))
             deeds(mut k, b, mut y, list)

@@ -5,6 +5,7 @@
 - Shorter, plainer text throughout the app
 - Fixed text that overlapped or ran past the edge of a window
 - One Watch button instead of two
+- Call, Message and Poke share one row
 - Icon-only toolbar
 - Announcements no longer queue up. A new one cuts off the last
 - Fixed the name covering the window buttons on a popped-out stream, and removed its extra buttons
