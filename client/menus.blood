@@ -55,7 +55,7 @@ pub fn build(a: uplink.App, n: u64) -> Vec<kit.Item> {
             (!live, kit.item("Nothing to show until you join a server", "", "", .None).when(false)),
         ])
         3 => [kit.item("You...", "Alt+P", "", .Settings { page: 0 }), kit.item("Microphone...", "", "mic_s", .Settings { page: 1 }), kit.item("Sound...", "", "speaker_s", .Settings { page: 2 }), kit.item("Shortcuts...", "", "", .Settings { page: 3 })]
-        _ => [kit.item("What Everything Means", "", "guide", .Guide), kit.item("About Uplink", "", "logo", .About)]
+        _ => [kit.item("What Everything Means", "", "guide", .Guide), kit.item(if a.newer.is_empty() { "Check for Updates..." } else { "Restart into Uplink ${a.newer}" }, "", "update", if a.newer.is_empty() { .Update } else { .Restart }), kit.item("About Uplink", "", "logo", .About)]
     }
 }
 

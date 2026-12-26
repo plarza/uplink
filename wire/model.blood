@@ -1,6 +1,9 @@
 /// What a server is made of, and every message about it.
 namespace wire
 
+/// This release of the app and the server.
+pub const RELEASE: str = "0.3.0"
+/// The protocol they speak.
 pub const VERSION: u32 = 2
 pub const PORT: u16 = 9987
 

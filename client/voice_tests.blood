@@ -74,3 +74,13 @@ test "a link to a file says the same thing when read back" {
     assert rich.read_file_link(rich.file_link(7, 20000000, "holiday [1] 100%5D.bin")) == .Some((7u32, 20000000u64, "holiday [1] 100%5D.bin"))
     assert rich.read_file_link("uplink-file:7/1/../../etc") == .None
 }
+
+test "the sound the app opens with begins at once" {
+    provide { Opus, std.sys.Host } {
+        let file = std.sys.Fs.read("client/res/sounds.z")?
+        let .Some(x) = sound(file, "startup") else { assert false; return }
+        let first = x.find_index({ v => std.f32.abs(v) > 0.05 }) ?? x.len()
+        // Two samples a frame: within five milliseconds.
+        assert x.len() > 200000 && first < 480
+    }
+}

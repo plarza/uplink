@@ -83,11 +83,10 @@ pub fn App.dial(mut a: App, i: u64) {
     let c = a.conns[i].mark.clone()
     a.conns[i].stage = .Trying
     a.note(i, "Connecting to [b]${rich.quote(c.address)}[/b]")
-    let hello = wire.Hello { nick: a.set.nick.clone(), code: c.code.clone(), token: a.conns[i].token.clone(), channel: a.conns[i].back.clone(), app: VERSION, platform: "macOS", country: a.country.clone(), status: a.status() }
+    let hello = wire.Hello { nick: a.set.nick.clone(), code: c.code.clone(), token: a.conns[i].token.clone(), channel: a.conns[i].back.clone(), app: wire.RELEASE, platform: "macOS", country: a.country.clone(), status: a.status() }
     // The address at home comes first: a home router rarely lets its own public address be used from inside.
     a.orders.push(.Open { conn: a.conns[i].id, places: [c.lan.clone(), c.address.clone()], key: c.key.clone(), secret: a.set.secret.clone(), hello })
 }
-pub const VERSION: str = "0.2.0"
 pub fn App.status(a: App) -> wire.Status { wire.Status { mic_muted: a.mic_muted, sound_muted: a.sound_muted, no_mic: !a.no_mic.is_empty(), away: a.away, recording: a.recording } }
 fn App.tell_status(mut a: App) { if a.live() { let status = a.status(); a.up(.Now { status }) }; a.gate() }
 pub fn App.gate(mut a: App) { a.sounds.push(.Gate { muted: a.mic_muted || a.held.contains(Deed.PushToMute), held: a.held.contains(Deed.PushToTalk), deaf: a.sound_muted }) }
@@ -109,7 +108,7 @@ fn App.lose(mut a: App, i: u64) {
     a.conns[i].viewers.clear()
     a.conns[i].ringing.clear()
     a.conns[i].rung.clear()
-    a.conns[i].health = .None
+    a.pings.clear()
     a.conns[i].before_call = 0
     if a.recording { a.recording = false; a.sounds.push(.StopRecord) }
     a.showing.clear()
@@ -359,7 +358,7 @@ fn App.heard(mut a: App, i: u64, move down: wire.Down) {
             for n in 0..a.conns[i].jobs.len() { if a.conns[i].jobs[n].id == job { a.conns[i].jobs[n].over = true; a.conns[i].jobs[n].why = why.clone(); let name = a.conns[i].jobs[n].name.clone(); a.write(i, "wrong", "${bold(name)}: ${rich.quote(why)}", WRONG) } }
             a.sound("filetransfer_failed")
         }
-        .Health { client, health } => a.conns[i].health = .Some((client, health))
+        .Health { client, health } => { a.pings.retain { p => p.0 != client }; a.pings.push((client, health)); if a.pings.len() > 64 { a.pings.drop_front(32) } }
     }
 }
 fn a_role(r: wire.Role) -> str { match r { .Admin => "an [b]admin[/b]", .Member => "a [b]member[/b]", .Guest => "a [b]guest[/b]" } }
@@ -425,6 +424,8 @@ pub fn App.act(mut a: App, c: act.Cmd) {
         .People => if a.live() { a.up(.People); let s = sheet(.People, "People"); s.n = [0]; a.open(move s) }
         .EditServer => if a.live() { let v = a.conns[at].server.clone(); let s = sheet(.ServerEdit, "Server Settings"); s.s = [v.name, v.welcome, "${v.max}"]; s.b = [v.guests]; a.open(move s) }
         .Quit => a.jobs.push(.Quit)
+        .Restart => { a.restart = true; a.jobs.push(.Quit) }
+        .Update => a.checks.push(.Check)
         .MicMute => { a.mic_muted = !a.mic_muted; a.sound(if a.mic_muted { "mic_muted" } else { "mic_activated" }); a.tell_status() }
         .SoundMute => { if !a.sound_muted { a.sound("sound_muted") }; a.sound_muted = !a.sound_muted; if !a.sound_muted { a.sound("sound_resumed") }; a.tell_status() }
         .Away => { a.away = !a.away; a.sound(if a.away { "away_activated" } else { "away_deactivated" }); a.tell_status() }
@@ -440,7 +441,7 @@ pub fn App.act(mut a: App, c: act.Cmd) {
         .Watch { client, kind } => if a.live() {
             let id = a.conns[at].id
             if a.conns[at].watching.contains((client, kind)) { a.unwatch(at, client, kind); if client == a.conns[at].you { a.shows.push(.Preview { kind, on: false }) } else { a.up(.Watch { client, kind, on: false }) } }
-            else { a.conns[at].watching.push((client, kind)); if client == a.conns[at].you { a.shows.push(.Preview { kind, on: true }) } else { a.shows.push(.Watch { conn: id, who: client, kind, on: true }); a.up(.Watch { client, kind, on: true }) }; if kind == .Screen { a.apart = true } }
+            else { a.conns[at].watching.push((client, kind)); if client == a.conns[at].you { a.shows.push(.Preview { kind, on: true }) } else { a.shows.push(.Watch { conn: id, who: client, kind, on: true }); a.up(.Watch { client, kind, on: true }) } }
         }
         .Theatre => a.apart = !a.apart
         .Call { client } => if a.live() && !a.conns[at].ringing.contains(client) { a.conns[at].ringing.push(client); a.up(.Call { client }); a.ringer() }

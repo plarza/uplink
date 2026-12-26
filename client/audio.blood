@@ -371,8 +371,10 @@ pub fn run(l: Lines, mic: std.sync.Shared<Ring>, ears: std.sync.Shared<Ring>, so
         let busy = live || !clips.is_empty() || !speakers.is_empty() || ringing
         if busy { idle_from = now }
         // Muted for a while, the microphone itself is let go of. Not at once: opening it again takes a moment.
+        // Opening the microphone starts the speakers over, so the sound the app opens with is let finish first.
+        let opening = clips.view_of().any({ c => c.name == "startup" })
         let resting = muted && !testing && wire.since(now, muted_at) >= 16000 * MS
-        let want: u64 = if live && !resting { 2 } else if busy || wire.since(now, idle_from) < 2000 * MS { 1 } else { 0 }
+        let want: u64 = if live && !resting && !opening { 2 } else if busy || wire.since(now, idle_from) < 2000 * MS { 1 } else { 0 }
         if wire.since(now, looked) > 1000 * MS {
             looked = now
             // A headset plugged in or taken away, when the system's choice is followed.

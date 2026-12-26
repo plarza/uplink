@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 key=JH8H9T3AN9; issuer=570b1823-77bf-407c-b0a6-8b4c726f5741
 p8="$HOME/.appstoreconnect/private_keys/AuthKey_$key.p8"
 version=$(cat VERSION); out=dist/release
-grep -q "\"$version\"" client/logic.blood || { echo "client/logic.blood has another version than VERSION" >&2; exit 1; }
+grep -q "RELEASE: str = \"$version\"" wire/model.blood || { echo "wire/model.blood has another version than VERSION" >&2; exit 1; }
 ./build.sh server
 rm -rf "$out"; mkdir -p "$out/Uplink.xcarchive/Products/Applications"
 ditto dist/Uplink.app "$out/Uplink.xcarchive/Products/Applications/Uplink.app"
@@ -31,20 +31,26 @@ cat > "$out/export.plist" <<'P'
 P
 xcodebuild -exportArchive -archivePath "$out/Uplink.xcarchive" -exportOptionsPlist "$out/export.plist" -exportPath "$out" -allowProvisioningUpdates > "$out/export.log" 2>&1 || { grep -E "error|EXPORT" "$out/export.log" >&2; exit 1; }
 codesign --verify --deep --strict "$out/Uplink.app"
+notarise() {
+  xcrun notarytool submit "$1" --key "$p8" --key-id "$key" --issuer "$issuer" --wait | tee "$out/notary.log" | grep -E "^  id|status" | tail -1
+  grep -q "status: Accepted" "$out/notary.log"
+}
+# The app is vouched for by itself, so that it opens without a connection, and then the image it comes in.
 ditto -c -k --keepParent "$out/Uplink.app" "$out/notarise.zip"
-xcrun notarytool submit "$out/notarise.zip" --key "$p8" --key-id "$key" --issuer "$issuer" --wait | tee "$out/notary.log"
-grep -q "status: Accepted" "$out/notary.log"
-xcrun stapler staple "$out/Uplink.app"
-ditto -c -k --keepParent "$out/Uplink.app" "$out/Uplink.zip"
+notarise "$out/notarise.zip"
+xcrun stapler staple -q "$out/Uplink.app"
+uv run -q --with dmgbuild --with pillow art/dmg.py "$out/Uplink.app" "$out/Uplink.dmg"
+notarise "$out/Uplink.dmg"
+xcrun stapler staple -q "$out/Uplink.dmg"
+# What the app reads to learn of a newer version (client/update.blood).
+printf '{\n  "version": "%s",\n  "url": "https://github.com/plarza/uplink/releases/download/v%s/Uplink.dmg",\n  "size": %s,\n  "sha256": "%s"\n}\n' "$version" "$version" "$(stat -f %z "$out/Uplink.dmg")" "$(shasum -a 256 "$out/Uplink.dmg" | cut -d' ' -f1)" > "$out/update.json"
 cp dist/uplinkd-linux-x86_64 dist/uplinkd-linux-arm64 "$out/"
-# `app` adds the app to a release whose servers are out already.
-if [ "${1:-}" = app ]; then gh release upload "v$version" -R plarza/uplink --clobber "$out/Uplink.zip"; exit; fi
 [ "${1:-}" = publish ] || { echo "ready in $out; run with publish to release it"; exit 0; }
 # What NixOS fetches, by its hash.
 hash() { shasum -a 256 "$out/$1" | cut -d' ' -f1; }
 printf '{\n  "version": "%s",\n  "uplinkd-linux-x86_64": "%s",\n  "uplinkd-linux-arm64": "%s"\n}\n' "$version" "$(hash uplinkd-linux-x86_64)" "$(hash uplinkd-linux-arm64)" > server/release.json
 git add server/release.json && git commit -qm "chore: release $version"
 git push -q github main
-gh release create "v$version" -R plarza/uplink --title "Uplink $version" --notes-file docs/release.md "$out/Uplink.zip" "$out/uplinkd-linux-x86_64" "$out/uplinkd-linux-arm64"
+gh release create "v$version" -R plarza/uplink --title "Uplink $version" --notes-file docs/release.md "$out/Uplink.dmg" "$out/update.json" "$out/uplinkd-linux-x86_64" "$out/uplinkd-linux-arm64"
 # Last, because pushing here is what updates the servers.
 git push -q origin main

@@ -1,0 +1,11 @@
+namespace update
+
+test "versions go up by their numbers, not their letters" {
+    assert later("0.3.0", "0.2.9") && later("0.10.0", "0.9.1") && later("1.0", "0.99.99") && later("0.3.0.1", "0.3.0")
+    assert !later("0.3.0", "0.3.0") && !later("0.3", "0.3.0") && !later("0.2.9", "0.3.0") && !later("", "0.1.0")
+}
+test "only an app that is where it stays is replaced" {
+    assert home("/Applications/Uplink.app/Contents/Resources") == "/Applications/Uplink.app"
+    assert home("/Volumes/Uplink/Uplink.app/Contents/Resources").is_empty() && home("client/res").is_empty()
+    assert home("/private/var/folders/x/AppTranslocation/1/d/Uplink.app/Contents/Resources").is_empty()
+}

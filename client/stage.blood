@@ -27,6 +27,7 @@ pub enum Ev {
     Net { conn: u32, news: net.News }
     Sound { news: audio.News }
     Video { news: video.News }
+    Update { news: update.News }
 }
 
 /// A row of the menu bar: how deep it is, its words, its key, a number to answer with, and whether it can be chosen.

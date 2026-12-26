@@ -110,7 +110,7 @@ priv fn run(a: Args) -> Option<str> needs { std.sys.Fs, std.sys.Stdio, std.sys.R
         fresh(secret, random_hex(16), if !a.name.is_empty() { a.name } else if host.is_empty() { "Uplink" } else { host }, (std.sys.Clock.wall().ns / 1000000000).to_u64())
     }
     if !a.address.is_empty() { saved.address = if a.address.contains(":") { a.address.clone() } else { "${a.address}:${a.port}" } }
-    saved.server.version = "0.2.0"
+    saved.server.version = wire.RELEASE
     saved.server.platform = if std.os.target() is .Linux { "Linux" } else { "macOS" }
     saved.server.started = (std.sys.Clock.wall().ns / 1000000000).to_u64()
     let core = Core.new(a.dir, move saved) catch { wire.Bad { why } => return .Some(why) }

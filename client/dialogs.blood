@@ -84,9 +84,10 @@ pub fn dialog(mut k: kit.Kit, mut a: App, mut s: Sheet) needs { mac.Sys } {
             if r > 0 { s.done = true }
         }
         .Confirm => {
-            k.icon_in("warning", gfx.box(x, y + 4.0, 28.0, 28.0), 1.0)
+            k.icon_in(if s.cmd is .None { "update" } else { "warning" }, gfx.box(x, y + 4.0, 28.0, 28.0), 1.0)
             let _ = words(mut k, s.s[0], x + 42.0, y + 12.0, w - 44.0)
-            let r = done_buttons(mut k, b, s.s[1], true)
+            // Something told rather than asked has only the one button.
+            let r = if s.cmd is .None { if close_button(mut k, b) { 2 } else { 0 } } else { done_buttons(mut k, b, s.s[1], true) }
             if r == 1 { a.answer(s) }
             if r > 0 { s.done = true }
         }
@@ -116,7 +117,7 @@ pub fn dialog(mut k: kit.Kit, mut a: App, mut s: Sheet) needs { mac.Sys } {
         }
         .About => {
             k.icon_in("logo_big", gfx.box(b.x + b.w / 2.0 - 40.0, y + 6.0, 80.0, 80.0), 1.0)
-            let lines = ["Uplink $VERSION", "Voice, calls and screens on your own server", "", "Encrypted between you and the server"]
+            let lines = ["Uplink ${wire.RELEASE}", "Voice, calls and screens on your own server", "", "Encrypted between you and the server"]
             for n in 0..lines.len() { let ty = if n == 0 { gfx.Type { face: .Bold, size: 18.0 } } else { kit.BASE }; let lw = k.l.width(lines[n], ty); let _ = k.mid(lines[n], b.x + (b.w - lw) / 2.0, y + 108.0 + n.to_f32() * 21.0, ty, if n > 1 { SOFT } else { kit.TEXT }) }
             if close_button(mut k, b) { s.done = true }
         }
@@ -202,14 +203,14 @@ pub fn dialog(mut k: kit.Kit, mut a: App, mut s: Sheet) needs { mac.Sys } {
                 let ry = b.bottom() - 82.0
                 if s.n[0] < rows.len() {
                     let e = a.conns[i].people[s.n[0]].clone()
-                    if e.uid != me && !e.banned { if k.button("write", gfx.box(x, ry, 100.0, 28.0), "Message", true) { a.act(.Write { uid: e.uid.clone(), nick: e.nick.clone() }); s.done = true } }
+                    if !e.banned { if k.button("write", gfx.box(x, ry, 100.0, 28.0), "Message", e.uid != me) { a.act(.Write { uid: e.uid.clone(), nick: e.nick.clone() }); s.done = true } }
                     if boss {
                         if e.banned { if k.button("unban", gfx.box(x, ry, 100.0, 28.0), "Unban", true) { a.act(.Unban { uid: e.uid.clone() }) } } else {
                             let z = e.role.rank().to_u64()
-                            let rx = if e.uid == me { x } else { x + 118.0 }
+                            let rx = x + 118.0
                             tag(mut k, "Role", rx, ry + 14.0)
                             if k.combo("role", gfx.box(rx + 38.0, ry + 1.0, 130.0, 26.0), ["Guest", "Member", "Admin"], mut z, true) { a.act(.SetRole { uid: e.uid.clone(), role: [wire.Role.Guest, wire.Role.Member, wire.Role.Admin][z] }) }
-                            if e.uid != me { if k.button("ban", gfx.box(b.right() - 110.0, ry, 94.0, 28.0), "Ban...", true) { a.act(.Ban { uid: e.uid.clone(), nick: e.nick.clone() }) } }
+                            { if k.button("ban", gfx.box(b.right() - 110.0, ry, 94.0, 28.0), "Ban...", e.uid != me) { a.act(.Ban { uid: e.uid.clone(), nick: e.nick.clone() }) } }
                         }
                     }
                 }
@@ -291,10 +292,12 @@ fn settings(mut k: kit.Kit, mut a: App, mut s: Sheet, b: gfx.Box) needs { mac.Sy
             let _ = k.mid("When Uplink opens", px, py + 98.0, kit.BOLD, kit.TEXT)
             let v = a.set.rejoin
             if k.check("rejoin", px, py + 114.0, "Go back to the server you were on", mut v, true) { a.set.rejoin = v; a.save = true }
-            let _ = k.mid("Tell me", px, py + 164.0, kit.BOLD, kit.TEXT)
+            let up = a.set.updates
+            if k.check("updates", px, py + 141.0, "Get new versions by itself, from GitHub", mut up, true) { a.set.updates = up; a.save = true; a.checks.push(.Auto { on: up }) }
+            let _ = k.mid("Tell me", px, py + 191.0, kit.BOLD, kit.TEXT)
             for (n, name) in [(0u64, "In Activity, when people come, go and change channel"), (1, "In the Dock, when I miss a message, a poke or a call"), (2, "How many I missed, on the Dock icon")] {
                 let q = match n { 0 => a.set.joins, 1 => a.set.notify, _ => a.set.dock_badge }
-                if k.check("tell $n", px, py + 180.0 + n.to_f32() * 27.0, name, mut q, true) { match n { 0 => a.set.joins = q, 1 => a.set.notify = q, _ => a.set.dock_badge = q }; a.save = true }
+                if k.check("tell $n", px, py + 207.0 + n.to_f32() * 27.0, name, mut q, true) { match n { 0 => a.set.joins = q, 1 => a.set.notify = q, _ => a.set.dock_badge = q }; a.save = true }
             }
         }
         1 => {

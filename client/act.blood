@@ -5,7 +5,7 @@ namespace act
     None
     Pick { row: u64 }
     // Servers
-    Connect, OpenMark { row: u64 }, Forget { row: u64 }, Disconnect, Invite, NewCode, People, EditServer, Quit
+    Connect, OpenMark { row: u64 }, Forget { row: u64 }, Disconnect, Invite, NewCode, People, EditServer, Quit, Restart, Update
     // Oneself
     MicMute, SoundMute, Away, Nick, SetPicture, DropPicture, UseMic { id: str }, UseEars { id: str }, Record
     // Pictures and calls

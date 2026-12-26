@@ -11,7 +11,7 @@ pub fn scene() -> App {
     c.you = 1
     c.ping = 12
     c.channels = [wire.Channel { id: 1, room: wire.Room { name: "Lobby", default: true } }, wire.Channel { id: 2, room: wire.Room { name: "Away", silent: true } }]
-    for (id, nick, country) in [(1u16, "Aiden", "AU"), (2, "Magistar", "NL")] { c.clients.push(wire.Client { id, uid: "uid$id", nick: nick.clone(), channel: 1, role: .Admin, status: wire.Status {}, version: VERSION, platform: "macOS", country: country.clone(), address: "203.0.113.$id", since: unix - 1331, avatar: 0, showing: if id == 2 { [wire.Showing { kind: .Screen, w: 2560, h: 1440, fps: 60, sound: true }] } else { [] } }) }
+    for (id, nick, country) in [(1u16, "Aiden", "AU"), (2, "Magistar", "NL")] { c.clients.push(wire.Client { id, uid: "uid$id", nick: nick.clone(), channel: 1, role: .Admin, status: wire.Status {}, version: wire.RELEASE, platform: "macOS", country: country.clone(), address: "203.0.113.$id", since: unix - 1331, avatar: 0, showing: if id == 2 { [wire.Showing { kind: .Screen, w: 2560, h: 1440, fps: 60, sound: true }] } else { [] } }) }
     c.channels = [c.channels[0].clone(), wire.Channel { id: 3, room: wire.Room { name: "Gaming" } }, wire.Channel { id: 4, room: wire.Room { name: "Music", music: true } }, c.channels[1].clone()]
     c.talking = [2]
     c.pick = .Client { id: 2 }

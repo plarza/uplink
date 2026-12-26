@@ -17,6 +17,9 @@ pub struct Lines {
     pub home: str
     pub open: str
     pub user: str
+    pub checks: std.sync.Sink<update.Order>
+    /// The app on disk, when it can be replaced.
+    pub app: str
 }
 
 /// A window on screen.
@@ -39,21 +42,25 @@ pub fn save_settings(dir: str, s: Settings) needs { std.sys.Fs } {
     let ok = try { std.sys.Fs.write("$dir/settings.json.new", std.bytes.of_str(pretty))?; std.sys.Fs.rename("$dir/settings.json.new", "$dir/settings.json")?; true } catch { _ => false }
 }
 
-pub fn ui(l: Lines) needs { mac.Sys, mac.Kit, mac.Low, stage.Notes, video.Cap, photo.Img, audio.Core, net.Wake, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.Unsafe } {
+pub fn ui(l: Lines) needs { std.sys.Process, mac.Sys, mac.Kit, mac.Low, stage.Notes, video.Cap, photo.Img, audio.Core, net.Wake, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.Unsafe } {
     let _ = audio.Core.hurry(0x21, 0)
+    // The sound first: the speakers take a moment, and it should come with the window rather than after it.
+    let a = App.new(load_settings(l.home, l.user))
+    a.setup()
+    a.save = false
+    a.sound("startup")
+    for o in std.mem.replace(mut a.sounds, []) { let _ = l.audio.try_send(o.clone()) }
+    let _ = mac.Low.signal(l.audio_bell)
+    let _ = l.checks.try_send(.Auto { on: a.set.updates })
     let gpu = match (try gfx.Gpu.open()) { .Ok(g) => g, .Err(_) => return }
     let icons = std.sys.Fs.read("${l.res}/art.z") catch { _ => [] }
     let letters = match (try gfx.Letters.open(gpu.device, 2.0, icons)) { .Ok(x) => x, .Err(_) => return }
     icons = []
     let k = kit.Kit.new(move letters)
-    let a = App.new(load_settings(l.home, l.user))
     a.dir = l.home.clone()
     a.country = if mac.Sys.country(mac.Sys.locale(mac.Sys.c_locale())) is .Some(c) { mac.read_text(c) } else { "" }
     a.zone = std.sys.Clock.zone_offset(std.sys.Clock.wall()) catch { _ => 0 }
     a.wants_devices = true
-    a.setup()
-    a.save = false
-    a.sound("startup")
     let wins: Vec<Win> = []
     let next_key: u32 = 0
     open_window(l, mut wins, mut next_key, .Main, "Uplink", (a.set.width, a.set.height))
@@ -139,6 +146,13 @@ pub fn ui(l: Lines) needs { mac.Sys, mac.Kit, mac.Low, stage.Notes, video.Cap, p
                 .File { id, path } => { picked(mut a, id, path); all_dirty(mut wins) }
                 .Dropped { path } => { drop_file(mut a, path); all_dirty(mut wins) }
                 .Quit => a.quit = true
+                .Update { news } => {
+                    match news {
+                        .Ready { version } => { a.newer = version; menus_due = true }
+                        .Told { words } => { let s = sheet(.Confirm, "Updates"); s.s = [words, "OK"]; a.open(move s) }
+                    }
+                    all_dirty(mut wins)
+                }
                 .Script { line } => { play(l, gpu, mut k, mut a, mut wins, tags, line); all_dirty(mut wins) }
                 .Net { conn, news } => {
                     let was = standing_of(a)
@@ -204,6 +218,9 @@ pub fn ui(l: Lines) needs { mac.Sys, mac.Kit, mac.Low, stage.Notes, video.Cap, p
             let _ = mac.Low.signal(l.audio_bell)
             // Long enough for the goodbye to leave.
             std.sys.Clock.sleep(std.time.millis(64))
+            let _ = l.checks.try_send(.Quit)
+            // What is waiting takes this one's place now, whichever way it was quit.
+            if !a.newer.is_empty() { let done = update.install(l.app, "${a.dir}/Update"); if a.restart && done { update.reopen(l.app) } }
             stage.verdict(true)
             over = true
         }
@@ -300,6 +317,7 @@ priv fn work(l: Lines, mut a: App, gpu: gfx.Gpu) needs { mac.Sys, mac.Kit, mac.L
     if !a.sounds.is_empty() { for o in std.mem.replace(mut a.sounds, []) { let _ = l.audio.try_send(o.clone()) }; let _ = mac.Low.signal(l.audio_bell) }
     if !a.shows.is_empty() { for o in std.mem.replace(mut a.shows, []) { let _ = l.video.try_send(o.clone()) }; let _ = mac.Low.signal(l.video_bell) }
     for j in std.mem.replace(mut a.jobs, []) { l.desk.ask(j.clone()) }
+    for c in std.mem.replace(mut a.checks, []) { let _ = l.checks.try_send(c.clone()) }
     for p in std.mem.replace(mut a.pictures, []) { if photo.texture(gpu.device, p.1) is .Some(t) { for f in a.faces { if f.uid == p.0 { if f.art is .Some(o) { mac.Sys.release(o) } } }; a.faces.retain { f => f.uid != p.0 }; a.faces.push(Face { uid: p.0.clone(), stamp: 0, art: .Some(t) }) } }
     for w in std.mem.replace(mut a.writes, []) {
         let part = "${w.0}.part"
@@ -491,7 +509,7 @@ fn menu_rows(a: App, mut tags: Vec<act.Cmd>) -> Vec<stage.Row> {
     rows
 }
 
-pub fn Lines.close(move l: Lines) { let Lines { events, desk, net: a, look, audio: b, video: c, waker, .. } = move l; std.sync.Receiver.release(move events); desk.close(); std.sync.Sink.release(move a); std.sync.Sink.release(move look); std.sync.Sink.release(move b); std.sync.Sink.release(move c); net.drop_bell(move waker) }
+pub fn Lines.close(move l: Lines) { let Lines { events, desk, net: a, look, audio: b, video: c, waker, checks, .. } = move l; std.sync.Sink.release(move checks); std.sync.Receiver.release(move events); desk.close(); std.sync.Sink.release(move a); std.sync.Sink.release(move look); std.sync.Sink.release(move b); std.sync.Sink.release(move c); net.drop_bell(move waker) }
 
 /// Does one line of a test's script.
 priv fn play(l: Lines, gpu: gfx.Gpu, mut k: kit.Kit, mut a: App, mut wins: Vec<Win>, tags: Vec<act.Cmd>, line: str) needs { photo.Img, mac.Kit, mac.Sys, mac.Low, stage.Notes, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
@@ -556,6 +574,9 @@ priv fn play(l: Lines, gpu: gfx.Gpu, mut k: kit.Kit, mut a: App, mut wins: Vec<W
         "link" => if a.live() { for c in a.conns[a.at].tabs.clone() { for q in c.lines { for r in q.runs { if r.url.starts_with("uplink-file:") { a.act(.OpenUrl { url: r.url.clone() }); a.jobs.clear() } } } } }
         "person" => if a.live() { for p in a.conns[a.at].clients.clone() { if p.nick == w[1] { a.act(match w[2] { "poke" => .Poke { client: p.id }, "chat" => .Chat { client: p.id }, "call" => .Call { client: p.id }, "kick" => .Kick { client: p.id }, "ban" => .Ban { uid: p.uid.clone(), nick: p.nick.clone() }, "role" => .SetRole { uid: p.uid.clone(), role: .Admin }, _ => .None }) } } }
         "quit" => a.quit = true
+        "restart" => { a.restart = true; a.quit = true }
+        "newer" => std.sys.Stdio.eprintln("newer: '${a.newer}'")
+        "update" => a.act(.Update)
         // The way out through macOS, as the menu does it.
         "leave" => a.act(.Quit)
         "deafmute" => a.act(.MicMute)

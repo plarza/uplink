@@ -1,0 +1,116 @@
+/// Newer versions, from the project's GitHub releases. One is fetched and proven while the app runs, and takes its
+/// place when it quits, so that an update costs nobody any waiting.
+namespace update
+
+priv const MS: u64 = 1000000
+/// Where the newest release says what it is.
+priv const FEED: str = "https://github.com/plarza/uplink/releases/latest/download/update.json"
+/// What macOS has to find true of an app before it takes this one's place: Apple vouches for its maker, and its maker
+/// is this one's.
+priv const PROOF: str = "=anchor apple generic and identifier \"network.aza.uplink\" and certificate leaf[subject.OU] = \"H5A6B4L9W8\" and certificate 1[field.1.2.840.113635.100.6.2.6] exists"
+
+pub enum Order { Check, Auto { on: bool }, Quit }
+pub enum News {
+    /// Proven, and waiting beside the app.
+    Ready { version: str }
+    /// What came of being asked to look.
+    Told { words: str }
+}
+/// What a release says of itself.
+@derive(std.Json) priv struct Release { version: str, url: str, size: u64, sha256: str }
+
+/// Whether `a` is a later version than `b`: 0.10.0 is later than 0.9.1.
+pub fn later(a: str, b: str) -> bool {
+    let (x, y): (Vec<str>, Vec<str>) = (a.split("."), b.split("."))
+    for i in 0..std.num.max(x.len(), y.len()) {
+        let p = if i < x.len() { std.num.parse_u64(x[i].clone()) ?? 0 } else { 0 }
+        let q = if i < y.len() { std.num.parse_u64(y[i].clone()) ?? 0 } else { 0 }
+        if p != q { return p > q }
+    }
+    false
+}
+
+/// Runs a program of macOS's own; what it said if it succeeded.
+priv fn run(program: str, move args: Vec<str>, seconds: u64) -> Option<str> needs { std.sys.Process } {
+    let c = std.sys.command(program)
+    c.args = args
+    c.timeout_ns = seconds * 1000 * MS
+    let o = std.sys.Process.run(c) catch { _ => return .None }
+    .Some(o.stdout.trim().clone())
+}
+
+/// The app this program is in, if it is one that can be replaced: not on a disk image, nor one that macOS runs from
+/// a hidden copy because it was never moved out of Downloads.
+pub fn home(resources: str) -> str {
+    if !resources.ends_with(".app/Contents/Resources") || resources.starts_with("/Volumes/") || resources.contains("/AppTranslocation/") { return "" }
+    resources[0..resources.len() - 19].clone()
+}
+priv fn version_of(app: str) -> str needs { std.sys.Process } { run("/usr/bin/plutil", ["-extract", "CFBundleShortVersionString", "raw", "-o", "-", "$app/Contents/Info.plist"], 8) ?? "" }
+
+/// Fetches a release, proves it, and leaves it in `dir`. Returns what went wrong, if anything did.
+priv fn fetch(r: Release, dir: str) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    let (dmg, disk, part) = ("$dir/Uplink.dmg", "$dir/disk", "$dir/part")
+    let made = try { std.sys.Fs.make_dir_all(disk)?; true } catch { _ => false }
+    if !made { return .Some("there is no room for it") }
+    defer { let _ = try std.sys.Fs.remove(dmg) }
+    if run("/usr/bin/curl", ["-fsSL", "--proto", "=https,http", "--retry", "2", "--max-filesize", "268435456", "-o", dmg.clone(), r.url.clone()], 1024).is_none() { return .Some("the download did not finish") }
+    let bytes = std.sys.Fs.read(dmg) catch { _ => return .Some("the download is missing") }
+    if wire.hex(std.crypto.sha256(bytes)) != r.sha256 { return .Some("the download is damaged") }
+    bytes = []
+    if run("/usr/bin/hdiutil", ["attach", "-quiet", "-nobrowse", "-readonly", "-noautoopen", "-mountpoint", disk.clone(), dmg.clone()], 64).is_none() { return .Some("the download does not open") }
+    let _ = try std.sys.Fs.remove_tree(part)
+    let copied = run("/usr/bin/ditto", ["$disk/Uplink.app", part.clone()], 64).is_some()
+    let _ = run("/usr/bin/hdiutil", ["detach", "-quiet", "-force", disk.clone()], 64)
+    if !copied { return .Some("there is no room for it") }
+    if run("/usr/bin/codesign", ["--verify", "--deep", "--strict", "-R", PROOF.clone(), part.clone()], 64).is_none() || version_of(part) != r.version { let _ = try std.sys.Fs.remove_tree(part); return .Some("it is not signed by Uplink's maker") }
+    let _ = try std.sys.Fs.remove_tree("$dir/Uplink.app")
+    let put = try { std.sys.Fs.rename(part, "$dir/Uplink.app")?; true } catch { _ => false }
+    if put { .None } else { .Some("there is no room for it") }
+}
+
+/// Puts what is waiting in `dir` in the place of `app`. The old one stays in `dir` until the new one runs.
+pub fn install(app: str, dir: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let (new, old) = ("$dir/Uplink.app", "$dir/old.app")
+    if app.is_empty() || !(std.sys.Fs.exists(new) ?? false) || !later(version_of(new), wire.RELEASE) { return false }
+    let _ = try std.sys.Fs.remove_tree(old)
+    let away = try { std.sys.Fs.rename(app, old)?; true } catch { _ => false }
+    if !away { return false }
+    if (try std.sys.Fs.rename(new, app)).is_ok() { return true }
+    // On another disk it has to be copied; and if even that fails, all is as it was.
+    if run("/usr/bin/ditto", [new.clone(), app.clone()], 64).is_some() { let _ = try std.sys.Fs.remove_tree(new); return true }
+    let _ = try std.sys.Fs.remove_tree(app)
+    let _ = try std.sys.Fs.rename(old, app)
+    false
+}
+/// Opens `app` again once this program is gone.
+pub fn reopen(app: str) needs { std.sys.Process } { let _ = run("/bin/sh", ["-c", "(while /bin/kill -0 $$PPID 2>/dev/null; do /bin/sleep 0.05; done; /usr/bin/open \"$$1\") >/dev/null 2>&1 &", "sh", app.clone()], 8) }
+
+/// Looks when the app opens and every four hours after, until told to quit. `feed` is empty but in a test.
+pub fn watch(orders: std.sync.Receiver<Order>, app: str, dir: str, feed: str) needs { std.sys.Process, std.sys.Fs, mac.Sys } {
+    let _ = try std.sys.Fs.remove_tree("$dir/old.app")
+    if app.is_empty() && feed.is_empty() {
+        // Nothing to replace: say so when asked.
+        loop { match orders.recv() catch { _ => return } { .Quit => return, .Check => stage.tell(.Update { news: .Told { words: "This copy cannot update itself. Move Uplink to your Applications folder and open it from there." } }), .Auto { .. } => {} } }
+    }
+    let ready = version_of("$dir/Uplink.app")
+    if later(ready, wire.RELEASE) { stage.tell(.Update { news: .Ready { version: ready.clone() } }) } else { ready = "" }
+    let auto = false
+    let asked = false
+    loop {
+        let o = orders.recv_timeout(4 * 3600 * 1000 * MS)
+        if move o is .Ok(x) {
+            match x { .Quit => return, .Check => asked = true, .Auto { on } => { let was = auto; auto = on; if was || !on { continue } } }
+        } else if !auto { continue }
+        let said: str = {
+            let text = run("/usr/bin/curl", ["-fsSL", "--proto", "=https,http", "--max-time", "32", if feed.is_empty() { FEED.clone() } else { feed.clone() }], 64)
+            if text is .Some(t) {
+                if (try std.json.decode<Release>(t)).ok() is .Some(r) {
+                    if !later(r.version, wire.RELEASE) { "Uplink ${wire.RELEASE} is the newest version." }
+                    else if r.version == ready { "Uplink $ready is ready. Press Update in the toolbar to restart into it." }
+                    else { match fetch(r, dir) { .None => { ready = r.version.clone(); stage.tell(.Update { news: .Ready { version: ready.clone() } }); "Uplink $ready is ready. Press Update in the toolbar to restart into it." }, .Some(why) => "Uplink ${r.version} is out, but $why. Uplink tries again later." } }
+                } else { "GitHub's answer made no sense. Uplink tries again later." }
+            } else { "GitHub could not be reached. Uplink tries again later." }
+        }
+        if asked { asked = false; stage.tell(.Update { news: .Told { words: said } }) }
+    }
+}

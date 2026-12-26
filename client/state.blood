@@ -41,6 +41,8 @@ namespace uplink
     /// Whether comings and goings are told of in Activity.
     pub joins: bool
     pub dock_badge: bool
+    /// Whether newer versions are fetched by themselves.
+    pub updates: bool = true
     pub notify: bool
     pub stream_fps: u32
     pub stream_height: u32
@@ -53,7 +55,7 @@ namespace uplink
 }
 pub fn Settings.new(nick: str, secret: str) -> Settings {
     Settings {
-        secret: secret.clone(), nick: nick.clone(), marks: [], last: "", rejoin: true, loud: [], mic: Capture {}, ears: Playback {}, hotkeys: [], sounds: 2, joins: true, dock_badge: true, notify: true,
+        secret: secret.clone(), nick: nick.clone(), marks: [], last: "", rejoin: true, loud: [], mic: Capture {}, ears: Playback {}, hotkeys: [], sounds: 2, joins: true, dock_badge: true, updates: true, notify: true,
         stream_fps: 60, stream_height: 1440, stream_mbps: 24, stream_sound: true, width: 720.0, height: 820.0, tree: 0.52, chat: 136.0,
     }
 }
@@ -105,7 +107,6 @@ pub struct Conn {
     pub people: Vec<wire.Known>
     pub files: (u32, str, Vec<wire.FileRow>)
     pub jobs: Vec<Job>
-    pub health: Option<(u16, wire.Health)>
     pub ping: u32
     /// People being rung, and people ringing.
     pub ringing: Vec<u16>
@@ -126,7 +127,7 @@ pub struct Job { pub id: u32, pub name: str, pub path: str, pub up: bool, pub si
 pub fn Conn.new(id: u32, move mark: Mark, token: str) -> Conn {
     let name = mark.name.clone()
     Conn {
-        id, mark, token: token.clone(), stage: .Trying, you: 0, server: wire.Server { name }, channels: [], clients: [], pick: .Server, tabs: [Tab.new(.Activity, "Activity")], tab: 0, talking: [], people: [], files: (0, "", []), jobs: [], health: .None, ping: 0,
+        id, mark, token: token.clone(), stage: .Trying, you: 0, server: wire.Server { name }, channels: [], clients: [], pick: .Server, tabs: [Tab.new(.Activity, "Activity")], tab: 0, talking: [], people: [], files: (0, "", []), jobs: [], ping: 0,
         ringing: [], rung: [], before_call: 0, back: "", watching: [], viewers: [], retry: 0, tries: 0, recalled: [],
     }
 }
@@ -215,6 +216,14 @@ pub struct App {
     pub apart: bool
     pub faces: Vec<Face>
     pub select: Option<Select>
+    /// How much of the details' height they take, so that pictures can have the rest.
+    pub under: f32
+    /// How the lines of people looked at lately are doing.
+    pub pings: Vec<(u16, wire.Health)>
+    /// The version that is ready to be restarted into; empty when there is none.
+    pub newer: str
+    pub restart: bool
+    pub checks: Vec<update.Order>
     /// Datagrams that came and that were lost, when last looked at.
     pub counted: (u64, u64)
     /// Who was asked about last, and when.
@@ -234,7 +243,7 @@ pub fn App.new(move set: Settings) -> App {
     App {
         set, conns: [], at: 0, next: 1, mic_muted: false, sound_muted: false, away: false, recording: false, no_mic: "", level: -90.0, devices: [], trouble: "", link: "", find: .None, showing: [], sheets: [], orders: [], sounds: [], shows: [], jobs: [], aim: (0, false), held: [],
         front: true, missed: 0, quit: false, level_shown: -90.0, dir: "", country: "", picking: [], pictures: [], writes: [], wants_devices: false, find_now: false, caret_back: 0, want_file: (0, 0, "", 0), sharing: [], catching: false, caught: .None, ages: [], zone: 0, save: false,
-        films: [], focus_chat: false, ask: [], apart: false, faces: [], select: .None, counted: (0, 0), asked: (0, 0), now: 0, unix: 0,
+        films: [], focus_chat: false, ask: [], apart: false, faces: [], select: .None, under: 0.0, pings: [], newer: "", restart: false, checks: [], counted: (0, 0), asked: (0, 0), now: 0, unix: 0,
     }
 }
 pub fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
