@@ -414,7 +414,7 @@ fn table(mut k: kit.Kit, b: gfx.Box, top: f32, rows: [(str, str)]) -> f32 needs 
     y
 }
 /// The other thing a button may say in the same place.
-priv fn other(s: str) -> str { match s { "Watch screen" | "Watch camera" => "Stop watching", "Call" => "Cancel call", "Set picture" => "Change picture", "Join" => "Joined", _ => "" } }
+priv fn other(s: str) -> str { match s { "Call" => "Cancel call", "Set picture" => "Change picture", "Join" => "Joined", _ => "" } }
 /// Buttons side by side, going to another row when there is no room. One that can say two things is as wide as the longer,
 /// and one with nothing to do is grey in its place.
 fn deeds(mut k: kit.Kit, b: gfx.Box, mut y: f32, list: [(str, str, act.Cmd)]) needs { mac.Sys } {
@@ -479,12 +479,9 @@ fn info_view(mut k: kit.Kit, mut a: App, b: gfx.Box) needs { mac.Sys } {
             let _ = k.mid("${v.to_u32()}%", bar.right() + 14.0, y + 10.0, kit.BASE, SOFT)
             y += 34.0
             let list: Vec<(str, str, act.Cmd)> = []
-            let near = p.channel == a.conns[at].here()
             if a.conns[at].ringing.contains(id) { list.push(("phone_down", "Cancel call", .HangUp)) } else { list.push(("phone", "Call", .Call { client: id })) }
             list.push(("bubble", "Message", .Chat { client: id }))
             list.push(("poke", "Poke", .Poke { client: id }))
-            // Last, since it comes and goes.
-            if near { for s in p.showing { let seen = a.conns[at].watching.contains((id, s.kind)); list.push((if s.kind == .Screen { "screen_s" } else { "camera_s" }, if seen { "Stop watching" } else if s.kind == .Screen { "Watch screen" } else { "Watch camera" }, .Watch { client: id, kind: s.kind })) } }
             deeds(mut k, b, mut y, list)
             a.under = y - b.y
             portrait(mut k, b, y, face)
