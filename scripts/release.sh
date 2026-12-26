@@ -37,6 +37,8 @@ grep -q "status: Accepted" "$out/notary.log"
 xcrun stapler staple "$out/Uplink.app"
 ditto -c -k --keepParent "$out/Uplink.app" "$out/Uplink.zip"
 cp dist/uplinkd-linux-x86_64 dist/uplinkd-linux-arm64 "$out/"
+# `app` adds the app to a release whose servers are out already.
+if [ "${1:-}" = app ]; then gh release upload "v$version" -R plarza/uplink --clobber "$out/Uplink.zip"; exit; fi
 [ "${1:-}" = publish ] || { echo "ready in $out; run with publish to release it"; exit 0; }
 # What NixOS fetches, by its hash.
 hash() { shasum -a 256 "$out/$1" | cut -d' ' -f1; }
