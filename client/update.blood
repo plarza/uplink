@@ -51,21 +51,21 @@ priv fn version_of(app: str) -> str needs { std.sys.Process } { run("/usr/bin/pl
 priv fn fetch(r: Release, dir: str) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
     let (dmg, disk, part) = ("$dir/Uplink.dmg", "$dir/disk", "$dir/part")
     let made = try { std.sys.Fs.make_dir_all(disk)?; true } catch { _ => false }
-    if !made { return .Some("there is no room for it") }
+    if !made { return .Some("not enough disk space") }
     defer { let _ = try std.sys.Fs.remove(dmg) }
-    if run("/usr/bin/curl", ["-fsSL", "--proto", "=https,http", "--retry", "2", "--max-filesize", "268435456", "-o", dmg.clone(), r.url.clone()], 1024).is_none() { return .Some("the download did not finish") }
-    let bytes = std.sys.Fs.read(dmg) catch { _ => return .Some("the download is missing") }
-    if wire.hex(std.crypto.sha256(bytes)) != r.sha256 { return .Some("the download is damaged") }
+    if run("/usr/bin/curl", ["-fsSL", "--proto", "=https,http", "--retry", "2", "--max-filesize", "268435456", "-o", dmg.clone(), r.url.clone()], 1024).is_none() { return .Some("the download failed") }
+    let bytes = std.sys.Fs.read(dmg) catch { _ => return .Some("the download failed") }
+    if wire.hex(std.crypto.sha256(bytes)) != r.sha256 { return .Some("the download is corrupted") }
     bytes = []
-    if run("/usr/bin/hdiutil", ["attach", "-quiet", "-nobrowse", "-readonly", "-noautoopen", "-mountpoint", disk.clone(), dmg.clone()], 64).is_none() { return .Some("the download does not open") }
+    if run("/usr/bin/hdiutil", ["attach", "-quiet", "-nobrowse", "-readonly", "-noautoopen", "-mountpoint", disk.clone(), dmg.clone()], 64).is_none() { return .Some("the disk image could not be opened") }
     let _ = try std.sys.Fs.remove_tree(part)
     let copied = run("/usr/bin/ditto", ["$disk/Uplink.app", part.clone()], 64).is_some()
     let _ = run("/usr/bin/hdiutil", ["detach", "-quiet", "-force", disk.clone()], 64)
-    if !copied { return .Some("there is no room for it") }
-    if run("/usr/bin/codesign", ["--verify", "--deep", "--strict", "-R", PROOF.clone(), part.clone()], 64).is_none() || version_of(part) != r.version { let _ = try std.sys.Fs.remove_tree(part); return .Some("it is not signed by Uplink's maker") }
+    if !copied { return .Some("not enough disk space") }
+    if run("/usr/bin/codesign", ["--verify", "--deep", "--strict", "-R", PROOF.clone(), part.clone()], 64).is_none() || version_of(part) != r.version { let _ = try std.sys.Fs.remove_tree(part); return .Some("the signature is invalid") }
     let _ = try std.sys.Fs.remove_tree("$dir/Uplink.app")
     let put = try { std.sys.Fs.rename(part, "$dir/Uplink.app")?; true } catch { _ => false }
-    if put { .None } else { .Some("there is no room for it") }
+    if put { .None } else { .Some("not enough disk space") }
 }
 
 /// Puts what is waiting in `dir` in the place of `app`. The old one stays in `dir` until the new one runs.
@@ -90,7 +90,7 @@ pub fn watch(orders: std.sync.Receiver<Order>, app: str, dir: str, feed: str) ne
     let _ = try std.sys.Fs.remove_tree("$dir/old.app")
     if app.is_empty() && feed.is_empty() {
         // Nothing to replace: say so when asked.
-        loop { match orders.recv() catch { _ => return } { .Quit => return, .Check => stage.tell(.Update { news: .Told { words: "This copy cannot update itself. Move Uplink to your Applications folder and open it from there." } }), .Auto { .. } => {} } }
+        loop { match orders.recv() catch { _ => return } { .Quit => return, .Check => stage.tell(.Update { news: .Told { words: "Move Uplink to the Applications folder to enable updates." } }), .Auto { .. } => {} } }
     }
     let ready = version_of("$dir/Uplink.app")
     if later(ready, wire.RELEASE) { stage.tell(.Update { news: .Ready { version: ready.clone() } }) } else { ready = "" }
@@ -105,11 +105,11 @@ pub fn watch(orders: std.sync.Receiver<Order>, app: str, dir: str, feed: str) ne
             let text = run("/usr/bin/curl", ["-fsSL", "--proto", "=https,http", "--max-time", "32", if feed.is_empty() { FEED.clone() } else { feed.clone() }], 64)
             if text is .Some(t) {
                 if (try std.json.decode<Release>(t)).ok() is .Some(r) {
-                    if !later(r.version, wire.RELEASE) { "Uplink ${wire.RELEASE} is the newest version." }
-                    else if r.version == ready { "Uplink $ready is ready. Press Update in the toolbar to restart into it." }
-                    else { match fetch(r, dir) { .None => { ready = r.version.clone(); stage.tell(.Update { news: .Ready { version: ready.clone() } }); "Uplink $ready is ready. Press Update in the toolbar to restart into it." }, .Some(why) => "Uplink ${r.version} is out, but $why. Uplink tries again later." } }
-                } else { "GitHub's answer made no sense. Uplink tries again later." }
-            } else { "GitHub could not be reached. Uplink tries again later." }
+                    if !later(r.version, wire.RELEASE) { "Uplink ${wire.RELEASE} is up to date." }
+                    else if r.version == ready { "Restart Uplink to install version $ready." }
+                    else { match fetch(r, dir) { .None => { ready = r.version.clone(); stage.tell(.Update { news: .Ready { version: ready.clone() } }); "Restart Uplink to install version $ready." }, .Some(why) => "Could not install version ${r.version}: $why." } }
+                } else { "Could not read the update information." }
+            } else { "Could not reach GitHub." }
         }
         if asked { asked = false; stage.tell(.Update { news: .Told { words: said } }) }
     }

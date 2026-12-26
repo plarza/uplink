@@ -66,7 +66,7 @@ fn Core.tell_all(mut c: Core, m: wire.Down) {
 /// Whether `i` is at least `least`; tells them when not.
 fn Core.ask(mut c: Core, i: u64, least: wire.Role) -> bool {
     if c.peers[i].client.role.is(least) { return true }
-    c.tell(i, .No { why: if least == .Admin { "Only an admin can do that" } else { "Guests cannot do that. Ask an admin to make you a member" } })
+    c.tell(i, .No { why: if least == .Admin { "Only admins can do that" } else { "Only members can do that" } })
     false
 }
 
@@ -166,21 +166,21 @@ priv fn is_local(ip: str) -> bool { ip.starts_with("10.") || ip.starts_with("192
 
 /// What `hello` makes of them here, or why they cannot come in.
 fn Core.judge(mut c: Core, hello: wire.Hello, uid: str, ip: str) -> std.Result<wire.Role, str> needs { std.sys.Fs } {
-    if hello.version != wire.VERSION { return .Err("This server is ${if hello.version < wire.VERSION { "newer" } else { "older" }} than your Uplink. Update the ${if hello.version < wire.VERSION { "app" } else { "server" }}") }
+    if hello.version != wire.VERSION { return .Err(if hello.version < wire.VERSION { "Update Uplink to join this server" } else { "The server needs to be updated" }) }
     let was: Option<wire.Known> = .None
     for k in c.saved.known {
-        if k.banned && (k.uid == uid || (k.address == ip && !is_local(ip))) { return .Err("You are banned from this server") }
+        if k.banned && (k.uid == uid || (k.address == ip && !is_local(ip))) { return .Err("You are banned") }
         if k.uid == uid { was = .Some(k.clone()) }
     }
     let live: u64 = 0
     for p in c.peers { if !p.gone { live += 1 } }
-    if live > c.saved.server.max.to_u64() { return .Err("The server is full") }
+    if live > c.saved.server.max.to_u64() { return .Err("Server full") }
     if c.use_token(hello.token) { return .Ok(.Admin) }
     let role: wire.Role = if was is .Some(k) { k.role } else { .Guest }
     if role.is(.Member) { return .Ok(role) }
     if !c.saved.code.is_empty() && std.crypto.ct_eq(std.bytes.of_str(hello.code), std.bytes.of_str(c.saved.code)) { return .Ok(.Member) }
     if c.saved.server.guests { return .Ok(.Guest) }
-    .Err(if hello.code.is_empty() { "You need an invitation to join this server. Ask someone on it for a link" } else { "This invitation is no longer good. Ask for a new link" })
+    .Err(if hello.code.is_empty() { "Invite link required" } else { "Invite link expired" })
 }
 
 fn Core.free_nick(c: Core, want: str, but: u64) -> str {
@@ -237,9 +237,9 @@ fn Core.recall(mut c: Core, i: u64) {
 }
 /// Why someone may not go into a channel, if they may not.
 fn Core.shut(c: Core, i: u64, ch: wire.Channel) -> Option<str> {
-    if ch.call { return .Some("That is a private call") }
+    if ch.call { return .Some("Private call") }
     let role = c.peers[i].client.role
-    if !role.is(ch.room.who) { return .Some("\"${ch.room.name}\" is for ${ch.room.who.name().lower()}s only") }
+    if !role.is(ch.room.who) { return .Some("\"${ch.room.name}\" is ${ch.room.who.name().lower()}s only") }
     if ch.room.max == 0 || role == .Admin { return .None }
     let there: u32 = 0
     for p in c.peers { if !p.gone && p.client.channel == ch.id { there += 1 } }
@@ -327,8 +327,8 @@ fn Core.handle(mut c: Core, i: u64, move up: wire.Up) needs { std.sys.Clock, std
         .Now { status } => { if c.peers[i].client.status != status { c.peers[i].client.status = status.clone(); c.refresh(i) } }
         .MakeRoom { room } => {
             if !c.ask(i, .Member) { return }
-            if c.saved.channels.len() >= 256 { c.tell(i, .No { why: "There are too many channels already" }); return }
-            if c.name_taken(room.name, 0) { c.tell(i, .No { why: "There is already a channel called \"${rich_free(room.name)}\"" }); return }
+            if c.saved.channels.len() >= 256 { c.tell(i, .No { why: "Channel limit reached" }); return }
+            if c.name_taken(room.name, 0) { c.tell(i, .No { why: "A channel named \"${rich_free(room.name)}\" already exists" }); return }
             let id = c.saved.next
             c.saved.next += 1
             let made = wire.Channel { id, room: tidy(room) }
@@ -345,7 +345,7 @@ fn Core.handle(mut c: Core, i: u64, move up: wire.Up) needs { std.sys.Clock, std
             if !c.ask(i, .Admin) { return }
             let .Some(r) = c.room(id) else { return }
             if c.saved.channels[r].call { return }
-            if c.name_taken(room.name, id) { c.tell(i, .No { why: "There is already a channel called \"${rich_free(room.name)}\"" }); return }
+            if c.name_taken(room.name, id) { c.tell(i, .No { why: "A channel named \"${rich_free(room.name)}\" already exists" }); return }
             let new = tidy(room)
             // There is always one to arrive in, and it is open to all and stays.
             if new.default { c.only_default(id) }
@@ -373,7 +373,7 @@ fn Core.handle(mut c: Core, i: u64, move up: wire.Up) needs { std.sys.Clock, std
         .DropRoom { id } => {
             if !c.ask(i, .Admin) { return }
             let .Some(r) = c.room(id) else { return }
-            if c.saved.channels[r].room.default { c.tell(i, .No { why: "People arrive in this channel, so it has to stay. Choose another for that first" }); return }
+            if c.saved.channels[r].room.default { c.tell(i, .No { why: "Can't delete the default channel" }); return }
             let home = c.home()
             for j in 0..c.peers.len() { if !c.peers[j].gone && c.peers[j].client.channel == id { c.move_to(j, home, .Moved, nick) } }
             c.drop_room(id, nick)
@@ -398,7 +398,7 @@ fn Core.handle(mut c: Core, i: u64, move up: wire.Up) needs { std.sys.Clock, std
             let .Some(k) = c.known(who) else { return }
             let admins: u64 = 0
             for q in c.saved.known { if q.role == .Admin && !q.banned { admins += 1 } }
-            if c.saved.known[k].role == .Admin && role != .Admin && admins < 2 { c.tell(i, .No { why: "A server needs at least one admin" }); return }
+            if c.saved.known[k].role == .Admin && role != .Admin && admins < 2 { c.tell(i, .No { why: "The server needs at least one admin" }); return }
             c.saved.known[k].role = role
             c.dirty = true
             for j in 0..c.peers.len() {
@@ -489,15 +489,15 @@ fn Core.handle(mut c: Core, i: u64, move up: wire.Up) needs { std.sys.Clock, std
         .Files { channel, path } => c.files(i, channel, path)
         .Fetch { job, channel, path } => {
             if !c.ask(i, .Member) || c.peers[i].jobs.len() >= 64 { return }
-            let .Some(p) = c.place(channel, path) else { c.tell(i, .JobFailed { job, why: "that name cannot be used" }); return }
-            let st = std.sys.Fs.stat(p) catch { _ => { c.tell(i, .JobFailed { job, why: "it is not there any more" }); return } }
+            let .Some(p) = c.place(channel, path) else { c.tell(i, .JobFailed { job, why: "invalid name" }); return }
+            let st = std.sys.Fs.stat(p) catch { _ => { c.tell(i, .JobFailed { job, why: "file not found" }); return } }
             c.peers[i].jobs.push(Job { id: job, path: p, up: false, size: st.len, at: 0, started: false })
         }
         .Store { job, channel, path, size } => {
             if !c.ask(i, .Member) || c.peers[i].jobs.len() >= 64 { return }
-            let .Some(p) = c.place(channel, path) else { c.tell(i, .JobFailed { job, why: "that name cannot be used" }); return }
+            let .Some(p) = c.place(channel, path) else { c.tell(i, .JobFailed { job, why: "invalid name" }); return }
             let _ = try std.sys.Fs.make_dir_all(std.path.parent(p) ?? c.dir)
-            let fd = std.sys.Fs.open("$p.part", .Truncate) catch { _ => { c.tell(i, .JobFailed { job, why: "the server cannot write it" }); return } }
+            let fd = std.sys.Fs.open("$p.part", .Truncate) catch { _ => { c.tell(i, .JobFailed { job, why: "the server could not save the file" }); return } }
             let _ = try std.sys.Fs.close(move fd)
             c.peers[i].jobs.push(Job { id: job, path: p, up: true, size, at: 0, started: true })
         }
@@ -511,7 +511,7 @@ fn Core.handle(mut c: Core, i: u64, move up: wire.Up) needs { std.sys.Clock, std
                 true
             } catch { _ => false }
             c.peers[i].jobs[k].at += bytes.len()
-            if !ok || c.peers[i].jobs[k].at > c.peers[i].jobs[k].size { c.tell(i, .JobFailed { job, why: "the server cannot write it" }) }
+            if !ok || c.peers[i].jobs[k].at > c.peers[i].jobs[k].size { c.tell(i, .JobFailed { job, why: "the server could not save the file" }) }
             else if last { let _ = try std.sys.Fs.rename("$p.part", p); c.tell(i, .Stored { job }) }
             if last || !ok { let _ = try c.peers[i].jobs.remove(k) }
         }
@@ -557,7 +557,7 @@ fn Core.calm(mut c: Core, i: u64) -> bool needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
     c.peers[i].said = std.f64.max(c.peers[i].said - wire.since(now, c.peers[i].said_at).to_f64() / SEC.to_f64() * 2.0, 0.0)
     c.peers[i].said_at = now
-    if c.peers[i].said > 10.0 { c.tell(i, .No { why: "Slow down a little" }); return false }
+    if c.peers[i].said > 10.0 { c.tell(i, .No { why: "You're sending messages too quickly" }); return false }
     c.peers[i].said += 1.0
     true
 }
@@ -583,7 +583,7 @@ fn Core.say(mut c: Core, i: u64, scope: wire.Scope, text: str) needs { std.sys.C
             if there || c.known(uid).is_none() { return }
             let n: u64 = 0
             for m in c.saved.letters { if m.to == uid { n += 1 } }
-            if n >= 256 { c.tell(i, .No { why: "Too many messages are waiting for them already" }); return }
+            if n >= 256 { c.tell(i, .No { why: "Their inbox is full" }); return }
             c.saved.letters.push(Letter { to: uid.clone(), line: line.clone() })
             c.dirty = true
         }
@@ -633,7 +633,7 @@ fn Core.feed(mut c: Core, i: u64) needs { std.sys.Fs } {
             let _ = std.sys.Fs.read_at(fd, job.at, PIECE, mut bytes)?
             true
         } catch { _ => false }
-        if !ok || (bytes.is_empty() && job.at < job.size) { c.tell(i, .JobFailed { job: job.id, why: "the server cannot read it" }); let _ = try c.peers[i].jobs.remove(k); continue }
+        if !ok || (bytes.is_empty() && job.at < job.size) { c.tell(i, .JobFailed { job: job.id, why: "the server could not read the file" }); let _ = try c.peers[i].jobs.remove(k); continue }
         let at = job.at + bytes.len()
         let last = at >= job.size
         let b = wire.pack(wire.Down.Piece { job: job.id, size: job.size, bytes: bytes.into_vec(), last })

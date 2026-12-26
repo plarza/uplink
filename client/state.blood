@@ -142,8 +142,8 @@ pub fn Conn.role(c: Conn) -> wire.Role { for p in c.clients { if p.id == c.you {
 pub fn Conn.count(c: Conn, channel: u32) -> u32 { let n: u32 = 0; for p in c.clients { if p.channel == channel { n += 1 } }; n }
 /// Whether the door of a channel is shut to this person, and why, by the same rule the server uses.
 pub fn Conn.shut(c: Conn, ch: wire.Channel) -> Option<str> {
-    if ch.call { return .Some("A private call") }
-    if !c.role().is(ch.room.who) { return .Some("For ${ch.room.who.name().lower()}s only") }
+    if ch.call { return .Some("Private call") }
+    if !c.role().is(ch.room.who) { return .Some("${ch.room.who.name()}s only") }
     if ch.room.max > 0 && c.count(ch.id) >= ch.room.max && c.role() != .Admin { return .Some("Full") }
     .None
 }
@@ -265,6 +265,13 @@ pub fn exactly(seconds: u64) -> str {
     if seconds < 3600 { return "${of(seconds / 60, "minute")} ${of(seconds % 60, "second")}" }
     if seconds < 86400 { return "${of(seconds / 3600, "hour")} ${of(seconds / 60 % 60, "minute")}" }
     "${of(seconds / 86400, "day")} ${of(seconds / 3600 % 24, "hour")}"
+}
+/// How long since something, as short as it can be said.
+pub fn ago(seconds: u64) -> str {
+    if seconds < 60 { return "Just now" }
+    if seconds < 3600 { return "${seconds / 60} min ago" }
+    if seconds < 86400 { return "${seconds / 3600} hr ago" }
+    "${of(seconds / 86400, "day")} ago"
 }
 /// A length of time as people say it. It changes once a minute, so that nothing has to be drawn more often.
 pub fn span(seconds: u64) -> str {

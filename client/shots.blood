@@ -19,9 +19,9 @@ pub fn scene() -> App {
     a.conns.push(move c)
     a.write(0, "down", "Connecting to [b]home.example:9987[/b]", NOTE)
     a.write(0, "down", "Welcome to [b]Home[/b]!", WELCOME)
-    a.write(0, "down", "Connected to [b]Home[/b] at [b]home.example:9987[/b], encrypted", NOTE)
+    a.write(0, "down", "Connected to [b]Home[/b]", NOTE)
     a.write(0, "in", "[b]Magistar[/b] connected from 203.0.113.2", NOTE)
-    a.write(0, "screen_s", "[b]Magistar[/b] is sharing their screen", NOTE)
+    a.write(0, "screen_s", "[b]Magistar[/b] started sharing their screen", NOTE)
     a
 }
 

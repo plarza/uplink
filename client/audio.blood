@@ -249,7 +249,12 @@ priv fn open(want_mic: bool, cap: uplink.Capture, play: uplink.Playback, mic: st
 
 // ---- Sounds ----
 
-priv struct Clip { name: str, at: u64 }
+/// A sound being played: how far in it is, and how much longer it may last once something else has taken its place.
+priv struct Clip { name: str, at: u64, left: u64 }
+/// Frames a sound takes to fade when cut short, so that it does not click.
+priv const FADE: u64 = 1024
+/// Whether a sound is the announcer's voice.
+priv fn spoken(name: str) -> bool { !(name.starts_with("chat_") || name.starts_with("mic_click") || name.starts_with("~") || name == "startup" || name == "error" || name == "testsound") }
 
 // ---- The thread ----
 
@@ -346,10 +351,7 @@ pub fn run(l: Lines, mic: std.sync.Shared<Ring>, ears: std.sync.Shared<Ring>, so
                         if sounds.len() >= 8 && clips.is_empty() { sounds = Map.new() }
                         if voice.sound(packed, name) is .Some(w) { sounds.insert(name.clone(), w) }
                     }
-                    // Announcements queue behind one another; clicks play at once.
-                    let wait: u64 = 0
-                    if sounds.get_view(name) is .Some(w) { if w.len() > 28800 { for c in clips { if sounds.get_view(c.name) is .Some(q) { if q.len() > 28800 && (c.at > std.u64.MAX / 2 || c.at < q.len() / 2) { wait = std.num.max(wait, (q.len() / 2).wrapping_sub(c.at)) } } } } }
-                    if clips.len() < 8 && wait < 48000 * 6 { clips.push(Clip { name, at: std.u64.MAX - wait }) }
+                    say(mut clips, sounds, name)
                 }
                 .Pcm { samples } => if share.is_some() { share_pcm.append_copy(samples); if share_pcm.len() > 96000 { share_pcm.clear() } }
                 .Share { conn } => { share = conn; share_pcm.clear(); if conn.is_some() { if share_enc.is_none() { share_enc = voice.Encoder.open(true, false, 192000) } } }
@@ -409,7 +411,7 @@ pub fn run(l: Lines, mic: std.sync.Shared<Ring>, ears: std.sync.Shared<Ring>, so
             if held { open_until = now + (if cap.talk == .Push { cap.delay.to_u64() * MS / 2 } else { 0 }) }
             let may = !muted && target.is_some()
             let send = may && match cap.talk { .Push => held || (talking && now < open_until), .Voice => now < open_until, .Always => true }
-            if muted && speech && target.is_some() && cap.talk != .Push && wire.since(now, warned) > 30000 * MS { warned = now; clips.push(Clip { name: "stop_talking", at: std.u64.MAX }) }
+            if muted && speech && target.is_some() && cap.talk != .Push && wire.since(now, warned) > 30000 * MS { warned = now; clips.push(Clip { name: "stop_talking", at: std.u64.MAX, left: std.u64.MAX }) }
             if enc.is_none() && may { enc = voice.Encoder.open(music, rough, wire.bitrate(music)) }
             if send {
                 if !talking {
@@ -456,7 +458,7 @@ pub fn run(l: Lines, mic: std.sync.Shared<Ring>, ears: std.sync.Shared<Ring>, so
                 }
                 let v = if deaf { 0.0 } else { factor(play.voice) }
                 for x in mut mix { x *= v }
-                if ringing && now >= ring_at { ring_at = now + 3000 * MS; clips.push(Clip { name: "~ring", at: 0 }) }
+                if ringing && now >= ring_at { ring_at = now + 3000 * MS; clips.push(Clip { name: "~ring", at: 0, left: std.u64.MAX }) }
                 play_clips(mut clips, sounds, mut mix, factor(play.sounds))
                 if tape.is_some() { let w = std.bytes.Bytes.with_capacity(PIECE * 4); for i in 0..PIECE * 2 { let m: f32 = if i / 2 < mine.len() { mine[i / 2] } else { 0.0 }; w.push_u16_le((std.f32.clamp(mix[i] + m, -1.0, 1.0) * 32767.0).to_i16().to_u16()) }; let q = std.mem.replace(mut tape, .None); if move q is .Some(y) { let z = move y; tape_add(mut z, w, false); tape = .Some(move z) }; mine.drop_front(std.num.min(PIECE, mine.len())) }
                 // Gently round off anything too loud, rather than cutting it.
@@ -484,6 +486,15 @@ pub fn run(l: Lines, mic: std.sync.Shared<Ring>, ears: std.sync.Shared<Ring>, so
     if move tape is .Some(t) { stop_tape(move t) }
 }
 
+/// Starts a sound. The newest announcement cuts off the one before, and a chime starts over. Only the opening sound is let finish.
+priv fn say(mut clips: Vec<Clip>, sounds: Map<str, Vec<f32>>, name: str) {
+    let wait: u64 = 0
+    if spoken(name) { for c in clips { if c.name == "startup" && sounds.get_view("startup") is .Some(q) { wait = (q.len() / 2).wrapping_sub(c.at) } } }
+    for c in mut clips { if c.name == name || (spoken(name) && spoken(c.name)) { c.left = std.num.min(c.left, FADE) } }
+    clips.retain { c => c.left == std.u64.MAX || c.at <= std.u64.MAX / 2 }
+    clips.push(Clip { name: name.clone(), at: std.u64.MAX - wait, left: std.u64.MAX })
+}
+
 priv fn play_clips(mut clips: Vec<Clip>, sounds: Map<str, Vec<f32>>, mut mix: Vec<f32>, gain: f32) {
     for c in mut clips {
         if c.name == "~ring" {
@@ -498,10 +509,16 @@ priv fn play_clips(mut clips: Vec<Clip>, sounds: Map<str, Vec<f32>>, mut mix: Ve
         }
         // Counting up to its turn, past the end of the numbers and round to nought.
         if c.at > std.u64.MAX / 2 { c.at = c.at.wrapping_add(PIECE); if c.at > std.u64.MAX / 2 { continue } }
-        if sounds.get_view(c.name) is .Some(w) { for i in 0..PIECE { if (c.at + i) * 2 < w.len() { mix[i * 2] += w[(c.at + i) * 2] * gain; mix[i * 2 + 1] += w[(c.at + i) * 2 + 1] * gain } } }
+        if sounds.get_view(c.name) is .Some(w) { for i in 0..PIECE {
+            if (c.at + i) * 2 >= w.len() { break }
+            let g = if c.left > FADE { gain } else { gain * (c.left - std.num.min(i, c.left)).to_f32() / FADE.to_f32() }
+            mix[i * 2] += w[(c.at + i) * 2] * g
+            mix[i * 2 + 1] += w[(c.at + i) * 2 + 1] * g
+        } }
         c.at += PIECE
+        if c.left <= FADE { c.left -= std.num.min(PIECE, c.left) }
     }
-    clips.retain { c => if c.name == "~ring" { c.at < 48000 } else { c.at > std.u64.MAX / 2 || (sounds.get_view(c.name) is .Some(w) && c.at < w.len() / 2) } }
+    clips.retain { c => if c.left == 0 { false } else if c.name == "~ring" { c.at < 48000 } else { c.at > std.u64.MAX / 2 || (sounds.get_view(c.name) is .Some(w) && c.at < w.len() / 2) } }
 }
 
 priv fn put(l: Lines, conn: u32, head: wire.VoiceHead, pcm: [f32], mut enc: voice.Encoder) needs { voice.Opus, net.Wake } {

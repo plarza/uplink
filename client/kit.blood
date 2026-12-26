@@ -101,8 +101,17 @@ pub struct Kit {
     /// What a group's title is written on: the window's face, or a tab's.
     page: gfx.Ink
     pub caret_at: gfx.Box
+    /// While `watch` is on, the words and the solid controls a frame drew, so that `clashes` can tell what runs into what.
+    pub watch: bool
+    marks: Vec<Mark>
+    solids: Vec<gfx.Box>
+    pub clashes: Vec<str>
+    pub looked: u64
+    /// How near the right side of the window words may come.
+    pub edge: f32
 }
-pub fn Kit.new(move l: gfx.Letters) -> Kit { Kit { c: gfx.Canvas.new(), l, m: Mem.new(), now: 0, last: 0, again: 0, cursor: .Arrow, chosen: .None, copied: .None, clip: "", blocked: false, page: FACE, caret_at: gfx.box(0.0, 0.0, 0.0, 0.0) } }
+struct Mark { s: str, at: gfx.Box, clip: gfx.Box }
+pub fn Kit.new(move l: gfx.Letters) -> Kit { Kit { c: gfx.Canvas.new(), l, m: Mem.new(), now: 0, last: 0, again: 0, cursor: .Arrow, chosen: .None, copied: .None, clip: "", blocked: false, page: FACE, caret_at: gfx.box(0.0, 0.0, 0.0, 0.0), watch: false, marks: [], solids: [], clashes: [], looked: 0, edge: 10.0 } }
 
 pub fn id(name: str) -> u64 { let h: u64 = 14695981039346656037; for b in std.bytes.of_str(name) { h = (h ^ b.to_u64()).wrapping_mul(1099511628211) }; h | 1 }
 pub fn sub_id(a: u64, b: u64) -> u64 { ((a ^ b).wrapping_mul(1099511628211) ^ (b << 7)) | 1 }
@@ -117,6 +126,7 @@ pub fn Kit.begin(mut k: Kit, w: f32, h: f32, scale: f32, now: u64) {
     k.m.fields.clear()
     k.blocked = false
     k.page = FACE
+    k.edge = 10.0
     if k.m.popup is .Some(p) {
         let (x, y) = (k.m.input.x, k.m.input.y)
         for b in p.boxes { if b.has(x, y) { k.blocked = true } }
@@ -146,9 +156,13 @@ pub fn Kit.glow(mut k: Kit, id: u64, on: bool, ms: f32) -> f32 {
     next
 }
 
-pub fn Kit.text(mut k: Kit, s: str, x: f32, y: f32, t: gfx.Type, i: gfx.Ink) -> f32 needs { mac.Sys } { k.c.write(mut k.l, s, x, y, t, i) }
+pub fn Kit.text(mut k: Kit, s: str, x: f32, y: f32, t: gfx.Type, i: gfx.Ink) -> f32 needs { mac.Sys } {
+    let to = k.c.write(mut k.l, s, x, y, t, i)
+    if k.watch && !s.trim().is_empty() { k.marks.push(Mark { s: "$s", at: gfx.box(x, y - t.size * 0.72, to - x, t.size * 0.72), clip: k.c.clipped() }) }
+    to
+}
 /// Text whose middle is at height `y`.
-pub fn Kit.mid(mut k: Kit, s: str, x: f32, y: f32, t: gfx.Type, i: gfx.Ink) -> f32 needs { mac.Sys } { k.c.write(mut k.l, s, x, y + t.size * 0.36, t, i) }
+pub fn Kit.mid(mut k: Kit, s: str, x: f32, y: f32, t: gfx.Type, i: gfx.Ink) -> f32 needs { mac.Sys } { k.text(s, x, y + t.size * 0.36, t, i) }
 pub fn Kit.icon(mut k: Kit, name: str, x: f32, y: f32, alpha: f32) {
     let a = art.find(name)
     k.c.art(gfx.box(x, y, a.2.to_f32() / 2.0, a.3.to_f32() / 2.0), a, alpha, .None)
@@ -183,6 +197,7 @@ pub fn Kit.group(mut k: Kit, b: gfx.Box, title: str) needs { mac.Sys } {
 
 /// The face of a push button.
 pub fn Kit.plate(mut k: Kit, id: u64, b: gfx.Box, hot: bool, down: bool, on: bool, chief: bool) {
+    if k.watch { k.solids.push(b) }
     let g = k.glow(id, hot && on, 160.0)
     if !on { k.c.panel(b, gfx.ink(0xf4f4f4), gfx.ink(0xf4f4f4), 3.0, gfx.ink(0xadb2b5), 1.0); return }
     if down { k.c.glass(b, gfx.ink(0xe5f4fc), gfx.ink(0x98d1ef), gfx.ink(0x68b3db), 3.0, gfx.ink(0x2c628b)); return }
@@ -362,6 +377,7 @@ pub fn Kit.focus_on(mut k: Kit, name: str) { k.m.focus = id(name) }
 
 /// The white box a field sits in, blue while it is being typed in.
 fn Kit.field_box(mut k: Kit, i: u64, b: gfx.Box, focused: bool) {
+    if k.watch { k.solids.push(b) }
     let g = k.glow(sub_id(i, 5), focused, 140.0)
     let h = k.glow(sub_id(i, 6), k.over(b), 140.0)
     let top = gfx.ink(0xabadb3).mix(gfx.ink(0x5794bf), std.f32.max(h * 0.6, 0.0)).mix(gfx.ink(0x0957bc), g)
@@ -627,7 +643,38 @@ fn Kit.list_panel(mut k: Kit, p: Popup, mut path: Vec<u64>, mut boxes: Vec<gfx.B
 }
 
 /// Menus and tips, over everything else. Call last.
+/// How far two boxes run into each other, across and down.
+fn meet(a: gfx.Box, b: gfx.Box) -> (f32, f32) { (std.f32.min(a.right(), b.right()) - std.f32.max(a.x, b.x), std.f32.min(a.bottom(), b.bottom()) - std.f32.max(a.y, b.y)) }
+/// Finds words that run off the window, are cut off, or run into other words or the edge of a control.
+fn Kit.audit(mut k: Kit) {
+    let (marks, solids) = (std.mem.replace(mut k.marks, []), std.mem.replace(mut k.solids, []))
+    k.watch = false
+    k.looked = marks.len()
+    k.clashes.clear()
+    for n in 0..marks.len() {
+        let m = marks[n].clone()
+        let (_, seen) = meet(m.at, m.clip)
+        if seen <= 1.0 { continue }
+        let typed = false
+        for s in solids {
+            if m.clip.x >= s.x && m.clip.right() <= s.right() && m.clip.y >= s.y && m.clip.bottom() <= s.bottom() { typed = true }
+            let (w, h) = meet(m.at, s)
+            if w > 1.0 && h > 1.0 && !(m.at.x >= s.x && m.at.right() <= s.right() && m.at.y >= s.y && m.at.bottom() <= s.bottom()) { if !typed { k.clashes.push("'${m.s}' crosses the control at ${s.x.to_i64()}, ${s.y.to_i64()}") } }
+        }
+        if typed { continue }
+        if m.at.right() > std.f32.min(m.clip.right(), k.c.w - k.edge) + 0.5 || m.at.x < m.clip.x - 0.5 { k.clashes.push("'${m.s}' is cut off") }
+        for o in n + 1..marks.len() {
+            let (w, h) = meet(m.at, marks[o].at)
+            let (_, there) = meet(marks[o].at, marks[o].clip)
+            if w > 1.0 && h > 1.0 && there > 1.0 { k.clashes.push("'${m.s}' overlaps '${marks[o].s}'") }
+        }
+    }
+}
+/// How wide a column has to be for these labels, with the gap after it.
+pub fn Kit.column(mut k: Kit, labels: [str]) -> f32 needs { mac.Sys } { let w: f32 = 0.0; for s in labels { w = std.f32.max(w, k.l.width(s, BASE)) }; std.f32.ceil(w) + 16.0 }
+
 pub fn Kit.finish(mut k: Kit) needs { mac.Sys } {
+    if k.watch { k.audit() }
     if k.l.stale { k.l.stale = false; k.wake(k.now + 1) }
     let open = std.mem.replace(mut k.m.popup, .None)
     if move open is .Some(q) {

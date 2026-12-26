@@ -261,8 +261,8 @@ pub fn choose(o: Options) needs { mac.Sys, mac.Low, Cap } {
     Cap.present(p)
 }
 priv fn open_camera() needs { mac.Sys, mac.Low, Cap } {
-    let .Some(d) = Cap.camera(Cap.c_camera(), mac.text("vide")) else { stage.tell(.Video { news: .Stopped { kind: .Camera, why: "no camera was found" } }); return }
-    let .Some(i) = Cap.input(Cap.c_input(), d, 0) else { stage.tell(.Video { news: .Stopped { kind: .Camera, why: "Uplink may not use the camera. System Settings, Privacy & Security, Camera has the switch" } }); return }
+    let .Some(d) = Cap.camera(Cap.c_camera(), mac.text("vide")) else { stage.tell(.Video { news: .Stopped { kind: .Camera, why: "No camera found" } }); return }
+    let .Some(i) = Cap.input(Cap.c_input(), d, 0) else { stage.tell(.Video { news: .Stopped { kind: .Camera, why: "Camera unavailable. Check access in System Settings > Privacy & Security > Camera." } }); return }
     let s = mac.Sys.new(Cap.c_session())
     Cap.set_preset(s, mac.text("AVCaptureSessionPreset1280x720"))
     Cap.add_input(s, i)

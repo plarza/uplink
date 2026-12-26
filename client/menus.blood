@@ -20,15 +20,15 @@ pub fn build(a: uplink.App, n: u64) -> Vec<kit.Item> {
     let any = a.conns.len() > 0
     match n {
         0 => {
-            let rows: Vec<(bool, kit.Item)> = [(true, kit.item("Join a Server...", "Ctrl+S", "connect", .Connect)), (true, kit.rule())]
+            let rows: Vec<(bool, kit.Item)> = [(true, kit.item("Join Server...", "Ctrl+S", "connect", .Connect)), (true, kit.rule())]
             for i in 0..a.set.marks.len() { rows.push((true, kit.item(a.set.marks[i].name, "", "server", .OpenMark { row: i }).ticked(live && a.conns[a.at].mark.address == a.set.marks[i].address))) }
             rows.push((true, kit.rule()))
-            rows.push((member(a), kit.item("Invite a Friend...", "", "friend", .Invite)))
+            rows.push((member(a), kit.item("Invite...", "", "friend", .Invite)))
             rows.push((member(a), kit.item("New Channel...", "", "new_room", .NewRoom)))
             rows.push((live, kit.item("People...", "Ctrl+F2", "people", .People)))
             rows.push((admin(a), kit.item("Server Settings...", "", "edit_server", .EditServer)))
             rows.push((true, kit.rule()))
-            rows.push((live, kit.item(if a.recording { "Stop Recording" } else { "Record the Conversation..." }, "Ctrl+Shift+R", if a.recording { "stop" } else { "record" }, .Record)))
+            rows.push((live, kit.item(if a.recording { "Stop Recording" } else { "Record..." }, "Ctrl+Shift+R", if a.recording { "stop" } else { "record" }, .Record)))
             rows.push((true, kit.rule()))
             rows.push((any, kit.item("Disconnect", "Ctrl+D", "leave", .Disconnect)))
             tidy(rows)
@@ -38,31 +38,31 @@ pub fn build(a: uplink.App, n: u64) -> Vec<kit.Item> {
             (true, kit.item("Mute Sound", "Ctrl+Shift+D", "speaker_off_s", .SoundMute).ticked(a.sound_muted)),
             (true, kit.item("Away", "", "o_away", .Away).ticked(a.away)),
             (true, kit.rule()),
-            (live, kit.item(if a.showing.contains(wire.Shown.Screen) { "Stop Sharing Your Screen" } else { "Share Your Screen..." }, "Ctrl+Shift+S", "screen_s", .Screen)),
-            (live, kit.item(if a.showing.contains(wire.Shown.Camera) { "Turn Camera Off" } else { "Turn Camera On" }, "", "camera_s", .Camera)),
+            (live, kit.item(if a.showing.contains(wire.Shown.Screen) { "Stop Sharing" } else { "Share Screen..." }, "Ctrl+Shift+S", "screen_s", .Screen)),
+            (live, kit.item(if a.showing.contains(wire.Shown.Camera) { "Turn Off Camera" } else { "Turn On Camera" }, "", "camera_s", .Camera)),
             (true, kit.rule()),
-            (true, kit.item("Change Name...", "", "pencil", .Nick)),
-            (live, kit.item("Change Picture...", "", "picture", .SetPicture)),
+            (true, kit.item("Change Nickname...", "", "pencil", .Nick)),
+            (live, kit.item("Set Picture...", "", "picture", .SetPicture)),
             (live && a.conns[a.at].me() is .Some(m) && m.avatar != 0, kit.item("Remove Picture", "", "", .DropPicture)),
             (true, kit.rule()),
             (true, kit.more("Microphone", "mic_s", devices(a, true))),
             (true, kit.more("Speakers", "speaker_s", devices(a, false))),
         ])
         2 => tidy([
-            (live, kit.item("Find Someone...", "Ctrl+F", "find", .Find)),
-            (live && !a.conns[a.at].watching.is_empty(), kit.item(if a.apart { "Put the Stream in This Window" } else { "Give the Stream Its Own Window" }, "", "screen_s", .Theatre)),
-            (live && a.conns[a.at].tab >= 2, kit.item("Close This Chat", "Ctrl+W", "close", .CloseTab)),
-            (!live, kit.item("Nothing to show until you join a server", "", "", .None).when(false)),
+            (live, kit.item("Find...", "Ctrl+F", "find", .Find)),
+            (live && !a.conns[a.at].watching.is_empty(), kit.item(if a.apart { "Return Stream to Main Window" } else { "Pop Out Stream" }, "", "screen_s", .Theatre)),
+            (live && a.conns[a.at].tab >= 2, kit.item("Close Chat", "Ctrl+W", "close", .CloseTab)),
+            (!live, kit.item("Find...", "", "", .None).when(false)),
         ])
-        3 => [kit.item("You...", "Alt+P", "", .Settings { page: 0 }), kit.item("Microphone...", "", "mic_s", .Settings { page: 1 }), kit.item("Sound...", "", "speaker_s", .Settings { page: 2 }), kit.item("Shortcuts...", "", "", .Settings { page: 3 })]
-        _ => [kit.item("What Everything Means", "", "guide", .Guide), kit.item(if a.newer.is_empty() { "Check for Updates..." } else { "Restart into Uplink ${a.newer}" }, "", "update", if a.newer.is_empty() { .Update } else { .Restart }), kit.item("About Uplink", "", "logo", .About)]
+        3 => [kit.item("General...", "Alt+P", "", .Settings { page: 0 }), kit.item("Microphone...", "", "mic_s", .Settings { page: 1 }), kit.item("Sound...", "", "speaker_s", .Settings { page: 2 }), kit.item("Shortcuts...", "", "", .Settings { page: 3 })]
+        _ => [kit.item("Icons and Shortcuts", "", "guide", .Guide), kit.item(if a.newer.is_empty() { "Check for Updates..." } else { "Restart to Install ${a.newer}" }, "", "update", if a.newer.is_empty() { .Update } else { .Restart }), kit.item("About Uplink", "", "logo", .About)]
     }
 }
 
 /// The microphones or speakers there are, for choosing one.
 pub fn devices(a: uplink.App, mics: bool) -> Vec<kit.Item> {
     let now = if mics { a.set.mic.device.clone() } else { a.set.ears.device.clone() }
-    let v: Vec<kit.Item> = [kit.item("Same as the Mac", "", "", if mics { .UseMic { id: "" } } else { .UseEars { id: "" } }).ticked(now.is_empty())]
+    let v: Vec<kit.Item> = [kit.item("System Default", "", "", if mics { .UseMic { id: "" } } else { .UseEars { id: "" } }).ticked(now.is_empty())]
     for d in a.devices { if d.2 == mics { v.push(kit.item(d.1, "", "", if mics { .UseMic { id: d.0.clone() } } else { .UseEars { id: d.0.clone() } }).ticked(d.0 == now)) } }
     v
 }
@@ -73,7 +73,7 @@ pub fn leaf(a: uplink.App, what: uplink.Pick) -> Vec<kit.Item> {
     let (boss, mate) = (admin(a), member(a))
     match what {
         .Server => tidy([
-            (mate, kit.item("Invite a Friend...", "", "friend", .Invite)), (mate, kit.item("New Channel...", "", "new_room", .NewRoom)), (true, kit.item("People...", "", "people", .People)), (boss, kit.item("Server Settings...", "", "edit_server", .EditServer)),
+            (mate, kit.item("Invite...", "", "friend", .Invite)), (mate, kit.item("New Channel...", "", "new_room", .NewRoom)), (true, kit.item("People...", "", "people", .People)), (boss, kit.item("Server Settings...", "", "edit_server", .EditServer)),
             (true, kit.rule()), (true, kit.item("Disconnect", "", "leave", .Disconnect)),
         ])
         .Channel { id } => {
@@ -88,7 +88,7 @@ pub fn leaf(a: uplink.App, what: uplink.Pick) -> Vec<kit.Item> {
             let p = c.client(id) ?? return []
             if id == c.you {
                 return [
-                    kit.item("Change Name...", "", "pencil", .Nick), kit.item("Change Picture...", "", "picture", .SetPicture), kit.rule(),
+                    kit.item("Change Nickname...", "", "pencil", .Nick), kit.item("Set Picture...", "", "picture", .SetPicture), kit.rule(),
                     kit.item("Mute Microphone", "", "mic_off_s", .MicMute).ticked(a.mic_muted), kit.item("Mute Sound", "", "speaker_off_s", .SoundMute).ticked(a.sound_muted), kit.item("Away", "", "o_away", .Away).ticked(a.away),
                 ]
             }
@@ -97,9 +97,9 @@ pub fn leaf(a: uplink.App, what: uplink.Pick) -> Vec<kit.Item> {
             let rows: Vec<(bool, kit.Item)> = [(true, kit.item("Message", "", "bubble", .Chat { client: id })), (true, kit.item("Call", "", "phone", .Call { client: id })), (true, kit.item("Poke...", "", "poke", .Poke { client: id }))]
             for s in p.showing { rows.push((c.here() == p.channel, kit.item(if s.kind == .Screen { "Watch Screen" } else { "Watch Camera" }, "", if s.kind == .Screen { "screen_s" } else { "camera_s" }, .Watch { client: id, kind: s.kind }).ticked(c.watching.contains((id, s.kind))))) }
             rows.push((true, kit.rule()))
-            rows.push((c.here() != p.channel, kit.item("Join Their Channel", "", "join", .Join { channel: p.channel })))
-            rows.push((boss && c.here() != p.channel, kit.item("Bring Them Here", "", "bring", .Bring { client: id })))
-            rows.push((true, kit.item("Mute for Me", "", "speaker_off_s", .Mute { client: id }).ticked(a.set.is_muted(p.uid))))
+            rows.push((c.here() != p.channel, kit.item("Join Channel", "", "join", .Join { channel: p.channel })))
+            rows.push((boss && c.here() != p.channel, kit.item("Move to My Channel", "", "bring", .Bring { client: id })))
+            rows.push((true, kit.item("Mute", "", "speaker_off_s", .Mute { client: id }).ticked(a.set.is_muted(p.uid))))
             rows.push((true, kit.rule()))
             rows.push((boss, kit.more("Role", "crown", roles)))
             rows.push((boss, kit.item("Kick...", "", "kick", .Kick { client: id })))

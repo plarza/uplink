@@ -540,7 +540,7 @@ priv fn play(l: Lines, gpu: gfx.Gpu, mut k: kit.Kit, mut a: App, mut wins: Vec<W
         "pick" => if a.live() { for p in a.conns[a.at].clients.clone() { if p.nick == rest { a.conns[a.at].pick = .Client { id: p.id } } } }
         "call" => if a.live() { for p in a.conns[a.at].clients.clone() { if p.nick == rest { a.act(.Call { client: p.id }) } } }
         "answer" => if a.live() { for r in a.conns[a.at].rung.clone() { a.up(.Answer { client: r.0, yes: true }) } }
-        "open" => { let c: act.Cmd = match w[1] { "settings" => .Settings { page: if w.len() > 2 { std.num.parse_u64(w[2]) ?? 0 } else { 0 } }, "connect" => .Connect, "room" => .NewRoom, "editroom" => .EditRoom { channel: 1 }, "share" => .Screen, "files" => .Files { channel: 1 }, "people" => .People, "server" => .EditServer, "invite" => .Invite, "about" => .About, "guide" => .Guide, "nick" => .Nick, "code" => .NewCode, "find" => .Find, _ => .None }; a.act(c) }
+        "open" => { let c: act.Cmd = match w[1] { "settings" => .Settings { page: if w.len() > 2 { std.num.parse_u64(w[2]) ?? 0 } else { 0 } }, "connect" => .Connect, "room" => .NewRoom, "editroom" => .EditRoom { channel: 1 }, "share" => .Screen, "files" => .Files { channel: 1 }, "people" => .People, "server" => .EditServer, "invite" => .Invite, "about" => .About, "guide" => .Guide, "nick" => .Nick, "code" => .NewCode, "find" => .Find, "theatre" => .Theatre, _ => .None }; a.act(c) }
         "close" => for s in mut a.sheets { s.done = true }
         "tab" => if a.live() { a.conns[a.at].tab = std.num.parse_u64(w[1]) ?? 0; a.conns[a.at].tabs[a.conns[a.at].tab].unread = 0 }
         "room" => if a.live() { a.conns[a.at].pick = .Channel { id: (std.num.parse_u64(w[1]) ?? 1).to_u32() } }
@@ -557,6 +557,16 @@ priv fn play(l: Lines, gpu: gfx.Gpu, mut k: kit.Kit, mut a: App, mut wins: Vec<W
             for _ in 0..3u64 { pass(l, mut k, mut a, mut wins, i, tags); std.sys.Clock.sleep(std.time.millis(64)) }
             pass(l, mut k, mut a, mut wins, i, tags)
             if (try gpu.shoot(k.c, k.l)).ok() is .Some(px) { let _ = try std.sys.Fs.write("${w[1]}.${(wins[i].w * 2.0).to_u32()}x${(wins[i].h * 2.0).to_u32()}", px) }
+        }
+        // Tells what overlaps in a window, the front one or the main one.
+        "audit" => {
+            let i = if rest.ends_with("main") { 0 } else { top }
+            for _ in 0..3u64 { pass(l, mut k, mut a, mut wins, i, tags); std.sys.Clock.sleep(std.time.millis(64)) }
+            k.watch = true
+            k.looked = 0
+            pass(l, mut k, mut a, mut wins, i, tags)
+            std.sys.Stdio.eprintln("audit $rest: ${k.clashes.len()} clashes in ${k.looked} pieces of text")
+            for c in k.clashes { std.sys.Stdio.eprintln("  $c") }
         }
         "time" => {
             let from = std.sys.Clock.now()

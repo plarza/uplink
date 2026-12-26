@@ -1,0 +1,20 @@
+namespace audio
+
+test "pressing a button over and over leaves one announcement, not a queue" {
+    let sounds: Map<str, Vec<f32>> = Map.new()
+    for n in ["sound_muted", "sound_resumed", "startup"] { sounds.insert(n.clone(), Vec.filled(96000, 0.5f32)) }
+    let clips: Vec<Clip> = []
+    let mix: Vec<f32> = Vec.filled(PIECE * 2, 0.0f32)
+    for n in 0..32u64 { say(mut clips, sounds, if n % 2 == 0 { "sound_muted" } else { "sound_resumed" }); play_clips(mut clips, sounds, mut mix, 1.0) }
+    for _ in 0..FADE / PIECE + 1 { play_clips(mut clips, sounds, mut mix, 1.0) }
+    assert clips.len() == 1
+    assert clips[0].name == "sound_resumed"
+    // The opening sound is never cut, and only the newest announcement waits for it.
+    clips.clear()
+    say(mut clips, sounds, "startup")
+    for n in 0..8u64 { say(mut clips, sounds, if n % 2 == 0 { "sound_muted" } else { "sound_resumed" }) }
+    assert clips.len() == 2
+    for _ in 0..48000 / PIECE + 1 { play_clips(mut clips, sounds, mut mix, 1.0) }
+    assert clips.len() == 1
+    assert clips[0].at < 48000
+}

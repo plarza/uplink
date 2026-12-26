@@ -43,15 +43,15 @@ fn split_line(mut k: kit.Kit, name: str, b: gfx.Box, upright: bool) -> Option<f3
 }
 
 /// Where everything under the toolbar starts.
-priv const TOP: f32 = 133.0
+priv const TOP: f32 = 118.0
 
 pub fn main_window(mut k: kit.Kit, mut a: App) needs { mac.Sys } {
     let inside = glass(mut k, "Uplink", true)
     let (w, h) = (k.c.w, k.c.h)
     menu_bar(mut k, mut a, gfx.box(inside.x, inside.y, inside.w, 29.0))
     if a.conns.is_empty() { welcome(mut k, mut a, gfx.box(inside.x, inside.y + 29.0, inside.w, inside.h - 29.0)); return }
-    toolbar(mut k, mut a, gfx.box(inside.x, inside.y + 29.0, inside.w, 59.0))
-    let chat_h = std.f32.clamp(a.set.chat, 72.0, std.f32.max(h - TOP - 330.0, 72.0))
+    toolbar(mut k, mut a, gfx.box(inside.x, inside.y + 29.0, inside.w, 44.0))
+    let chat_h = std.f32.clamp(a.set.chat, 72.0, std.f32.max(h - TOP - 398.0, 72.0))
     let chat = gfx.box(17.0, h - 119.0 - chat_h, w - 34.0, chat_h)
     let views = gfx.box(17.0, TOP, w - 34.0, chat.y - 7.0 - TOP)
     k.c.panel(views, gfx.ink(0xf3f5f7), gfx.ink(0xf3f5f7), 0.0, LOW, 1.0)
@@ -70,7 +70,7 @@ pub fn main_window(mut k: kit.Kit, mut a: App) needs { mac.Sys } {
         stream_view(mut k, mut a, gfx.box(inner.x, inner.bottom() - tall, inner.w, tall))
     } else { info_view(mut k, mut a, inner) }
     if split_line(mut k, "split tree", gfx.box(tree.right(), tree.y, 6.0, tree.h), true) is .Some(x) { a.set.tree = std.f32.clamp((x - 3.0 - tree.x) / (views.w - 6.0), 0.1, 0.9); a.save = true }
-    if split_line(mut k, "split chat", gfx.box(17.0, views.bottom(), w - 34.0, 7.0), false) is .Some(y) { a.set.chat = std.f32.clamp(h - 119.0 - y - 3.5, 72.0, std.f32.max(h - TOP - 330.0, 72.0)); a.save = true }
+    if split_line(mut k, "split chat", gfx.box(17.0, views.bottom(), w - 34.0, 7.0), false) is .Some(y) { a.set.chat = std.f32.clamp(h - 119.0 - y - 3.5, 72.0, std.f32.max(h - TOP - 398.0, 72.0)); a.save = true }
     k.c.panel(chat, gfx.ink(0xf4f6f8), gfx.ink(0xf4f6f8), 0.0, LOW, 1.0)
     k.c.panel(gfx.box(chat.x + 2.0, chat.y + 2.0, chat.w - 4.0, chat.h - 6.0), kit.WHITE, kit.WHITE, 0.0, gfx.ink(0xc6ccd8), 1.0)
     chat_log(mut k, mut a, gfx.box(chat.x + 3.0, chat.y + 3.0, chat.w - 6.0, chat.h - 8.0))
@@ -90,10 +90,8 @@ fn welcome(mut k: kit.Kit, mut a: App, b: gfx.Box) needs { mac.Sys } {
     let w = std.f32.min(b.w - 80.0, 520.0)
     let y = b.y + 52.0
     let blue = gfx.ink(0x10307e)
-    let _ = k.mid("Welcome to Uplink", x, y, gfx.Type { size: 25.0 }, blue)
-    y += 30.0
-    let _ = k.mid("Talk, call and share your screen on your own server.", x, y, kit.BASE, SOFT)
-    y += 34.0
+    let _ = k.mid("Join a server", x, y, gfx.Type { size: 25.0 }, blue)
+    y += 40.0
     if !a.trouble.is_empty() {
         let lines = k.l.wrap(a.trouble, kit.BASE, w - 48.0)
         let tall = lines.len().to_f32() * 19.0 + 14.0
@@ -102,13 +100,12 @@ fn welcome(mut k: kit.Kit, mut a: App, b: gfx.Box) needs { mac.Sys } {
         for n in 0..lines.len() { let _ = k.mid(a.trouble[lines[n].0..lines[n].1], x + 38.0, y + 16.5 + n.to_f32() * 19.0, kit.BASE, kit.TEXT) }
         y += tall + 22.0
     }
-    label(mut k, "Your name", x, y)
+    label(mut k, "Nickname", x, y)
     y += 14.0
     let nick = a.set.nick.clone()
-    if k.field("me", gfx.box(x, y, 220.0, 30.0), mut nick, "What people see", false, 30) == .Changed { a.set.nick = nick; a.save = true }
+    if k.field("me", gfx.box(x, y, 220.0, 30.0), mut nick, "", false, 30) == .Changed { a.set.nick = nick; a.save = true }
     y += 54.0
-    let t = k.mid("Got an invite link?", x, y, kit.BOLD, kit.TEXT)
-    let _ = k.mid("Paste it here, or just click it wherever it was sent to you.", t + 8.0, y, kit.BASE, SOFT)
+    label(mut k, "Invite link", x, y)
     y += 14.0
     if a.focus_chat { a.focus_chat = false }
     let link = a.link.clone()
@@ -118,12 +115,15 @@ fn welcome(mut k: kit.Kit, mut a: App, b: gfx.Box) needs { mac.Sys } {
     if k.push("join", gfx.box(x + w - 94.0, y + 1.0, 94.0, 28.0), "Join", ready, k.m.focus == kit.id("invite")) || (did == .Done && ready) { let (m, token) = read_link(a.link); a.link = ""; a.connect(m, token); return }
     y += 58.0
     if a.set.marks.is_empty() {
-        label(mut k, "No server yet?", x, y)
-        y += 24.0
-        for s in ["One of you needs a computer that stays on, with Linux. Run the installer that comes", "with Uplink there, and it prints your first invite link."] { let _ = k.mid(s, x, y, kit.BASE, SOFT); y += 20.0 }
+        let t = k.mid("Host your own: ", x, y, kit.BASE, SOFT)
+        let to = "github.com/plarza/uplink"
+        let r = gfx.box(t, y - 9.0, k.l.width(to, kit.BASE), 18.0)
+        let _ = k.mid(to, t, y, kit.BASE, gfx.ink(0x0645c8))
+        if k.over(r) { k.cursor = .Hand }
+        if k.click(kit.id("host"), r) { k.chosen = .Some(.OpenUrl { url: "https://$to#run-a-server" }) }
         return
     }
-    label(mut k, "Your servers", x, y)
+    label(mut k, "Servers", x, y)
     y += 14.0
     let go: Option<act.Cmd> = .None
     for n in 0..a.set.marks.len() {
@@ -136,7 +136,7 @@ fn welcome(mut k: kit.Kit, mut a: App, b: gfx.Box) needs { mac.Sys } {
         let _ = k.mid(name, x + 48.0, y + 16.0, kit.BOLD, kit.TEXT)
         let _ = k.mid(a.set.marks[n].address, x + 48.0, y + 33.0, kit.SMALL, SOFT)
         if k.button("go $n", gfx.box(r.right() - 106.0, y + 9.0, 94.0, 28.0), "Connect", true) || (k.pressed(r) && k.m.input.twice) { go = .Some(.OpenMark { row: n }) }
-        if k.right_pressed(r) { k.open_menu(k.m.input.x, k.m.input.y, [kit.item("Connect", "", "connect", .OpenMark { row: n }), kit.rule(), kit.item("Forget This Server", "", "trash", .Forget { row: n })]) }
+        if k.right_pressed(r) { k.open_menu(k.m.input.x, k.m.input.y, [kit.item("Connect", "", "connect", .OpenMark { row: n }), kit.rule(), kit.item("Remove", "", "trash", .Forget { row: n })]) }
         y += 45.0
     }
     if go is .Some(c) { k.chosen = .Some(c) }
@@ -175,12 +175,10 @@ fn menu_bar(mut k: kit.Kit, mut a: App, b: gfx.Box) needs { mac.Sys } {
 
 /// A button of the toolbar: a picture, and under it what it does or how things are. `words` are all it can say, and it is
 /// as wide as the longest, so that nothing beside it moves when it says another.
-fn tool(mut k: kit.Kit, name: str, icon: str, words: [str], say: u64, mut x: f32, y: f32, tip: str, lit: bool, on: bool) -> bool needs { mac.Sys } {
+fn tool(mut k: kit.Kit, name: str, icon: str, mut x: f32, y: f32, tip: str, lit: bool, on: bool) -> bool needs { mac.Sys } {
     let i = kit.id("tool $name")
-    let label = words[say].clone()
-    let wide: f32 = 66.0
-    for w in words { wide = std.f32.max(wide, std.f32.round(k.l.width(w, kit.SMALL) + 18.0)) }
-    let r = gfx.box(x, y, wide, 53.0)
+    let wide: f32 = 46.0
+    let r = gfx.box(x, y, wide, 38.0)
     x += wide + 3.0
     let hot = k.over(r) && on
     let g = k.glow(i, hot || lit, 140.0)
@@ -188,14 +186,11 @@ fn tool(mut k: kit.Kit, name: str, icon: str, words: [str], say: u64, mut x: f32
         let pressed = lit || (k.m.grip == i && hot)
         k.c.glass(r, gfx.ink(if pressed { 0xdce9f5 } else { 0xf7fbfe }).fade(g), gfx.ink(if pressed { 0xb9d4ec } else { 0xe2eefa }).fade(g), gfx.ink(if pressed { 0xcfe2f4 } else { 0xd3e5f7 }).fade(g), 3.0, gfx.ink(0x8fb1d2).fade(g))
     }
-    k.icon_in(icon, gfx.box(r.x + wide / 2.0 - 15.0, y + 3.0, 30.0, 30.0), if on { 1.0 } else { 0.4 })
-    let w = k.l.width(label, kit.SMALL)
-    let off = icon.ends_with("_off") || icon == "phone_down"
-    let _ = k.mid(label, std.f32.round(r.x + (wide - w) / 2.0), y + 43.0, kit.SMALL, if !on { gfx.ink(0x8d8d8d) } else if off { gfx.ink(0xa81b12) } else { kit.TEXT })
+    k.icon_in(icon, gfx.box(r.x + wide / 2.0 - 15.0, y + 4.0, 30.0, 30.0), if on { 1.0 } else { 0.4 })
     k.tip(i, r, tip)
     on && k.click(i, r)
 }
-fn tool_rule(mut k: kit.Kit, mut x: f32, y: f32) { k.c.fill(gfx.box(x + 4.0, y + 4.0, 1.0, 45.0), gfx.ink(0xc9c9c9)); k.c.fill(gfx.box(x + 5.0, y + 4.0, 1.0, 45.0), kit.WHITE); x += 13.0 }
+fn tool_rule(mut k: kit.Kit, mut x: f32, y: f32) { k.c.fill(gfx.box(x + 4.0, y + 4.0, 1.0, 30.0), gfx.ink(0xc9c9c9)); k.c.fill(gfx.box(x + 5.0, y + 4.0, 1.0, 30.0), kit.WHITE); x += 13.0 }
 
 fn toolbar(mut k: kit.Kit, mut a: App, b: gfx.Box) needs { mac.Sys } {
     k.c.panel(gfx.box(b.x, b.y, b.w, b.h - 1.0), gfx.ink(0xf4f4f4), gfx.ink(0xe9e9e9), 0.0, gfx.NONE, 0.0)
@@ -204,18 +199,18 @@ fn toolbar(mut k: kit.Kit, mut a: App, b: gfx.Box) needs { mac.Sys } {
     let on = a.live()
     let c = a.conns[a.at]
     let mic = !a.mic_muted && a.no_mic.is_empty()
-    if tool(mut k, "mic", if mic { "mic" } else { "mic_off" }, ["Mic on", "Mic off", "No mic"], if !a.no_mic.is_empty() { 2 } else if a.mic_muted { 1 } else { 0 }, mut x, y, if !a.no_mic.is_empty() { "The microphone does not work: ${a.no_mic}" } else if a.mic_muted { "Nobody can hear you. Click to talk again" } else { "Click so that nobody can hear you" }, false, true) { k.chosen = .Some(if a.no_mic.is_empty() { .MicMute } else { .Settings { page: 1 } }) }
-    if tool(mut k, "sound", if a.sound_muted { "speaker_off" } else { "speaker" }, ["Sound on", "Sound off"], if a.sound_muted { 1 } else { 0 }, mut x, y, if a.sound_muted { "You hear nobody. Click to listen again" } else { "Click to hear nobody" }, false, true) { k.chosen = .Some(.SoundMute) }
+    if tool(mut k, "mic", if mic { "mic" } else { "mic_off" }, mut x, y, if !a.no_mic.is_empty() { "${a.no_mic}" } else if a.mic_muted { "Unmute microphone (⇧⌘M)" } else { "Mute microphone (⇧⌘M)" }, false, true) { k.chosen = .Some(if a.no_mic.is_empty() { .MicMute } else { .Settings { page: 1 } }) }
+    if tool(mut k, "sound", if a.sound_muted { "speaker_off" } else { "speaker" }, mut x, y, if a.sound_muted { "Unmute sound (⇧⌘D)" } else { "Mute sound (⇧⌘D)" }, false, true) { k.chosen = .Some(.SoundMute) }
     tool_rule(mut k, mut x, y)
     let (screen, camera) = (a.showing.contains(wire.Shown.Screen), a.showing.contains(wire.Shown.Camera))
-    if tool(mut k, "screen", "screen", ["Share screen", "Stop sharing"], if screen { 1 } else { 0 }, mut x, y, if screen { "People in your channel can watch your screen now. Click to stop" } else { "Show a screen or a window to the people in your channel" }, screen, on) { k.chosen = .Some(.Screen) }
-    if tool(mut k, "camera", "camera", ["Camera", "Stop camera"], if camera { 1 } else { 0 }, mut x, y, if camera { "People in your channel can see you. Click to stop" } else { "Show yourself to the people in your channel" }, camera, on) { k.chosen = .Some(.Camera) }
+    if tool(mut k, "screen", "screen", mut x, y, if screen { "Stop sharing (⇧⌘S)" } else { "Share your screen (⇧⌘S)" }, screen, on) { k.chosen = .Some(.Screen) }
+    if tool(mut k, "camera", "camera", mut x, y, if camera { "Turn off camera" } else { "Turn on camera" }, camera, on) { k.chosen = .Some(.Camera) }
     tool_rule(mut k, mut x, y)
-    if c.role().is(.Member) { if tool(mut k, "invite", "invite", ["Invite"], 0, mut x, y, "Get a link that lets a friend join", false, on) { k.chosen = .Some(.Invite) } }
+    if c.role().is(.Member) { if tool(mut k, "invite", "invite", mut x, y, "Invite", false, on) { k.chosen = .Some(.Invite) } }
     // Last, since these come and go: the way out of a call, and a newer version that waits.
     let calling = !c.ringing.is_empty()
-    if c.before_call != 0 || calling { if tool(mut k, "hang", "phone_down", ["Hang up", "Stop calling"], if calling { 1 } else { 0 }, mut x, y, if calling { "Give up on the call" } else { "Leave the call and go back to your channel" }, true, true) { k.chosen = .Some(.HangUp) } }
-    if !a.newer.is_empty() { let z = b.right() - 80.0; if z >= x { if tool(mut k, "update", "update", ["Update"], 0, mut z, y, "Uplink ${a.newer} is here. Click to restart into it; it takes a second", false, true) { k.chosen = .Some(.Restart) } } }
+    if c.before_call != 0 || calling { if tool(mut k, "hang", "phone_down", mut x, y, if calling { "Cancel call" } else { "Leave call" }, true, true) { k.chosen = .Some(.HangUp) } }
+    if !a.newer.is_empty() { let z = b.right() - 53.0; if z >= x { if tool(mut k, "update", "update", mut z, y, "Restart to install ${a.newer}", false, true) { k.chosen = .Some(.Restart) } } }
 }
 
 // ---- Who is where ----
@@ -305,7 +300,7 @@ fn tree_view(mut k: kit.Kit, mut a: App, whole: gfx.Box) needs { mac.Sys } {
                 if hot && !here && !dragging && shut.is_none() && c.stage == .On { if chip(mut k, "join $id", "", "Join", "Join", mut e, y, "") { k.chosen = .Some(.Join { channel: id }) }; if e < r.right() - 6.0 && k.m.input.x > e { used = true } }
                 else {
                     if ch.room.max > 0 { let t = "${c.count(id)}/${ch.room.max}"; let w = k.l.width(t, kit.SMALL); let _ = k.mid(t, e - w, y, kit.SMALL, SOFT); e -= w + 8.0 }
-                    if ch.room.default { badge(mut k, "house", mut e, y, "People arrive in this channel") }
+                    if ch.room.default { badge(mut k, "house", mut e, y, "Default channel") }
                 }
                 if shut is .Some(why) { k.tip(kit.sub_id(kit.id("shut"), id.to_u64()), gfx.box(x, r.y, 24.0, 24.0), why) }
                 let s = k.l.fit(ch.room.name, if here { kit.BOLD } else { kit.BASE }, e - x - 30.0)
@@ -323,19 +318,19 @@ fn tree_view(mut k: kit.Kit, mut a: App, whole: gfx.Box) needs { mac.Sys } {
                 if talk { let g = k.glow(kit.sub_id(kit.id("talk"), id.to_u64()), true, 120.0); k.c.shadow(gfx.box(x + 4.0, y - 6.0, 12.0, 12.0), gfx.ink(0x35c3f5).fade(0.75 * g), 6.0, 7.0) }
                 let ball = gfx.box(x, y - 10.0, 20.0, 20.0)
                 k.icon_in(if talk { "ball_on" } else if p.status.away { "o_away" } else { "ball_off" }, ball, dim)
-                k.tip(kit.sub_id(kit.id("ball"), id.to_u64()), ball, if talk { "Talking" } else if p.status.away { "Away" } else { "Not talking" })
+                k.tip(kit.sub_id(kit.id("ball"), id.to_u64()), ball, if talk { "Talking" } else if p.status.away { "Away" } else { "Online" })
                 let e = end
                 let near = p.channel == c.here()
                 // Each sign has its own column, so one that comes or goes moves none of the others.
-                if p.status.mic_muted || p.status.no_mic { let z = e; badge(mut k, "mic_off_s", mut z, y, if p.status.no_mic { "Has no working microphone" } else { "Their microphone is off" }) }
+                if p.status.mic_muted || p.status.no_mic { let z = e; badge(mut k, "mic_off_s", mut z, y, if p.status.no_mic { "No microphone" } else { "Muted" }) }
                 e -= 23.0
-                if p.status.sound_muted || muted { let z = e; if muted { badge(mut k, "local_mute", mut z, y, "You muted them. Only you do not hear them") } else { badge(mut k, "speaker_off_s", mut z, y, "Hears nobody: their sound is off") } }
+                if p.status.sound_muted || muted { let z = e; if muted { badge(mut k, "local_mute", mut z, y, "Muted by you") } else { badge(mut k, "speaker_off_s", mut z, y, "Sound off") } }
                 e -= 23.0
-                if p.status.recording { badge(mut k, "record", mut e, y, "Recording this conversation") }
+                if p.status.recording { badge(mut k, "record", mut e, y, "Recording") }
                 for s in p.showing {
                     let (icon, seen) = (if s.kind == .Screen { "screen_s" } else { "camera_s" }, c.watching.contains((id, s.kind)))
-                    if near { let z = e; if chip(mut k, "watch $id $icon", icon, if seen { "Hide" } else if mine { "Yours" } else { "Watch" }, "Watch", mut e, y, if s.kind == .Screen { "Their screen: ${s.w} x ${s.h}, ${s.fps} a second" } else { "Their camera" }) { k.chosen = .Some(.Watch { client: id, kind: s.kind }) }; if k.over(r) && k.m.input.x > e && k.m.input.x < z { used = true } }
-                    else { badge(mut k, icon, mut e, y, if s.kind == .Screen { "Sharing their screen. Join their channel to watch" } else { "Their camera is on. Join their channel to watch" }) }
+                    if near { let z = e; if chip(mut k, "watch $id $icon", icon, if seen { "Stop" } else if mine { "Preview" } else { "Watch" }, "Watch", mut e, y, if s.kind == .Screen { "${s.w} × ${s.h}, ${s.fps} fps" } else { "Camera" }) { k.chosen = .Some(.Watch { client: id, kind: s.kind }) }; if k.over(r) && k.m.input.x > e && k.m.input.x < z { used = true } }
+                    else { badge(mut k, icon, mut e, y, if s.kind == .Screen { "Sharing screen" } else { "Camera on" }) }
                 }
                 let ty = if mine { kit.BOLD } else { kit.BASE }
                 let tail = if p.status.away { "away" } else if p.role == .Guest { "guest" } else { "" }
@@ -390,7 +385,7 @@ fn find_bar(mut k: kit.Kit, mut a: App, b: gfx.Box) needs { mac.Sys } {
     k.c.panel(b, gfx.ink(0xf1f1f1), gfx.ink(0xe8e8e8), 0.0, gfx.NONE, 0.0)
     let s = if a.find is .Some(f) { f.clone() } else { "" }
     if a.find_now { a.find_now = false; k.m.focus = kit.id("find") }
-    let _ = k.field("find", gfx.box(b.x + 4.0, b.y + 3.0, b.w - 32.0, 22.0), mut s, "Find a person or a channel", false, 64)
+    let _ = k.field("find", gfx.box(b.x + 4.0, b.y + 3.0, b.w - 32.0, 22.0), mut s, "Find", false, 64)
     a.find = .Some(s)
     let q = gfx.box(b.right() - 22.0, b.y + 6.0, 16.0, 16.0)
     k.icon_in("close", q, if k.over(q) { 1.0 } else { 0.6 })
@@ -419,7 +414,7 @@ fn table(mut k: kit.Kit, b: gfx.Box, top: f32, rows: [(str, str)]) -> f32 needs 
     y
 }
 /// The other thing a button may say in the same place.
-priv fn other(s: str) -> str { match s { "Watch screen" | "Watch camera" => "Stop watching", "Call" => "Stop calling", "Add a picture" => "Change picture", "Join" => "Joined", _ => "" } }
+priv fn other(s: str) -> str { match s { "Watch screen" | "Watch camera" => "Stop watching", "Call" => "Cancel call", "Set picture" => "Change picture", "Join" => "Joined", _ => "" } }
 /// Buttons side by side, going to another row when there is no room. One that can say two things is as wide as the longer,
 /// and one with nothing to do is grey in its place.
 fn deeds(mut k: kit.Kit, b: gfx.Box, mut y: f32, list: [(str, str, act.Cmd)]) needs { mac.Sys } {
@@ -470,22 +465,22 @@ fn info_view(mut k: kit.Kit, mut a: App, b: gfx.Box) needs { mac.Sys } {
             let _ = k.mid(s, nx, y, kit.BOLD, gfx.ink(0x10307e))
             y = table(mut k, b, y + 19.4, rows) + 12.0
             let face = avatar(a, p.uid)
-            if mine { deeds(mut k, b, mut y, [("pencil", "Change name", .Nick), ("picture", if face.is_some() { "Change picture" } else { "Add a picture" }, .SetPicture)]); a.under = y - b.y; portrait(mut k, b, y, face); return }
+            if mine { deeds(mut k, b, mut y, [("pencil", "Change nickname", .Nick), ("picture", if face.is_some() { "Change picture" } else { "Set picture" }, .SetPicture)]); a.under = y - b.y; portrait(mut k, b, y, face); return }
             // How loud they are, for this person alone.
             let muted = a.set.is_muted(p.uid)
             let v = if muted { 0.0 } else { percent(a.set.db_of(p.uid)) }
             let q = gfx.box(x, y - 2.0, 24.0, 24.0)
             k.icon_in(if muted { "speaker_off_s" } else { "speaker_s" }, gfx.box(x, y, 20.0, 20.0), 1.0)
-            k.tip(kit.id("mute tip"), q, if muted { "Hear them again" } else { "Mute them, for you alone" })
+            k.tip(kit.id("mute tip"), q, if muted { "Unmute" } else { "Mute" })
             if k.click(kit.id("mute him"), q) { a.loudness(at, p, .None, true) }
             let bar = gfx.box(x + 34.0, y - 3.0, std.f32.max(std.f32.min(b.w - 112.0, 240.0), 60.0), 26.0)
-            k.tip(kit.id("loud tip"), bar, "How loud they are for you")
+            k.tip(kit.id("loud tip"), bar, "Volume")
             if k.slider("loud", bar, mut v, 0.0, 200.0, 5.0) { a.loudness(at, p, .Some(decibels(v)), muted) }
             let _ = k.mid("${v.to_u32()}%", bar.right() + 14.0, y + 10.0, kit.BASE, SOFT)
             y += 34.0
             let list: Vec<(str, str, act.Cmd)> = []
             let near = p.channel == a.conns[at].here()
-            if a.conns[at].ringing.contains(id) { list.push(("phone_down", "Stop calling", .HangUp)) } else { list.push(("phone", "Call", .Call { client: id })) }
+            if a.conns[at].ringing.contains(id) { list.push(("phone_down", "Cancel call", .HangUp)) } else { list.push(("phone", "Call", .Call { client: id })) }
             list.push(("bubble", "Message", .Chat { client: id }))
             list.push(("poke", "Poke", .Poke { client: id }))
             // Last, since it comes and goes.
@@ -498,10 +493,10 @@ fn info_view(mut k: kit.Kit, mut a: App, b: gfx.Box) needs { mac.Sys } {
             let .Some(ch) = a.conns[at].channel(id) else { return }
             let c = a.conns[at]
             let n = c.count(id)
-            let rows: Vec<(str, str)> = [("Name", ch.room.name.clone()), ("People", if n == 0 { "Nobody is here" } else if ch.room.max > 0 { "$n of ${ch.room.max}" } else { "$n" })]
-            rows.push(("Sound", if ch.room.silent { "None. Nobody is heard here" } else if ch.room.music { "Music, in stereo" } else { "Voice" }))
-            if !ch.call { rows.push(("Open to", match ch.room.who { .Guest => "Everyone", .Member => "Members", .Admin => "Admins" })) }
-            if ch.room.temporary { rows.push(("Stays", "Until the last person leaves")) }
+            let rows: Vec<(str, str)> = [("Name", ch.room.name.clone()), ("People", if n == 0 { "0" } else if ch.room.max > 0 { "$n of ${ch.room.max}" } else { "$n" })]
+            rows.push(("Audio", if ch.room.silent { "No voice" } else if ch.room.music { "Stereo" } else { "Voice" }))
+            if !ch.call { rows.push(("Access", match ch.room.who { .Guest => "Everyone", .Member => "Members", .Admin => "Admins" })) }
+            if ch.room.temporary { rows.push(("Type", "Temporary")) }
             y = table(mut k, b, y, rows) + 10.0
             if !ch.room.about.is_empty() { y += rich_block(mut k, rich.parse(ch.room.about), gfx.box(x, y - 8.0, b.w - 20.0, b.bottom() - y), kit.TEXT) - y + 14.0 }
             let list: Vec<(str, str, act.Cmd)> = []
@@ -513,8 +508,8 @@ fn info_view(mut k: kit.Kit, mut a: App, b: gfx.Box) needs { mac.Sys } {
         }
         .Server => {
             let c = a.conns[at]
-            if c.stage != .On { let _ = table(mut k, b, y, [("Name", c.server.name.clone()), ("Address", c.mark.address.clone()), ("Status", if c.stage == .Trying { "Connecting..." } else { "Connection lost, trying again..." })]); return }
-            y = table(mut k, b, y, [("Name", c.server.name.clone()), ("Address", c.mark.address.clone()), ("Version", "${c.server.version} [Stable] on ${c.server.platform}"), ("Uptime", exactly(a.unix - std.num.min(c.server.started, a.unix))), ("People", "${c.clients.len()} here now"), ("Ping", "${std.num.max(c.ping, 1)} ms"), ("Encryption", "AES-256-GCM")]) + 10.0
+            if c.stage != .On { let _ = table(mut k, b, y, [("Name", c.server.name.clone()), ("Address", c.mark.address.clone()), ("Status", if c.stage == .Trying { "Connecting..." } else { "Reconnecting..." })]); return }
+            y = table(mut k, b, y, [("Name", c.server.name.clone()), ("Address", c.mark.address.clone()), ("Version", "${c.server.version} [Stable] on ${c.server.platform}"), ("Uptime", exactly(a.unix - std.num.min(c.server.started, a.unix))), ("People", "${c.clients.len()} online"), ("Ping", "${std.num.max(c.ping, 1)} ms"), ("Encryption", "AES-256-GCM")]) + 10.0
             let list: Vec<(str, str, act.Cmd)> = []
             if c.role().is(.Member) { list.push(("friend", "Invite", .Invite)); list.push(("new_room", "New channel", .NewRoom)) }
             list.push(("people", "People", .People))
@@ -576,19 +571,24 @@ pub fn stream_view(mut k: kit.Kit, mut a: App, b: gfx.Box) needs { mac.Sys } {
             let (w, h) = (f.4.to_f32() * s, f.5.to_f32() * s)
             k.c.film(gfx.box(std.f32.round(cell.x + (cell.w - w) / 2.0), std.f32.round(cell.y + (cell.h - h) / 2.0), w, h), f.3, 0.0)
         }
-        if !got { let s = "Waiting for $name's ${if kind == .Screen { "screen" } else { "camera" }}..."; let w = k.l.width(s, kit.BASE); let _ = k.mid(s, cell.x + (cell.w - w) / 2.0, cell.y + cell.h / 2.0, kit.BASE, gfx.ink(0xaeb8c4)) }
+        if !got { let s = "Connecting..."; let w = k.l.width(s, kit.BASE); let _ = k.mid(s, cell.x + (cell.w - w) / 2.0, cell.y + cell.h / 2.0, kit.BASE, gfx.ink(0xaeb8c4)) }
         // The strip over the picture comes with the pointer and goes with it.
         let g = k.glow(kit.sub_id(kit.id("strip"), i), k.over(cell), 180.0)
         if g > 0.0 {
-            k.c.panel(gfx.box(cell.x, cell.y, cell.w, 30.0), gfx.Ink { r: 0.0, g: 0.0, b: 0.0, a: 0.72 * g }, gfx.Ink { r: 0.0, g: 0.0, b: 0.0, a: 0.35 * g }, 0.0, gfx.NONE, 0.0)
-            let _ = k.mid(name, cell.x + 10.0, cell.y + 15.0, kit.BOLD, kit.WHITE.fade(g))
-            let q = gfx.box(cell.right() - 26.0, cell.y + 6.0, 18.0, 18.0)
-            k.icon_in("close", q, g * (if k.over(q) { 1.0 } else { 0.7 }))
-            if k.click(kit.sub_id(kit.id("unwatch"), i), q) { k.chosen = .Some(.Watch { client: who, kind }) }
-            let t = gfx.box(cell.right() - 52.0, cell.y + 6.0, 18.0, 18.0)
-            k.icon_in("screen_s", t, g * (if k.over(t) { 1.0 } else { 0.7 }))
-            k.tip(kit.sub_id(kit.id("theatre tip"), i), t, if a.apart { "Back into the window" } else { "Open in a window of its own. A double-click does the same" })
-            if k.click(kit.sub_id(kit.id("theatre"), i), t) || (k.pressed(cell) && k.m.input.twice) { k.chosen = .Some(.Theatre) }
+            // A window of its own has the Mac's buttons in this corner, and they do the rest.
+            let tall: f32 = if a.apart { 40.0 } else { 30.0 }
+            k.c.panel(gfx.box(cell.x, cell.y, cell.w, tall), gfx.Ink { r: 0.0, g: 0.0, b: 0.0, a: 0.72 * g }, gfx.Ink { r: 0.0, g: 0.0, b: 0.0, a: 0.35 * g }, 0.0, gfx.NONE, 0.0)
+            let _ = k.mid(name, cell.x + (if a.apart && i == 0 { 82.0 } else { 10.0 }), cell.y + tall / 2.0, kit.BOLD, kit.WHITE.fade(g))
+            if !a.apart {
+                let q = gfx.box(cell.right() - 26.0, cell.y + 6.0, 18.0, 18.0)
+                k.icon_in("close", q, g * (if k.over(q) { 1.0 } else { 0.7 }))
+                if k.click(kit.sub_id(kit.id("unwatch"), i), q) { k.chosen = .Some(.Watch { client: who, kind }) }
+                let t = gfx.box(cell.right() - 52.0, cell.y + 6.0, 18.0, 18.0)
+                k.icon_in("screen_s", t, g * (if k.over(t) { 1.0 } else { 0.7 }))
+                k.tip(kit.sub_id(kit.id("theatre tip"), i), t, "Pop out")
+                if k.click(kit.sub_id(kit.id("theatre"), i), t) { k.chosen = .Some(.Theatre) }
+            }
+            if k.pressed(cell) && k.m.input.twice { k.chosen = .Some(.Theatre) }
         }
     }
 }
@@ -619,7 +619,7 @@ fn chat_log(mut k: kit.Kit, mut a: App, b: gfx.Box) needs { mac.Sys } {
     total += 3.0
     if n == 0 {
         let t = a.conns[at].tabs[tab].room
-        let s = match t { .Activity => "What happens on the server is told here.", .Channel => "Nothing has been said in ${a.conns[at].tabs[tab].title} yet.", .Private => "Only you and ${a.conns[at].tabs[tab].title} can read what you write here." }
+        let s = match t { .Activity => "No activity yet", .Channel => "No messages yet", .Private => "No messages yet" }
         let _ = k.mid(s, b.x + 12.0, b.y + 16.0, CHAT, SOFT)
     }
     let sid = kit.sub_id(kit.id("log"), a.conns[at].id.to_u64() * 256 + tab)
@@ -724,7 +724,6 @@ fn chat_tabs(mut k: kit.Kit, mut a: App, b: gfx.Box) needs { mac.Sys } {
         let q = gfx.box(r.right() - 22.0, y - 7.0, 15.0, 15.0)
         if extra > 0.0 { k.icon_in("close", q, if k.over(q) { 1.0 } else { 0.55 }) }
         if extra > 0.0 && k.pressed(q) { close = .Some(n) } else if k.pressed(r) { a.conns[at].tab = n; a.conns[at].tabs[n].unread = 0; a.select = .None; k.m.focus = kit.id("say") }
-        k.tip(kit.sub_id(kit.id("chat tip"), n), r, match room { .Activity => "What happens on the server. Write here to reach everyone on it", .Channel => "The chat of the channel you are in", .Private => "Only the two of you see this" })
         x += r.w
     }
     if close is .Some(n) { let _ = try a.conns[at].tabs.remove(n); if a.conns[at].tab >= n && a.conns[at].tab > 0 { a.conns[at].tab -= 1 }; a.select = .None }
@@ -736,7 +735,7 @@ fn composer(mut k: kit.Kit, mut a: App, b: gfx.Box) needs { mac.Sys } {
     let r = gfx.box(b.x + 1.0, b.y, b.w - 33.0, 32.0)
     let s = gfx.box(b.right() - 28.0, b.y + 6.0, 20.0, 20.0)
     k.icon_in("smile", s, 1.0)
-    k.tip(kit.id("smile"), s, "Emoji. Press ⌃⌘Space for all of them")
+    k.tip(kit.id("smile"), s, "Emoji")
     if k.pressed(s) { let rows: Vec<kit.Item> = []; for m in SMILES { rows.push(kit.item("${m.0}  ${m.1}", "", "", .Smiley { text: m.0.clone() })) }; k.open_menu(s.x - 60.0, s.y - 400.0, rows) }
     let at = a.at
     let t = a.conns[at].tab
@@ -752,7 +751,7 @@ fn composer(mut k: kit.Kit, mut a: App, b: gfx.Box) needs { mac.Sys } {
         a.conns[at].tabs[t].back = back
     }
     if mine { for (code, with) in [("b", "b"), ("i", "i"), ("u", "u")] { let i = k.m.input.keys.find_index({ q => q.mods.main() && !q.mods.shift && q.text == code }); if i is .Some(n) { let _ = k.m.input.keys.try_remove(n); k.chosen = .Some(.Format { with: with.clone() }) } } }
-    let hint = match a.conns[at].tabs[t].room { .Activity => "Message everyone on ${a.conns[at].server.name}", _ => "Message ${a.conns[at].tabs[t].title}" }
+    let hint = match a.conns[at].tabs[t].room { .Activity => "Message everyone", _ => "Message ${a.conns[at].tabs[t].title}" }
     let did = k.field("say", r, mut words, hint, false, 4000)
     if did == .Done && a.live() && !words.trim().is_empty() {
         a.conns[at].tabs[t].sent.push(words.clone())
@@ -768,19 +767,19 @@ fn composer(mut k: kit.Kit, mut a: App, b: gfx.Box) needs { mac.Sys } {
 /// How things are, in words: what is on its way, or whether anyone can hear this person.
 fn standing(a: App) -> (str, bool) {
     let c = a.conns[a.at]
-    for j in c.jobs { if !j.over { return ("${if j.up { "Sending" } else { "Getting" }} ${j.name}, ${if j.size == 0 { 0 } else { j.done * 100 / j.size }}%", false) } }
-    match c.stage { .Trying => return ("Connecting...", false), .Lost => return ("Connection lost. Trying again...", true), .On => {} }
+    for j in c.jobs { if !j.over { return ("${if j.up { "Uploading" } else { "Downloading" }} ${j.name}, ${if j.size == 0 { 0 } else { j.done * 100 / j.size }}%", false) } }
+    match c.stage { .Trying => return ("Connecting...", false), .Lost => return ("Reconnecting...", true), .On => {} }
     if !c.ringing.is_empty() { return ("Calling ${if c.client(c.ringing[0]) is .Some(p) { p.nick } else { "" }}...", false) }
-    if !a.no_mic.is_empty() { return ("Nobody can hear you: ${a.no_mic}", true) }
+    if !a.no_mic.is_empty() { return ("${a.no_mic}", true) }
     let here = c.here()
     let room = c.room_name(here)
-    if c.channel(here) is .Some(ch) && ch.room.silent { return ("Nobody is heard in $room", false) }
-    if c.count(here) < 2 { return ("You are alone in $room, so your microphone is off", false) }
-    let all = if c.channel(here) is .Some(ch) && ch.call { let who = "They"; for p in c.clients { if p.channel == here && p.id != c.you { who = p.nick.clone() } }; "$who can hear you" } else { "Everyone in $room can hear you" }
-    if a.mic_muted { return ("Your microphone is off. Nobody can hear you", true) }
+    if c.channel(here) is .Some(ch) && ch.room.silent { return ("$room has no voice", false) }
+    if c.count(here) < 2 { return ("No one else in $room", false) }
+    let all = if c.channel(here) is .Some(ch) && ch.call { let who = ""; for p in c.clients { if p.channel == here && p.id != c.you { who = p.nick.clone() } }; "In a call with $who" } else { "Connected to $room" }
+    if a.mic_muted { return ("Microphone muted", true) }
     if a.set.mic.talk == .Push {
         for h in a.set.hotkeys { if h.deed == .PushToTalk { return (if a.held.contains(Deed.PushToTalk) { all } else { "Hold ${h.label} to talk" }, false) } }
-        return ("Push to talk has no key yet. Click to choose one", true)
+        return ("Push to talk has no key. Click to set one", true)
     }
     (all, false)
 }
@@ -794,7 +793,7 @@ fn status_bar(mut k: kit.Kit, mut a: App, b: gfx.Box) needs { mac.Sys } {
     let t = if c.stage == .On { "${std.num.max(c.ping, 1)} ms" } else { "" }
     let w = k.l.width(t, kit.BASE)
     let _ = k.mid(t, q.x - w - 8.0, y, kit.BASE, SOFT)
-    k.tip(kit.id("ping"), gfx.box(q.x - w - 8.0, b.y, w + 28.0, b.h), "How long it takes to the server and back. Under 60 ms is good")
+    k.tip(kit.id("ping"), gfx.box(q.x - w - 8.0, b.y, w + 28.0, b.h), "Ping")
     let (words, bad) = standing(a)
     let dot = gfx.box(b.x + 10.0, y - 4.0, 8.0, 8.0)
     k.c.panel(dot, if bad { gfx.ink(0xe8685c) } else { gfx.ink(0x86d56b) }, if bad { gfx.ink(0xb3170f) } else { gfx.ink(0x2f9a1c) }, 4.0, gfx.NONE, 0.0)

@@ -137,9 +137,9 @@ pub fn run(l: Lines, bells: std.sync.Sink<Bell>) needs { std.sys.Net, std.sys.Po
                 .File { conn, job, path, size } => files.push(Parcel { conn, job, path, size, at: 0 })
                 .Found { conn, places, key, secret, hello } => {
                     calls.retain { c => c.conn != conn }
-                    if places.is_empty() { tell(conn, .Failed { why: "the address could not be found", again: true }); continue }
+                    if places.is_empty() { tell(conn, .Failed { why: "address not found", again: true }); continue }
                     let ok = try { calls.push(start(conn, places, key, secret, hello, now)?); true } catch { _ => false }
-                    if !ok { tell(conn, .Failed { why: "this identity is damaged", again: false }) }
+                    if !ok { tell(conn, .Failed { why: "invalid identity", again: false }) }
                 }
                 .Close { conn, reason } => {
                     say(mut calls, conn, wire.RAIL_TALK, .Bye { reason })
@@ -188,7 +188,7 @@ pub fn run(l: Lines, bells: std.sync.Sink<Bell>) needs { std.sys.Net, std.sys.Po
         }
         for o in over {
             calls.retain { c => c.conn != o.0 }
-            if o.1 { tell(o.0, .Lost) } else { tell(o.0, .Failed { why: "the server does not answer", again: true }) }
+            if o.1 { tell(o.0, .Lost) } else { tell(o.0, .Failed { why: "no response", again: true }) }
         }
     }
     for c in mut calls { pump(mut c, w, std.sys.Clock.now()) }
@@ -285,7 +285,7 @@ priv fn prove(mut c: Call, from: std.sys.SocketAddr, d: [u8], now: u64) needs { 
     let _ = shake.read2(d[9..])?
     let key = wire.hex(shake.their_static)
     // The key from the invitation, or from the last visit. Anyone else is someone pretending.
-    if !c.key.is_empty() && c.key != key { fail wire.Bad { why: "this is not the server it was: its key has changed. If it was set up again, open a new invitation" } }
+    if !c.key.is_empty() && c.key != key { fail wire.Bad { why: "the server key has changed. Ask for a new invite link" } }
     let three = std.bytes.Bytes.new()
     shake.write3(wire.pack(c.hello), mut three)?
     c.packet.clear()
