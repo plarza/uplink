@@ -1,5 +1,5 @@
 {
-  "version": "0.3.1",
-  "uplinkd-linux-x86_64": "4c3db408edaee60de007b2fd4126b15063905a9388ded993f42a938de9834814",
-  "uplinkd-linux-arm64": "a04c01b30b1410e8dfc8d54c4a85549094e7a64483bc369dc33b7bc1d9a7b2b4"
+  "version": "0.3.2",
+  "uplinkd-linux-x86_64": "4f193f6ac1cffb0b49b84f9f22d3377fb342f1d94fbd19250dd834d74eb0aecc",
+  "uplinkd-linux-arm64": "1baa5eac6bb8b38c88a235a7070854c2f6c004ede51e72c9b8ee0d9edce680c0"
 }
