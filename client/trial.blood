@@ -1,0 +1,84 @@
+/// Runs the whole app out of sight, for tests: a script types and clicks, the microphone hears a made-up voice, the
+/// screen is a moving pattern, and both carry the time they were made, so that the other side can say how old they are.
+namespace trial
+
+pub shareable extern service Exit { fn now(code: i32) = "exit"; }
+
+/// Feeds the script to the app a line at a time. `wait N` pauses for N milliseconds.
+pub fn run(path: str) needs { std.sys.Fs, std.sys.Clock, mac.Sys } {
+    let text = std.sys.Fs.read_text(path) catch { _ => "quit" }
+    for line in text.lines() {
+        let s = line.trim()
+        if s.is_empty() || s.starts_with("#") { continue }
+        if s.starts_with("wait ") { std.sys.Clock.sleep(std.time.millis((std.num.parse_u64(s[5..s.len()].clone()) ?? 0).to_i64())) } else { stage.tell(.Script { line: s }) }
+    }
+}
+
+/// The made-up voice: every even half second of the clock it speaks. How long after that the other side starts to hear
+/// it is how long sound takes from mouth to ear.
+pub fn speaks(now: u64) -> bool { now / 500000000 % 2 == 0 }
+pub fn voice(i: u64) -> f32 { let t = (i % 300).to_f64() / 48000.0; ((std.f64.sin(6.283185307 * 160.0 * t) + 0.5 * std.f64.sin(6.283185307 * 320.0 * t) + 0.3 * std.f64.sin(6.283185307 * 640.0 * t)) * 0.2).to_f32() }
+
+/// What a test heard.
+pub struct Ear { pub quiet: bool, pub times: Vec<u64>, pub loud: u64, pub total: u64, pub missed: u64 }
+pub fn Ear.new() -> Ear { Ear { quiet: true, times: [], loud: 0, total: 0, missed: 0 } }
+/// Takes in a piece of sound that the speakers would be playing now.
+pub fn Ear.hear(mut e: Ear, x: [f32], now: u64) {
+    let sum: f32 = 0.0
+    for v in x { sum += v * v }
+    let on = sum / x.len().to_f32() > 0.0004
+    e.total += 1
+    if on { e.loud += 1 }
+    if on && e.quiet && speaks(now) { e.times.push((now % 500000000) / 1000) }
+    e.quiet = !on
+}
+/// Nothing came to play. When something was meant to, that is a hole.
+pub fn Ear.hush(mut e: Ear, wanted: bool) { e.quiet = true; if wanted { e.total += 1; e.missed += 1 } }
+pub fn middle(v: Vec<u64>) -> u64 { if v.is_empty() { return 0 }; let s = v.clone(); s.sort(); s[s.len() / 2] }
+pub fn worst(v: Vec<u64>) -> u64 { if v.is_empty() { return 0 }; let s = v.clone(); s.sort(); s[s.len() * 95 / 100] }
+
+/// A moving picture with the time in its top left corner: 32 squares, dark or light.
+pub fn picture(w: u64, h: u64, now: u64, n: u64) -> Option<mac.Obj> needs { mac.Sys, video.Cap, std.Unsafe } {
+    let like = mac.Sys.new(mac.Sys.c_dict())
+    let bare = mac.Sys.new(mac.Sys.c_dict())
+    mac.Sys.put(like, bare, mac.text("IOSurfaceProperties"))
+    let out = mac.Out { raw: 0 }
+    let ok = video.Cap.new_pixels(0, mac.size(w), mac.size(h), 875704438, like, mut out) == 0
+    mac.Sys.release(bare)
+    mac.Sys.release(like)
+    if !ok { return .None }
+    let i = mac.from_id(out.raw)
+    let _ = video.Cap.lock(i, 0)
+    let stamp = (now / 1000).to_u32()
+    // Six rows are all there are; each line is a copy of one.
+    let rows: Vec<u8> = Vec.with_capacity(w * 6)
+    for k in 0..6u64 { for x in 0..w { rows.push((40 + ((x + n * 4) / 32 + k) % 6 * 30).to_u8()) } }
+    let top: Vec<u8> = Vec.filled(w, 90u8)
+    for b in 0..32u64 { let v: u8 = if stamp >> b.to_u32() & 1 == 1 { 220 } else { 30 }; for x in b * 16..b * 16 + 16 { top[x] = v } }
+    let (base, step) = (video.Cap.plane(i, mac.size(0)), video.Cap.stride(i, mac.size(0)).to_u64())
+    for y in 0..h { let k = (y + n * 2) / 32 % 6; let _ = mac.Sys.copy_in(base.byte_add(y * step), if y < 32 { top.view_of()[0..w] } else { rows.view_of()[k * w..(k + 1) * w] }, mac.size(w)) }
+    let grey: Vec<u8> = Vec.filled(w, 128u8)
+    for y in 0..h / 2 { let _ = mac.Sys.copy_in(video.Cap.plane(i, mac.size(1)).byte_add(y * video.Cap.stride(i, mac.size(1)).to_u64()), grey, mac.size(w)) }
+    let _ = video.Cap.unlock(i, 0)
+    .Some(i)
+}
+/// Puts the time `now` on a picture made before.
+pub fn stamp(i: mac.Obj, w: u64, now: u64) needs { mac.Sys, video.Cap, std.Unsafe } {
+    let _ = video.Cap.lock(i, 0)
+    let s = (now / 1000).to_u32()
+    let top: Vec<u8> = Vec.filled(512, 90u8)
+    for b in 0..32u64 { let v: u8 = if s >> b.to_u32() & 1 == 1 { 220 } else { 30 }; for x in b * 16..b * 16 + 16 { top[x] = v } }
+    let (base, step) = (video.Cap.plane(i, mac.size(0)), video.Cap.stride(i, mac.size(0)).to_u64())
+    for y in 0..32u64 { let _ = mac.Sys.copy_in(base.byte_add(y * step), top, mac.size(512)) }
+    let _ = video.Cap.unlock(i, 0)
+}
+/// How old a picture is, in microseconds.
+pub fn age(i: mac.Obj, now: u64) -> u64 needs { mac.Sys, video.Cap, std.Unsafe } {
+    let _ = video.Cap.lock(i, 1)
+    let row: Vec<u8> = Vec.filled(512, 0u8)
+    let _ = mac.Sys.copy_out(mut row, video.Cap.plane(i, mac.size(0)).byte_add(16 * video.Cap.stride(i, mac.size(0)).to_u64()), mac.size(512))
+    let _ = video.Cap.unlock(i, 1)
+    let stamp: u32 = 0
+    for b in 0..32u64 { if row[b * 16 + 8] > 125 { stamp |= 1u32 << b.to_u32() } }
+    (now / 1000).to_u32().wrapping_sub(stamp).to_u64()
+}

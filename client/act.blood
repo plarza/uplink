@@ -1,0 +1,21 @@
+/// Everything a menu, a button or a key can ask for.
+namespace act
+
+@derive(Eq) pub enum Cmd {
+    None
+    Pick { row: u64 }
+    // Servers
+    Connect, OpenMark { row: u64 }, Forget { row: u64 }, Disconnect, Invite, NewCode, People, EditServer, Quit
+    // Oneself
+    MicMute, SoundMute, Away, Nick, SetPicture, DropPicture, UseMic { id: str }, UseEars { id: str }, Record
+    // Pictures and calls
+    Screen, Camera, Watch { client: u16, kind: wire.Shown }, Call { client: u16 }, HangUp, Theatre
+    // The window
+    Settings { page: u64 }, Find, Guide, About, CloseTab, Format { with: str }, Smiley { text: str }
+    // A channel
+    Join { channel: u32 }, NewRoom, EditRoom { channel: u32 }, DropRoom { channel: u32 }, Files { channel: u32 }
+    // A person
+    Chat { client: u16 }, Write { uid: str, nick: str }, Poke { client: u16 }, Kick { client: u16 }, Ban { uid: str, nick: str }, Unban { uid: str }, Bring { client: u16 }
+    Mute { client: u16 }, SetRole { uid: str, role: wire.Role }
+    CopyText { text: str }, OpenUrl { url: str }
+}

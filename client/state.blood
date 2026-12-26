@@ -1,0 +1,288 @@
+/// What the app knows: its settings, its connection, and what is open on screen.
+namespace uplink
+
+/// A server that has been joined: how to reach it, the key it proved, and what lets others in.
+@derive(std.Json) pub struct Mark { pub name: str, pub address: str, pub lan: str, pub key: str, pub code: str }
+@derive(std.Json) pub struct Loudness { pub uid: str, pub db: f32, pub muted: bool }
+
+@derive(std.Json, Copy, Eq) pub enum Talk { Push, Voice, Always }
+/// How the microphone is used.
+@derive(std.Json, Eq) pub struct Capture {
+    /// The device's own name for itself; empty is the Mac's choice.
+    pub device: str = ""
+    pub talk: Talk = .Voice
+    /// Quieter than this, in dB, is silence.
+    pub level: f32 = -42.0
+    pub echo: bool = true
+    pub gain: bool = true
+    /// How long the microphone stays open after the last sound, in milliseconds.
+    pub delay: u32 = 256
+}
+@derive(std.Json, Eq) pub struct Playback { pub device: str = "", pub voice: f32 = 0.0, pub sounds: f32 = -6.0 }
+
+@derive(std.Json, Copy, Eq) pub enum Deed { PushToTalk, PushToMute, MuteMic, MuteSound, Away, HangUp, Volume, VolumeDown }
+/// A key that works whichever app is in front.
+@derive(std.Json) pub struct Hotkey { pub code: u16, pub mods: u32, pub label: str, pub deed: Deed }
+
+@derive(std.Json) pub struct Settings {
+    /// Who this is to every server.
+    pub secret: str
+    pub nick: str
+    pub marks: Vec<Mark>
+    /// The server to join when Uplink opens; empty for none.
+    pub last: str
+    pub rejoin: bool
+    pub loud: Vec<Loudness>
+    pub mic: Capture
+    pub ears: Playback
+    pub hotkeys: Vec<Hotkey>
+    /// Which events make a sound: 0 none, 1 clicks and chimes only, 2 everything.
+    pub sounds: u8
+    /// Whether comings and goings are told of in Activity.
+    pub joins: bool
+    pub dock_badge: bool
+    pub notify: bool
+    pub stream_fps: u32
+    pub stream_height: u32
+    pub stream_mbps: u32
+    pub stream_sound: bool
+    pub width: f32
+    pub height: f32
+    pub tree: f32
+    pub chat: f32
+}
+pub fn Settings.new(nick: str, secret: str) -> Settings {
+    Settings {
+        secret: secret.clone(), nick: nick.clone(), marks: [], last: "", rejoin: true, loud: [], mic: Capture {}, ears: Playback {}, hotkeys: [], sounds: 2, joins: true, dock_badge: true, notify: true,
+        stream_fps: 60, stream_height: 1440, stream_mbps: 24, stream_sound: true, width: 720.0, height: 820.0, tree: 0.52, chat: 136.0,
+    }
+}
+pub fn Settings.is_muted(s: Settings, uid: str) -> bool { for l in s.loud { if l.uid == uid { return l.muted } }; false }
+pub fn Settings.db_of(s: Settings, uid: str) -> f32 { for l in s.loud { if l.uid == uid { return l.db } }; 0.0 }
+
+// The settings of the first version, for who one was and where one went.
+@derive(std.Json) priv struct OldIdentity { secret: str, nick: str }
+@derive(std.Json) priv struct OldMark { label: str, address: str, lan: str, key: str }
+@derive(std.Json) priv struct OldSettings { identities: Vec<OldIdentity>, marks: Vec<OldMark> }
+/// Reads settings, of this version or the one before.
+pub fn read_settings(text: str) -> Option<Settings> {
+    if (try std.json.decode<Settings>(text)).ok() is .Some(s) { if s.secret.len() == 64 { return .Some(s) } }
+    let old: OldSettings = std.json.decode(text) catch { _ => return .None }
+    if old.identities.is_empty() || old.identities[0].secret.len() != 64 { return .None }
+    let s = Settings.new(old.identities[0].nick, old.identities[0].secret)
+    for m in old.marks { s.marks.push(Mark { name: if m.label.is_empty() { m.address.clone() } else { m.label.clone() }, address: m.address.clone(), lan: m.lan.clone(), key: m.key.clone(), code: "" }) }
+    .Some(s)
+}
+
+// ---- Chat ----
+
+pub struct Line { pub icon: str, pub clock: str, pub runs: Vec<rich.Run>, pub ink: gfx.Ink, wide: f32, rows: Vec<Vec<rich.Part>> }
+@derive(Copy, Eq) pub enum Room { Activity, Channel, Private }
+pub struct Tab { pub room: Room, pub uid: str, pub title: str, pub lines: Vec<Line>, pub unread: u32, pub draft: str, pub sent: Vec<str>, pub back: u64, pub stick: bool }
+pub fn Tab.new(room: Room, title: str) -> Tab { Tab { room, uid: "", title: title.clone(), lines: [], unread: 0, draft: "", sent: [], back: 0, stick: true } }
+
+// ---- One server ----
+
+@derive(Copy, Eq) pub enum Stage { Trying, On, Lost }
+@derive(Copy, Eq) pub enum Pick { Server, Channel { id: u32 }, Client { id: u16 } }
+/// Someone's picture.
+pub struct Face { pub uid: str, pub stamp: u64, pub art: Option<mac.Obj> }
+
+pub struct Conn {
+    pub id: u32
+    pub mark: Mark
+    pub token: str
+    pub stage: Stage
+    pub you: u16
+    pub server: wire.Server
+    pub channels: Vec<wire.Channel>
+    pub clients: Vec<wire.Client>
+    pub pick: Pick
+    pub tabs: Vec<Tab>
+    pub tab: u64
+    /// Who is talking now.
+    pub talking: Vec<u16>
+    pub people: Vec<wire.Known>
+    pub files: (u32, str, Vec<wire.FileRow>)
+    pub jobs: Vec<Job>
+    pub health: Option<(u16, wire.Health)>
+    pub ping: u32
+    /// People being rung, and people ringing.
+    pub ringing: Vec<u16>
+    pub rung: Vec<(u16, u64)>
+    /// The channel to go back to when a call ends.
+    pub before_call: u32
+    /// The channel to come back to when the connection was lost.
+    pub back: str
+    pub watching: Vec<(u16, wire.Shown)>
+    pub viewers: Vec<(u16, wire.Shown)>
+    pub retry: u64
+    pub tries: u32
+    /// Whether what was said here before has been written down, by channel.
+    pub recalled: Vec<u32>
+}
+pub struct Job { pub id: u32, pub name: str, pub path: str, pub up: bool, pub size: u64, pub done: u64, pub over: bool, pub why: str }
+
+pub fn Conn.new(id: u32, move mark: Mark, token: str) -> Conn {
+    let name = mark.name.clone()
+    Conn {
+        id, mark, token: token.clone(), stage: .Trying, you: 0, server: wire.Server { name }, channels: [], clients: [], pick: .Server, tabs: [Tab.new(.Activity, "Activity")], tab: 0, talking: [], people: [], files: (0, "", []), jobs: [], health: .None, ping: 0,
+        ringing: [], rung: [], before_call: 0, back: "", watching: [], viewers: [], retry: 0, tries: 0, recalled: [],
+    }
+}
+pub fn Conn.client(c: Conn, id: u16) -> Option<wire.Client> { for p in c.clients { if p.id == id { return .Some(p.clone()) } }; .None }
+pub fn Conn.at(c: Conn, id: u16) -> Option<u64> { for i in 0..c.clients.len() { if c.clients[i].id == id { return .Some(i) } }; .None }
+pub fn Conn.by_uid(c: Conn, uid: str) -> Option<u16> { for p in c.clients { if p.uid == uid { return .Some(p.id) } }; .None }
+pub fn Conn.channel(c: Conn, id: u32) -> Option<wire.Channel> { for p in c.channels { if p.id == id { return .Some(p.clone()) } }; .None }
+pub fn Conn.room_name(c: Conn, id: u32) -> str { for p in c.channels { if p.id == id { return p.room.name.clone() } }; "" }
+pub fn Conn.me(c: Conn) -> Option<wire.Client> { c.client(c.you) }
+pub fn Conn.here(c: Conn) -> u32 { for p in c.clients { if p.id == c.you { return p.channel } }; 0 }
+pub fn Conn.role(c: Conn) -> wire.Role { for p in c.clients { if p.id == c.you { return p.role } }; .Guest }
+pub fn Conn.count(c: Conn, channel: u32) -> u32 { let n: u32 = 0; for p in c.clients { if p.channel == channel { n += 1 } }; n }
+/// Whether the door of a channel is shut to this person, and why, by the same rule the server uses.
+pub fn Conn.shut(c: Conn, ch: wire.Channel) -> Option<str> {
+    if ch.call { return .Some("A private call") }
+    if !c.role().is(ch.room.who) { return .Some("For ${ch.room.who.name().lower()}s only") }
+    if ch.room.max > 0 && c.count(ch.id) >= ch.room.max && c.role() != .Admin { return .Some("Full") }
+    .None
+}
+/// Who is in a channel, by name.
+pub fn Conn.inside(c: Conn, channel: u32) -> Vec<u64> {
+    let out: Vec<(str, u64)> = []
+    for i in 0..c.clients.len() { if c.clients[i].channel == channel { out.push((c.clients[i].nick.lower(), i)) } }
+    out.sort_by { a, b => std.text.cmp(a.0, b.0) }
+    out.map({ x => x.1 })
+}
+
+// ---- The whole app ----
+
+pub struct App {
+    pub set: Settings
+    pub conns: Vec<Conn>
+    pub at: u64
+    pub next: u32
+    pub mic_muted: bool
+    pub sound_muted: bool
+    pub away: bool
+    pub recording: bool
+    /// What is wrong with the microphone, if anything.
+    pub no_mic: str
+    pub level: f32
+    pub devices: Vec<(str, str, bool)>
+    /// Why the first screen is there again.
+    pub trouble: str
+    /// What is typed on the first screen.
+    pub link: str
+    pub find: Option<str>
+    pub showing: Vec<wire.Shown>
+    pub sheets: Vec<Sheet>
+    pub orders: Vec<net.Order>
+    pub sounds: Vec<audio.Order>
+    pub shows: Vec<video.Order>
+    pub jobs: Vec<stage.Do>
+    /// The last thing the microphone was pointed at, so that it is told only of changes.
+    pub aim: (u32, bool)
+    pub held: Vec<Deed>
+    pub front: bool
+    pub missed: u32
+    pub quit: bool
+    pub level_shown: f32
+    pub dir: str
+    pub country: str
+    pub picking: Vec<(u32, act.Cmd)>
+    /// Pictures of people that arrived, and pieces of files to be written down.
+    pub pictures: Vec<(str, Vec<u8>)>
+    pub writes: Vec<(str, Vec<u8>, bool)>
+    pub wants_devices: bool
+    pub find_now: bool
+    /// How far before the end of the words the caret goes, after formatting is put in.
+    pub caret_back: u64
+    /// The file being saved or sent: connection, channel, path and size.
+    pub want_file: (u32, u32, str, u64)
+    /// Files being sent that the channel is told of once they are there: job, channel, name and size.
+    pub sharing: Vec<(u32, u32, str, u64)>
+    /// A key wanted for a shortcut, and the one that was pressed.
+    pub catching: bool
+    pub caught: Option<(u16, u32, str)>
+    pub ages: Vec<u64>
+    pub zone: i64
+    pub save: bool
+    pub films: Vec<(u32, u16, wire.Shown, gfx.Film, u32, u32, u64)>
+    pub focus_chat: bool
+    /// What to ask of the server on show.
+    pub ask: Vec<wire.Up>
+    /// Pictures are in a window of their own.
+    pub apart: bool
+    pub faces: Vec<Face>
+    pub select: Option<Select>
+    /// Datagrams that came and that were lost, when last looked at.
+    pub counted: (u64, u64)
+    /// Who was asked about last, and when.
+    pub asked: (u16, u64)
+    pub now: u64
+    pub unix: u64
+}
+/// Chat text being selected, from one place to another: line, then letter.
+@derive(Copy, Eq) pub struct Select { pub from: (u64, u64), pub to: (u64, u64), pub on: bool }
+
+@derive(Copy, Eq) pub enum Kind { Main, Theatre, Connect, Settings, RoomEdit, ServerEdit, People, Files, Share, Invite, Ring, Poked, Prompt, Confirm, Guide, About }
+/// What a dialog holds until it is confirmed: words, numbers and ticks, in the order its drawing uses them.
+pub struct Sheet { pub kind: Kind, pub title: str, pub conn: u32, pub s: Vec<str>, pub n: Vec<u64>, pub b: Vec<bool>, pub f: Vec<f32>, pub cmd: act.Cmd, pub fresh: bool, pub done: bool, pub mark: u32 }
+pub fn sheet(kind: Kind, title: str) -> Sheet { Sheet { kind, title: title.clone(), conn: 0, s: [], n: [], b: [], f: [], cmd: .None, fresh: true, done: false, mark: 0 } }
+
+pub fn App.new(move set: Settings) -> App {
+    App {
+        set, conns: [], at: 0, next: 1, mic_muted: false, sound_muted: false, away: false, recording: false, no_mic: "", level: -90.0, devices: [], trouble: "", link: "", find: .None, showing: [], sheets: [], orders: [], sounds: [], shows: [], jobs: [], aim: (0, false), held: [],
+        front: true, missed: 0, quit: false, level_shown: -90.0, dir: "", country: "", picking: [], pictures: [], writes: [], wants_devices: false, find_now: false, caret_back: 0, want_file: (0, 0, "", 0), sharing: [], catching: false, caught: .None, ages: [], zone: 0, save: false,
+        films: [], focus_chat: false, ask: [], apart: false, faces: [], select: .None, counted: (0, 0), asked: (0, 0), now: 0, unix: 0,
+    }
+}
+pub fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+/// The time of day, with the date in front when it is not today's.
+pub fn App.clock(a: App, unix: u64) -> str {
+    let t = (unix.to_i64() + a.zone).to_u64()
+    let today = (a.unix.to_i64() + a.zone).to_u64() / 86400
+    let s = "${two(t % 86400 / 3600)}:${two(t / 60 % 60)}:${two(t % 60)}"
+    if t / 86400 == today { return s }
+    if t / 86400 + 1 == today { return "Yesterday $s" }
+    let d = std.time.civil_from_days((t / 86400).to_i64())
+    let names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    "${d.day.to_u64()} ${names[d.month.to_u64() - 1]} $s"
+}
+fn of(n: u64, one: str) -> str { "$n $one${if n == 1 { "" } else { "s" }}" }
+/// A length of time to the second, as long as seconds matter.
+pub fn exactly(seconds: u64) -> str {
+    if seconds < 60 { return of(seconds, "second") }
+    if seconds < 3600 { return "${of(seconds / 60, "minute")} ${of(seconds % 60, "second")}" }
+    if seconds < 86400 { return "${of(seconds / 3600, "hour")} ${of(seconds / 60 % 60, "minute")}" }
+    "${of(seconds / 86400, "day")} ${of(seconds / 3600 % 24, "hour")}"
+}
+/// A length of time as people say it. It changes once a minute, so that nothing has to be drawn more often.
+pub fn span(seconds: u64) -> str {
+    let m = seconds / 60
+    if m < 1 { return "less than a minute" }
+    if m < 60 { return if m == 1 { "1 minute" } else { "$m minutes" } }
+    let h = m / 60
+    if h < 24 { return "$h hr ${m % 60} min" }
+    if h / 24 == 1 { "1 day ${h % 24} hr" } else { "${h / 24} days" }
+}
+pub fn bytes_text(n: u64) -> str {
+    if n < 1000 { return "$n bytes" }
+    let (v, u) = if n < 1000000 { (n / 100, "KB") } else if n < 1000000000 { (n / 100000, "MB") } else { (n / 100000000, "GB") }
+    if v >= 1000 { "${v / 10} $u" } else { "${v / 10}.${v % 10} $u" }
+}
+
+/// Adds a line to one of a server's chats. `text` may have formatting codes. `loud` lines count as unread.
+pub fn App.write_at(mut a: App, conn: u64, tab: u64, icon: str, text: str, ink: gfx.Ink, at: u64, loud: bool) {
+    let line = Line { icon: icon.clone(), clock: a.clock(at), runs: rich.parse(text), ink, wide: 0.0, rows: [] }
+    if a.conns[conn].tabs[tab].lines.len() >= 8192 { a.conns[conn].tabs[tab].lines.drop_front(1024); a.select = .None }
+    a.conns[conn].tabs[tab].lines.push(line)
+    if loud && a.conns[conn].tab != tab { a.conns[conn].tabs[tab].unread += 1 }
+}
+/// Something that happened, for Activity.
+pub fn App.write(mut a: App, conn: u64, icon: str, text: str, ink: gfx.Ink) { a.write_at(conn, 0, icon, text, ink, a.unix, false) }
+pub const NOTE: gfx.Ink = gfx.Ink { r: 0.137, g: 0.267, b: 0.42 }
+pub const WELCOME: gfx.Ink = gfx.Ink { r: 0.0, g: 0.47, b: 0.03 }
+pub const WRONG: gfx.Ink = gfx.Ink { r: 0.788, g: 0.027, b: 0.039 }
+
+pub fn avatar(a: App, uid: str) -> Option<mac.Obj> { for f in a.faces { if f.uid == uid { return f.art } }; .None }

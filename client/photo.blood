@@ -1,0 +1,56 @@
+/// Avatars: any picture file to a small square, and back to something the GPU can show.
+namespace photo
+
+pub shareable extern service Img {
+    @objc_class("NSData") fn c_data() -> mac.Obj;
+    @objc("dataWithBytes:length:") fn data(c: mac.Obj, @ptr b: [u8], n: u64) -> mac.Obj;
+    @objc("bytes") fn bytes(d: mac.Obj) -> std.ffi.MutPtr<u8>;
+    @objc("imageRepWithData:") fn rep(c: mac.Obj, d: mac.Obj) -> Option<mac.Obj>;
+    @objc("CGImage") fn image(r: mac.Obj) -> Option<mac.Obj>;
+    @objc("initWithCGImage:") fn from_image(r: mac.Obj, i: mac.Obj) -> mac.Obj;
+    @objc("representationUsingType:properties:") fn encoded(r: mac.Obj, kind: u64, how: mac.Obj) -> Option<mac.Obj>;
+    fn draw(c: mac.Obj, move r: mac.Rect, i: mac.Obj) = "CGContextDrawImage";
+    fn wide(i: mac.Obj) -> std.ffi.CSize = "CGImageGetWidth";
+    fn tall(i: mac.Obj) -> std.ffi.CSize = "CGImageGetHeight";
+    fn quality(c: mac.Obj, q: i32) = "CGContextSetInterpolationQuality";
+    fn finish(c: mac.Obj) -> Option<mac.Obj> = "CGBitmapContextCreateImage";
+}
+priv const SIDE: u64 = 256
+
+/// Draws the middle of a picture into a square.
+priv fn square(b: [u8]) -> Option<mac.Obj> needs { mac.Sys, mac.Kit, Img } {
+    let .Some(r) = Img.rep(mac.Kit.c_bitmap(), Img.data(Img.c_data(), b, b.len())) else { return .None }
+    let .Some(i) = Img.image(r) else { return .None }
+    let space = mac.Sys.space_named(mac.text("kCGColorSpaceSRGB"))
+    let .Some(c) = mac.Sys.bitmap(.None, mac.size(SIDE), mac.size(SIDE), mac.size(8), mac.size(SIDE * 4), .Some(space), 1) else { return .None }
+    let (w, h) = (Img.wide(i).to_u64().to_f64(), Img.tall(i).to_u64().to_f64())
+    if w < 1.0 || h < 1.0 { return .None }
+    let s = SIDE.to_f64() / std.f64.min(w, h)
+    Img.quality(c, 3)
+    Img.draw(c, mac.Rect { x: (SIDE.to_f64() - w * s) / 2.0, y: (SIDE.to_f64() - h * s) / 2.0, w: w * s, h: h * s }, i)
+    .Some(c)
+}
+pub fn texture(gpu: mac.Obj, b: [u8]) -> Option<mac.Obj> needs { mac.Sys, mac.Kit, Img } {
+    let .Some(c) = square(b) else { return .None }
+    let px: Vec<u8> = Vec.filled(SIDE * SIDE * 4, 0u8)
+    let _ = mac.Sys.copy_out(mut px, mac.Sys.pixels(c), mac.size(SIDE * SIDE * 4))
+    mac.Sys.release(c)
+    let d = mac.Sys.describe_texture(mac.Sys.c_texture(), 70, SIDE, SIDE, false)
+    let .Some(t) = mac.Sys.texture(gpu, d) else { return .None }
+    mac.Sys.fill(t, mac.Region { x: 0, y: 0, z: 0, w: SIDE, h: SIDE, d: 1 }, 0, px, SIDE * 4)
+    .Some(t)
+}
+/// The square as a PNG.
+pub fn shrink(b: [u8]) -> Option<Vec<u8>> needs { mac.Sys, mac.Kit, Img } {
+    let .Some(c) = square(b) else { return .None }
+    defer mac.Sys.release(c)
+    let .Some(i) = Img.finish(c) else { return .None }
+    defer mac.Sys.release(i)
+    let r = Img.from_image(mac.Sys.alloc(mac.Kit.c_bitmap()), i)
+    defer mac.Sys.release(r)
+    let .Some(d) = Img.encoded(r, 4, mac.Sys.new(mac.Sys.c_dict())) else { return .None }
+    let out: Vec<u8> = Vec.filled(mac.Sys.length(d), 0u8)
+    let n = out.len()
+    let _ = mac.Sys.copy_out(mut out, Img.bytes(d), mac.size(n))
+    .Some(out)
+}

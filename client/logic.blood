@@ -1,0 +1,560 @@
+/// What the app does when something is asked of it or happens to it.
+namespace uplink
+
+priv const SEC: u64 = 1000000000
+
+pub fn App.conn(a: App, id: u32) -> Option<u64> { a.conns.find_index({ c => c.id == id }) }
+pub fn App.live(a: App) -> bool { a.conns.len() > 0 && a.conns[a.at].stage == .On }
+/// Asks the server for something.
+pub fn App.up(mut a: App, move up: wire.Up) { if a.conns.len() > 0 { a.orders.push(.Say { conn: a.conns[a.at].id, up }) } }
+pub fn App.sound(mut a: App, name: str) {
+    if a.set.sounds == 0 { return }
+    // Chimes and clicks are all there is with voices off.
+    if a.set.sounds == 1 && !(name.starts_with("chat_") || name.starts_with("mic_click") || name == "startup" || name == "error" || name == "you_were_poked") { return }
+    a.sounds.push(.Play { name: name.clone() })
+}
+pub fn App.open(mut a: App, move s: Sheet) {
+    // One of each kind, except for questions about particular things.
+    if s.kind != .Prompt && s.kind != .Poked && s.kind != .Ring { for i in 0..a.sheets.len() { if a.sheets[i].kind == s.kind && !a.sheets[i].done { a.sheets[i].done = true } } }
+    s.conn = if a.conns.len() > 0 { a.conns[a.at].id } else { 0 }
+    a.sheets.push(move s)
+}
+/// Asks for a line of text, then does `cmd` with it. `yes` is what the button says.
+pub fn App.prompt(mut a: App, title: str, label: str, value: str, yes: str, cmd: act.Cmd) { let s = sheet(.Prompt, title); s.s = [value.clone(), label.clone(), yes.clone()]; s.cmd = cmd.clone(); a.open(move s) }
+pub fn App.confirm(mut a: App, title: str, words: str, yes: str, cmd: act.Cmd) { let s = sheet(.Confirm, title); s.s = [words.clone(), yes.clone()]; s.cmd = cmd.clone(); a.open(move s) }
+
+pub fn App.note(mut a: App, i: u64, text: str) { a.write(i, "down", text, NOTE) }
+fn bold(s: str) -> str { "[b]${rich.quote(s)}[/b]" }
+
+// ---- Connecting ----
+
+/// Reads an invitation: uplink://host:port?key=..&lan=..&code=..&token=.. or a plain address.
+pub fn read_link(s: str) -> (Mark, str) {
+    let m = Mark { name: "", address: "", lan: "", key: "", code: "" }
+    let token = ""
+    let t = s.trim().clone()
+    if t.starts_with("uplink://") { t = t[9..t.len()].clone() }
+    let q = t.find("?") catch { _ => t.len() }
+    let host = t[0..q].clone()
+    while host.ends_with("/") { host = host[0..host.len() - 1].clone() }
+    m.address = host
+    if q < t.len() {
+        let rest = t[q + 1..t.len()].clone()
+        for part in rest.split("&") {
+            let e = part.find("=") catch { _ => continue }
+            let v = part[e + 1..part.len()].clone()
+            match part[0..e].clone() { "key" => m.key = v, "lan" => m.lan = v, "token" => token = v, "code" => m.code = v, _ => {} }
+        }
+    }
+    m.name = m.address.clone()
+    (m, token)
+}
+/// The invitation to the server on show, without anything that is only for its admins.
+pub fn App.invitation(a: App) -> str {
+    let c = a.conns[a.at]
+    let link = "uplink://${c.mark.address}?key=${c.mark.key}"
+    if !c.mark.lan.is_empty() { link.push("&lan=${c.mark.lan}") }
+    if !c.mark.code.is_empty() { link.push("&code=${c.mark.code}") }
+    link
+}
+
+/// Joins a server, leaving the one before. What an invitation says goes over what was known.
+pub fn App.connect(mut a: App, mark: Mark, token: str) {
+    let m = mark.clone()
+    if m.address.trim().is_empty() || m.address.contains(" ") { a.trouble = "That does not look like an invite link. It starts with uplink://"; return }
+    for o in a.set.marks {
+        if o.address != m.address && (m.key.is_empty() || o.key != m.key) { continue }
+        if m.key.is_empty() { m.key = o.key.clone() }
+        if m.lan.is_empty() { m.lan = o.lan.clone() }
+        if m.code.is_empty() { m.code = o.code.clone() }
+        m.name = o.name.clone()
+    }
+    if a.live() && a.conns[a.at].mark.address == m.address && token.is_empty() { return }
+    while a.conns.len() > 0 { a.drop_conn(0, "leaving") }
+    a.trouble = ""
+    let id = a.next
+    a.next += 1
+    a.conns.push(Conn.new(id, move m, token))
+    a.at = 0
+    a.dial(0)
+    a.focus_chat = true
+}
+pub fn App.dial(mut a: App, i: u64) {
+    let c = a.conns[i].mark.clone()
+    a.conns[i].stage = .Trying
+    a.note(i, "Connecting to [b]${rich.quote(c.address)}[/b]")
+    let hello = wire.Hello { nick: a.set.nick.clone(), code: c.code.clone(), token: a.conns[i].token.clone(), channel: a.conns[i].back.clone(), app: VERSION, platform: "macOS", country: a.country.clone(), status: a.status() }
+    // The address at home comes first: a home router rarely lets its own public address be used from inside.
+    a.orders.push(.Open { conn: a.conns[i].id, places: [c.lan.clone(), c.address.clone()], key: c.key.clone(), secret: a.set.secret.clone(), hello })
+}
+pub const VERSION: str = "0.2.0"
+pub fn App.status(a: App) -> wire.Status { wire.Status { mic_muted: a.mic_muted, sound_muted: a.sound_muted, no_mic: !a.no_mic.is_empty(), away: a.away, recording: a.recording } }
+fn App.tell_status(mut a: App) { if a.live() { let status = a.status(); a.up(.Now { status }) }; a.gate() }
+pub fn App.gate(mut a: App) { a.sounds.push(.Gate { muted: a.mic_muted || a.held.contains(Deed.PushToMute), held: a.held.contains(Deed.PushToTalk), deaf: a.sound_muted }) }
+fn App.setup(mut a: App) { a.save = true; a.sounds.push(.Setup { capture: a.set.mic.clone(), playback: a.set.ears.clone() }) }
+
+/// Forgets who was there.
+fn App.lose(mut a: App, i: u64) {
+    let id = a.conns[i].id
+    let room = if a.conns[i].before_call != 0 { a.conns[i].before_call } else { a.conns[i].here() }
+    if a.conns[i].channel(room) is .Some(ch) { a.conns[i].back = ch.room.name.clone() }
+    for j in mut a.conns[i].jobs { if !j.over { j.over = true; j.why = "the connection was lost" } }
+    a.sharing.clear()
+    a.sounds.push(.Gone { conn: id, who: .None })
+    a.shows.push(.Gone { conn: id })
+    a.films.retain { f => f.0 != id }
+    a.conns[i].clients.clear()
+    a.conns[i].talking.clear()
+    a.conns[i].watching.clear()
+    a.conns[i].viewers.clear()
+    a.conns[i].ringing.clear()
+    a.conns[i].rung.clear()
+    a.conns[i].health = .None
+    a.conns[i].before_call = 0
+    if a.recording { a.recording = false; a.sounds.push(.StopRecord) }
+    a.showing.clear()
+    a.apart = false
+    for s in mut a.sheets { if s.kind == .Ring || s.kind == .Files || s.kind == .People || s.kind == .Share { s.done = true } }
+    a.ringer()
+}
+pub fn App.drop_conn(mut a: App, i: u64, reason: str) {
+    let id = a.conns[i].id
+    a.orders.push(.Close { conn: id, reason: reason.clone() })
+    if a.conns[i].stage == .On { a.sound("disconnected") }
+    a.lose(i)
+    let _ = a.conns.try_remove(i)
+    a.at = 0
+    a.select = .None
+    a.find = .None
+}
+/// Back to the first screen, with a word about why.
+fn App.give_up(mut a: App, i: u64, why: str) { a.conns[i].stage = .Trying; a.drop_conn(i, ""); a.trouble = why.clone() }
+pub fn App.ringer(mut a: App) { let on = false; for c in a.conns { if !c.rung.is_empty() || !c.ringing.is_empty() { on = true } }; a.sounds.push(.Ring { on }) }
+
+/// Points the microphone at the server, or at nothing while there is nobody to hear it.
+pub fn App.aim_voice(mut a: App) {
+    let to: (u32, bool) = (0, false)
+    if a.live() {
+        let c = a.conns[a.at]
+        let here = c.here()
+        if c.count(here) > 1 { for ch in c.channels { if ch.id == here && !ch.room.silent { to = (c.id, ch.room.music) } } }
+    }
+    if to == a.aim { return }
+    a.aim = to
+    a.sounds.push(.Target { conn: if to.0 == 0 { .None } else { .Some(to.0) }, music: to.1 })
+}
+
+// ---- News from the network ----
+
+pub fn App.net_news(mut a: App, conn: u32, move news: net.News) {
+    let .Some(i) = a.conn(conn) else { return }
+    match news {
+        .Met { key } => a.conns[i].mark.key = key
+        .Failed { why, again } => if again && a.conns[i].tries > 0 { a.conns[i].stage = .Lost; a.again(i) } else { a.sound("error"); a.give_up(i, "Could not join ${a.conns[i].mark.name}: $why") }
+        .Lost => { a.lose(i); a.write(i, "wrong", "The connection was lost. Trying again", WRONG); a.sound("connection_lost"); a.conns[i].stage = .Lost; a.again(i) }
+        .Sent { job, done } => for j in mut a.conns[i].jobs { if j.id == job { j.done = done } }
+        .Pulse { ping, lost, got, .. } => {
+            a.conns[i].ping = ping
+            a.shows.push(.Rtt { conn, ns: ping.to_u64() * 1000000 })
+            // What was lost lately, not since the beginning.
+            let (g, m) = (wire.since(got, a.counted.0), wire.since(lost, a.counted.1))
+            if got < a.counted.0 { a.counted = (got, lost) } else if g >= 64 { a.counted = (got, lost); a.sounds.push(.Loss { percent: m * 100 / (g + m) }) }
+        }
+        .Heard { down } => a.heard(i, move down)
+    }
+}
+fn App.again(mut a: App, i: u64) { a.conns[i].tries += 1; a.conns[i].retry = a.now + SEC * (1u64 << std.num.min(a.conns[i].tries, 5u32).to_u64()) / 4 }
+
+/// Something said, by this person or another.
+fn App.said(mut a: App, i: u64, tab: u64, mine: bool, nick: str, text: str, at: u64, loud: bool) {
+    a.write_at(i, tab, if mine { "out" } else { "in" }, "[color=#002F5D][b]${rich.quote(nick)}[/b][/color]: $text", gfx.ink(0x101010), at, loud)
+}
+
+fn App.heard(mut a: App, i: u64, move down: wire.Down) {
+    let id = a.conns[i].id
+    let you = a.conns[i].you
+    match down {
+        .Welcome { you: me, server, code, channels, clients } => {
+            a.conns[i].you = me
+            a.conns[i].channels = channels
+            a.conns[i].clients = clients
+            a.conns[i].stage = .On
+            a.conns[i].tries = 0
+            a.conns[i].token = ""
+            let picked = a.conns[i].pick
+            if !(picked is .Channel { id: q } && a.conns[i].channel(q).is_some()) { a.conns[i].pick = .Client { id: me } }
+            let room = a.conns[i].room_name(a.conns[i].here())
+            if a.conns[i].tabs.len() < 2 { a.conns[i].tabs.push(Tab.new(.Channel, room)) } else { a.conns[i].tabs[1].title = room }
+            a.conns[i].server = server.clone()
+            a.conns[i].mark.name = server.name.clone()
+            if !code.is_empty() { a.conns[i].mark.code = code }
+            a.remember(i)
+            if !server.welcome.is_empty() { a.write(i, "down", server.welcome, WELCOME) }
+            a.note(i, "Connected to ${bold(server.name)} at [b]${a.conns[i].mark.address}[/b], encrypted")
+            a.sound("connected")
+            for p in a.conns[i].clients.clone() { a.voice_of(i, p); if p.avatar != 0 { a.face(id, p) } }
+        }
+        .Refused { why } => { a.sound("error"); a.give_up(i, why) }
+        .ServerIs { server, code } => { a.conns[i].server = server.clone(); a.conns[i].mark.name = server.name; if !code.is_empty() { a.conns[i].mark.code = code }; a.remember(i) }
+        .Came { client } => {
+            let mine = a.conns[i].here() == client.channel
+            a.conns[i].clients.push(client.clone())
+            a.voice_of(i, client)
+            if client.avatar != 0 { a.face(id, client) }
+            if a.set.joins { a.write(i, "in", "${bold(client.nick)} connected${if client.address.is_empty() { "" } else { " from ${client.address}" }}", NOTE) }
+            if mine { a.sound("neutral_connection_connected_currentchannel") }
+        }
+        .Went { id: who, why, by, reason } => {
+            let .Some(k) = a.conns[i].at(who) else { return }
+            if who == you {
+                match why {
+                    .Kicked => { a.sound("you_kicked_server"); a.give_up(i, "$by kicked you from ${a.conns[i].server.name}${if reason.is_empty() { "" } else { ": $reason" }}") }
+                    .Banned => { a.sound("you_were_banned"); a.give_up(i, "$by banned you from ${a.conns[i].server.name}") }
+                    .Restart => { a.orders.push(.Close { conn: id, reason: "" }); a.lose(i); a.write(i, "wrong", "The server is restarting", WRONG); a.sound("connection_lost"); a.conns[i].stage = .Lost; a.again(i) }
+                    _ => a.give_up(i, if reason == "connected again" { "You joined ${a.conns[i].server.name} from somewhere else" } else { "" })
+                }
+                return
+            }
+            let p = a.conns[i].clients[k].clone()
+            let mine = a.conns[i].here() == p.channel
+            let _ = a.conns[i].clients.try_remove(k)
+            if a.conns[i].pick == (Pick.Client { id: who }) { a.conns[i].pick = .Client { id: you } }
+            a.sounds.push(.Gone { conn: id, who: .Some(who) })
+            a.forget_person(i, who)
+            a.end_call(i)
+            match why {
+                .Kicked => { a.write(i, "kick", "${bold(p.nick)} was kicked by ${bold(by)}${if reason.is_empty() { "" } else { ": ${rich.quote(reason)}" }}", WRONG); if mine { a.sound("neutral_kicked_server_currentchannel") } }
+                .Banned => { a.write(i, "ban", "${bold(p.nick)} was banned by ${bold(by)}", WRONG); if mine { a.sound("neutral_banned_server_currentchannel") } }
+                .Lost => { a.write(i, "out", "${bold(p.nick)} lost their connection", WRONG); if mine { a.sound("neutral_connection_connectionlost_currentchannel") } }
+                _ => { if a.set.joins { a.write(i, "out", "${bold(p.nick)} disconnected", NOTE) }; if mine { a.sound("neutral_connection_disconnected_currentchannel") } }
+            }
+        }
+        .Moved { id: who, channel, why, by } => {
+            let .Some(k) = a.conns[i].at(who) else { return }
+            let p = a.conns[i].clients[k].clone()
+            let here = a.conns[i].here()
+            let (name, old) = (a.conns[i].room_name(channel), a.conns[i].room_name(p.channel))
+            let call = a.conns[i].channel(channel) is .Some(ch) && ch.call
+            a.conns[i].clients[k].channel = channel
+            if who == you {
+                a.conns[i].tabs[1].title = name.clone()
+                a.conns[i].tabs[1].lines.clear()
+                a.conns[i].tabs[1].unread = 0
+                a.select = .None
+                a.conns[i].watching.clear()
+                a.apart = false
+                for v in a.conns[i].viewers.clone() { a.shows.push(.Viewer { who: v.0, kind: v.1, on: false }) }
+                a.conns[i].viewers.clear()
+                for q in a.conns[i].clients { for s in [wire.Shown.Screen, wire.Shown.Camera] { a.shows.push(.Watch { conn: id, who: q.id, kind: s, on: false }) } }
+                a.films.retain { f => f.0 != id || f.1 == you }
+                if !call { a.conns[i].before_call = 0 } else if a.conns[i].before_call == 0 { a.conns[i].before_call = p.channel }
+                if why == .Moved { a.note(i, "${bold(by)} moved you to ${bold(name)}"); a.sound("you_were_moved") } else { a.note(i, "You joined ${bold(name)}"); a.sound("channel_switched") }
+            } else {
+                a.forget_person(i, who)
+                if p.channel == here { a.end_call(i) }
+                if a.set.joins || channel == here || p.channel == here { a.write(i, if channel == here { "in" } else { "out" }, if why == .Moved { "${bold(by)} moved ${bold(p.nick)} to ${bold(name)}" } else { "${bold(p.nick)} went from ${bold(old)} to ${bold(name)}" }, NOTE) }
+                let how = if why == .Moved { "moved" } else { "switched" }
+                if channel == here { a.sound("neutral_${how}_tocurrentchannel") } else if p.channel == here { a.sound("neutral_${how}_awayfromcurrentchannel") }
+            }
+        }
+        .ClientIs { client } => {
+            let .Some(k) = a.conns[i].at(client.id) else { return }
+            let was = a.conns[i].clients[k].clone()
+            let mine = client.channel == a.conns[i].here()
+            if was.nick != client.nick { a.note(i, "${bold(was.nick)} is now called ${bold(client.nick)}"); for t in mut a.conns[i].tabs { if t.room == .Private && t.uid == client.uid { t.title = client.nick.clone() } } }
+            if client.status.recording != was.status.recording && mine { a.write(i, "record", "${bold(client.nick)} ${if client.status.recording { "is recording" } else { "stopped recording" }}", NOTE); a.sound(if client.status.recording { "neutral_recording_started_currentchannel" } else { "neutral_recording_stopped_currentchannel" }) }
+            if client.role != was.role { a.write(i, "crown", if client.id == you { "You are now ${a_role(client.role)}" } else { "${bold(client.nick)} is now ${a_role(client.role)}" }, NOTE); if client.id == you { a.sound(if client.role.is(was.role) { "servergroup_assigned" } else { "servergroup_revoked" }) } }
+            for s in client.showing { if !was.showing.view_of().any({ o => o.kind == s.kind }) && client.id != you && mine { a.write(i, if s.kind == .Screen { "screen_s" } else { "camera_s" }, "${bold(client.nick)} ${if s.kind == .Screen { "is sharing their screen" } else { "turned their camera on" }}", NOTE) } }
+            for s in was.showing { if !client.showing.view_of().any({ o => o.kind == s.kind }) { a.unwatch(i, client.id, s.kind) } }
+            if client.avatar != was.avatar { a.faces.retain { f => f.uid != client.uid }; if client.avatar != 0 { a.face(id, client) } }
+            a.conns[i].clients[k] = client
+        }
+        .Rooms { channels, what, name, by } => {
+            a.conns[i].channels = channels
+            let here = a.conns[i].here()
+            if a.conns[i].tabs.len() > 1 { let now = a.conns[i].room_name(here); if !now.is_empty() { a.conns[i].tabs[1].title = now } }
+            if a.conns[i].pick is .Channel { id: q } { if a.conns[i].channel(q).is_none() { a.conns[i].pick = .Server } }
+            if !by.is_empty() {
+                let verb = match what { .Made => "made the channel", .Edited => "changed the channel", .Moved => "", .Gone => "deleted the channel" }
+                if !verb.is_empty() { a.note(i, "${bold(by)} $verb ${bold(name)}") }
+                if a.conns[i].me() is .Some(m) { if m.nick == by { match what { .Made => a.sound("channel_created"), .Gone => a.sound("channel_deleted"), .Edited => a.sound("channel_edited"), .Moved => {} } } }
+            }
+        }
+        .Said { from, uid, nick, scope, text } => {
+            let mine = from == you
+            let tab: u64 = match scope {
+                .Server => 0
+                .Channel => 1
+                .Person { uid: to } => if mine { a.private_tab(i, to, "") } else { a.private_tab(i, uid, nick) }
+            }
+            a.said(i, tab, mine, nick, text, a.unix, !mine)
+            if mine { a.sound("chat_message_outbound") } else { a.sound("chat_message_inbound"); if !a.front { a.miss() } }
+        }
+        .Past { lines, letters } => {
+            let me = if a.conns[i].me() is .Some(m) { m.uid } else { "" }
+            if letters {
+                for l in lines { let t = a.private_tab(i, l.uid, l.nick); a.said(i, t, false, l.nick, l.text, l.at, true) }
+                a.sound("chat_message_inbound")
+                a.miss()
+            } else {
+                // Coming back, what is here already may be older than what the server has: its word is the better one.
+                a.conns[i].tabs[1].lines.clear()
+                for l in lines { a.said(i, 1, l.uid == me, l.nick, l.text, l.at, false) }
+            }
+        }
+        .Poked { nick, text, .. } => {
+            a.write(i, "poke", "${bold(nick)} poked you${if text.is_empty() { "" } else { ": ${rich.quote(text)}" }}", WELCOME)
+            a.sound("you_were_poked")
+            a.miss()
+            let s = sheet(.Poked, "Poke!")
+            s.s = [nick, text]
+            a.open(move s)
+        }
+        .No { why } => { a.write_at(i, a.conns[i].tab, "wrong", rich.quote(why), WRONG, a.unix, false); a.sound("error") }
+        .Poke => a.note(i, "Poked!")
+        .People { rows } => a.conns[i].people = rows
+        .Watched { viewer, kind, on } => {
+            a.conns[i].viewers.retain { v => !(v.0 == viewer && v.1 == kind) }
+            if on { a.conns[i].viewers.push((viewer, kind)) }
+            a.shows.push(.Viewer { who: viewer, kind, on })
+        }
+        .Ring { from } => {
+            let .Some(p) = a.conns[i].client(from) else { return }
+            if a.set.is_muted(p.uid) { a.up(.Answer { client: from, yes: false }); return }
+            a.conns[i].rung.retain { r => r.0 != from }
+            a.conns[i].rung.push((from, a.now))
+            a.write(i, "phone", "${bold(p.nick)} is calling you", WELCOME)
+            a.ringer()
+            a.miss()
+            let s = sheet(.Ring, "Incoming Call")
+            s.s = [p.nick.clone()]
+            s.n = [from.to_u64(), id.to_u64()]
+            a.open(move s)
+        }
+        .CallOver { client, answered } => {
+            let nick = if a.conns[i].client(client) is .Some(p) { p.nick } else { "They" }
+            if a.conns[i].ringing.contains(client) {
+                a.conns[i].ringing.retain { r => r != client }
+                if answered { a.conns[i].before_call = a.conns[i].here() } else { a.write(i, "phone_down", "${bold(nick)} did not answer", NOTE); a.sound("no_whisper_target_found") }
+            }
+            if a.conns[i].rung.view_of().any({ r => r.0 == client }) {
+                a.conns[i].rung.retain { r => r.0 != client }
+                for s in mut a.sheets { if s.kind == .Ring && s.n[0] == client.to_u64() { s.done = true } }
+                a.write(i, "phone_down", "You missed a call from ${bold(nick)}", WRONG)
+            }
+            a.ringer()
+        }
+        .Avatar { uid, png, .. } => a.pictures.push((uid, png))
+        .Files { channel, path, rows } => a.conns[i].files = (channel, path, rows)
+        .Piece { job, size, bytes, last } => a.arrived(i, job, size, bytes, last)
+        .Stored { job } => {
+            for f in a.sharing.clone() { if f.0 == job { a.up(.Say { scope: .Channel, text: "[url=${rich.file_link(f.1, f.3, f.2)}]${rich.quote(f.2)}[/url] (${bytes_text(f.3)})" }) } }
+            a.sharing.retain { f => f.0 != job }
+            for j in mut a.conns[i].jobs { if j.id == job { j.over = true; j.done = j.size } }
+            a.sound("filetransfer_complete")
+            if a.conns[i].files.0 != 0 { let f = a.conns[i].files.clone(); a.up(.Files { channel: f.0, path: f.1 }) }
+        }
+        .JobFailed { job, why } => {
+            a.sharing.retain { f => f.0 != job }
+            for n in 0..a.conns[i].jobs.len() { if a.conns[i].jobs[n].id == job { a.conns[i].jobs[n].over = true; a.conns[i].jobs[n].why = why.clone(); let name = a.conns[i].jobs[n].name.clone(); a.write(i, "wrong", "${bold(name)}: ${rich.quote(why)}", WRONG) } }
+            a.sound("filetransfer_failed")
+        }
+        .Health { client, health } => a.conns[i].health = .Some((client, health))
+    }
+}
+fn a_role(r: wire.Role) -> str { match r { .Admin => "an [b]admin[/b]", .Member => "a [b]member[/b]", .Guest => "a [b]guest[/b]" } }
+/// Keeps how to get back to a server.
+fn App.remember(mut a: App, i: u64) {
+    let m = a.conns[i].mark.clone()
+    a.set.last = m.address.clone()
+    a.save = true
+    for o in mut a.set.marks { if o.address == m.address || (!m.key.is_empty() && o.key == m.key) { o = m.clone(); return } }
+    a.set.marks.push(m)
+}
+/// A call is over for the one who is left, too.
+fn App.end_call(mut a: App, i: u64) { let here = a.conns[i].here(); if a.conns[i].before_call != 0 && a.conns[i].count(here) < 2 && a.conns[i].channel(here) is .Some(ch) && ch.call { a.note(i, "The call has ended"); a.act(.HangUp) } }
+/// Someone out of reach: their voice, pictures and calls go with them.
+fn App.forget_person(mut a: App, i: u64, who: u16) {
+    a.conns[i].talking.retain { t => t != who }
+    if a.conns[i].at(who).is_none() { a.conns[i].ringing.retain { r => r != who } }
+    for v in a.conns[i].viewers.clone() { if v.0 == who { a.shows.push(.Viewer { who, kind: v.1, on: false }) } }
+    a.conns[i].viewers.retain { v => v.0 != who }
+    for k in [wire.Shown.Screen, wire.Shown.Camera] { a.unwatch(i, who, k) }
+}
+fn App.unwatch(mut a: App, i: u64, who: u16, kind: wire.Shown) {
+    let id = a.conns[i].id
+    a.conns[i].watching.retain { w => !(w.0 == who && w.1 == kind) }
+    a.films.retain { f => !(f.0 == id && f.1 == who && f.2 == kind) }
+    a.shows.push(.Watch { conn: id, who, kind, on: false })
+    if a.conns[i].watching.is_empty() { a.apart = false }
+}
+fn App.voice_of(mut a: App, i: u64, p: wire.Client) { a.sounds.push(.Loud { conn: a.conns[i].id, who: p.id, db: a.set.db_of(p.uid), muted: a.set.is_muted(p.uid) }) }
+fn App.face(mut a: App, conn: u32, p: wire.Client) { for f in a.faces { if f.uid == p.uid && f.stamp == p.avatar { return } }; a.orders.push(.Say { conn, up: .GetAvatar { uid: p.uid.clone() } }) }
+fn App.miss(mut a: App) { a.missed += 1; if a.set.notify { a.jobs.push(.Attention) }; if a.set.dock_badge { a.jobs.push(.Badge { text: "${a.missed}" }) } }
+/// The chat with someone, there or not. `nick` is for when they are not.
+pub fn App.private_tab(mut a: App, i: u64, uid: str, nick: str) -> u64 {
+    for n in 0..a.conns[i].tabs.len() { if a.conns[i].tabs[n].room == .Private && a.conns[i].tabs[n].uid == uid { return n } }
+    let name = nick.clone()
+    for p in a.conns[i].clients { if p.uid == uid { name = p.nick.clone() } }
+    let t = Tab.new(.Private, name)
+    t.uid = uid.clone()
+    a.conns[i].tabs.push(move t)
+    a.conns[i].tabs.len() - 1
+}
+
+// ---- Files ----
+
+fn App.arrived(mut a: App, i: u64, job: u32, size: u64, bytes: Vec<u8>, last: bool) {
+    for j in mut a.conns[i].jobs { if j.id == job { j.size = size; j.done += bytes.len(); a.writes.push((j.path.clone(), bytes.clone(), last)); if last { j.over = true } } }
+    if last { a.sound("filetransfer_complete") }
+}
+
+// ---- What can be asked for ----
+
+pub fn App.act(mut a: App, c: act.Cmd) {
+    let has = a.conns.len() > 0
+    let at = a.at
+    match c.clone() {
+        .None | .Pick { .. } => {}
+        .Connect => if has { let s = sheet(.Connect, "Join a Server"); s.s = [""]; a.open(move s) }
+        .OpenMark { row } => if row < a.set.marks.len() { let m = a.set.marks[row].clone(); a.connect(m, "") }
+        .Forget { row } => { let _ = a.set.marks.try_remove(row); a.save = true }
+        .Disconnect => if has { a.drop_conn(at, "leaving"); a.set.last = ""; a.save = true }
+        .Invite => if has { a.open(sheet(.Invite, "Invite a Friend")) }
+        .NewCode => a.confirm("Change the Invite Link", "Links you sent before stop working. People who have already joined can still come back.", "Change It", c)
+        .People => if a.live() { a.up(.People); let s = sheet(.People, "People"); s.n = [0]; a.open(move s) }
+        .EditServer => if a.live() { let v = a.conns[at].server.clone(); let s = sheet(.ServerEdit, "Server Settings"); s.s = [v.name, v.welcome, "${v.max}"]; s.b = [v.guests]; a.open(move s) }
+        .Quit => a.jobs.push(.Quit)
+        .MicMute => { a.mic_muted = !a.mic_muted; a.sound(if a.mic_muted { "mic_muted" } else { "mic_activated" }); a.tell_status() }
+        .SoundMute => { if !a.sound_muted { a.sound("sound_muted") }; a.sound_muted = !a.sound_muted; if !a.sound_muted { a.sound("sound_resumed") }; a.tell_status() }
+        .Away => { a.away = !a.away; a.sound(if a.away { "away_activated" } else { "away_deactivated" }); a.tell_status() }
+        .Nick => a.prompt("Change Name", "What should people call you?", a.set.nick, "Change", .Nick)
+        .SetPicture => { a.picking.push((1, .SetPicture)); a.jobs.push(.PickFile { id: 1 }) }
+        .DropPicture => a.up(.Avatar { png: [] })
+        .UseMic { id } => { a.set.mic.device = id; a.setup() }
+        .UseEars { id } => { a.set.ears.device = id; a.setup() }
+        .Record => if a.recording { a.recording = false; a.sounds.push(.StopRecord); a.tell_status() } else if a.live() { a.picking.push((2, .Record)); a.jobs.push(.SaveFile { id: 2, name: "${a.conns[at].server.name} ${a.clock(a.unix).replace(":", ".")}.wav" }) }
+        .Settings { page } => { let s = sheet(.Settings, "Settings"); s.n = [page, 0, 0]; s.s = [a.set.nick.clone()]; s.b = [false]; a.sounds.push(.Test { on: true }); a.wants_devices = true; a.open(move s) }
+        .Screen => if a.showing.contains(wire.Shown.Screen) { a.stop_showing(.Screen) } else if a.live() { let s = sheet(.Share, "Share Your Screen"); s.n = [match a.set.stream_height { 720 => 0, 1080 => 1, 1440 => 2, _ => 3 }, match a.set.stream_fps { 30 => 0, 60 => 1, _ => 2 }]; s.f = [a.set.stream_mbps.to_f32()]; s.b = [a.set.stream_sound]; a.open(move s) }
+        .Camera => if a.showing.contains(wire.Shown.Camera) { a.stop_showing(.Camera) } else if a.live() { let o = video.Options { kind: .Camera, fps: 30, height: 720, mbps: 6, sound: false }; a.shows.push(.Cast { conn: a.conns[at].id, options: o }); a.jobs.push(.Share { options: o }) }
+        .Watch { client, kind } => if a.live() {
+            let id = a.conns[at].id
+            if a.conns[at].watching.contains((client, kind)) { a.unwatch(at, client, kind); if client == a.conns[at].you { a.shows.push(.Preview { kind, on: false }) } else { a.up(.Watch { client, kind, on: false }) } }
+            else { a.conns[at].watching.push((client, kind)); if client == a.conns[at].you { a.shows.push(.Preview { kind, on: true }) } else { a.shows.push(.Watch { conn: id, who: client, kind, on: true }); a.up(.Watch { client, kind, on: true }) }; if kind == .Screen { a.apart = true } }
+        }
+        .Theatre => a.apart = !a.apart
+        .Call { client } => if a.live() && !a.conns[at].ringing.contains(client) { a.conns[at].ringing.push(client); a.up(.Call { client }); a.ringer() }
+        .HangUp => if a.live() {
+            for who in a.conns[at].ringing.clone() { a.up(.Answer { client: who, yes: false }) }
+            a.conns[at].ringing.clear()
+            a.ringer()
+            if a.conns[at].before_call != 0 {
+                let back = a.conns[at].before_call
+                a.conns[at].before_call = 0
+                if a.conns[at].channel(back).is_none() { for ch in a.conns[at].channels { if ch.room.default { back = ch.id } } }
+                a.up(.Join { client: 0, channel: back })
+            }
+        }
+        .Find => if a.live() { a.find = .Some(""); a.find_now = true }
+        .Guide => a.open(sheet(.Guide, "What Everything Means"))
+        .About => a.open(sheet(.About, "About Uplink"))
+        .CloseTab => if has { let t = a.conns[at].tab; if t >= 2 { let _ = a.conns[at].tabs.try_remove(t); a.conns[at].tab = 1; a.select = .None } }
+        .Format { with } => if has { let t = a.conns[at].tab; let name = with.split("=")[0].clone(); a.conns[at].tabs[t].draft = "${a.conns[at].tabs[t].draft}[$with][/$name]"; a.focus_chat = true; a.caret_back = name.len() + 3 }
+        .Smiley { text } => if has { let t = a.conns[at].tab; a.conns[at].tabs[t].draft.push(text); a.focus_chat = true; a.caret_back = 0 }
+        .Join { channel } => if a.live() && a.conns[at].here() != channel { a.up(.Join { client: 0, channel }) }
+        .NewRoom => if a.live() { let s = sheet(.RoomEdit, "New Channel"); s.n = [0, 0, 0]; s.s = ["", "", ""]; s.b = [false, false, false]; a.open(move s) }
+        .EditRoom { channel } => if has { if a.conns[at].channel(channel) is .Some(ch) {
+            let r = ch.room
+            let s = sheet(.RoomEdit, "Edit Channel")
+            s.n = [channel.to_u64(), if r.silent { 2 } else if r.music { 1 } else { 0 }, r.who.rank().to_u64()]
+            s.s = [r.name, r.about, if r.max == 0 { "" } else { "${r.max}" }]
+            s.b = [r.default, r.temporary, r.default]
+            a.open(move s)
+        } }
+        .DropRoom { channel } => if has { if a.conns[at].channel(channel) is .Some(ch) { a.confirm("Delete Channel", "Delete \"${ch.room.name}\" with its chat and files? Anyone in it goes back to where people arrive.", "Delete", c) } }
+        .Files { channel } => if has { a.conns[at].files = (channel, "", []); a.up(.Files { channel, path: "" }); let s = sheet(.Files, "Files in ${a.conns[at].room_name(channel)}"); s.n = [0, channel.to_u64()]; a.open(move s) }
+        .Chat { client } => if has { if a.conns[at].client(client) is .Some(p) { a.act(.Write { uid: p.uid, nick: p.nick }) } }
+        .Write { uid, nick } => if has { let t = a.private_tab(at, uid, nick); a.conns[at].tab = t; a.conns[at].tabs[t].unread = 0; a.select = .None; a.focus_chat = true }
+        .Poke { client } => if has { if a.conns[at].client(client) is .Some(p) { a.prompt("Poke ${p.nick}", "Add a message, if you like", "", "Poke", c) } }
+        .Kick { client } => if has { if a.conns[at].client(client) is .Some(p) { a.prompt("Kick ${p.nick}", "Why? They will see this, and can join again", "", "Kick", c) } }
+        .Ban { nick, .. } => a.confirm("Ban $nick", "$nick is thrown out and cannot come back until you unban them in People.", "Ban", c)
+        .Unban { uid } => a.up(.Ban { uid, on: false })
+        .SetRole { uid, role } => a.up(.SetRole { uid, role })
+        .Bring { client } => if has { let to = a.conns[at].here(); a.up(.Join { client, channel: to }) }
+        .Mute { client } => if has { if a.conns[at].client(client) is .Some(p) { a.loudness(at, p, .None, true) } }
+        .CopyText { text } => a.jobs.push(.Copy { text })
+        .OpenUrl { url } => if url.starts_with("uplink://") { let (m, t) = read_link(url); a.connect(m, t) } else if rich.read_file_link(url) is .Some(f) { if a.live() { a.want_file = (a.conns[a.at].id, f.0, "/${f.2}", f.1); a.picking.push((3, .Files { channel: f.0 })); a.jobs.push(.SaveFile { id: 3, name: f.2.clone() }) } } else { a.jobs.push(.Url { url }) }
+    }
+}
+pub fn App.stop_showing(mut a: App, kind: wire.Shown) {
+    if !a.showing.contains(kind) { return }
+    a.showing.retain { k => k != kind }
+    a.shows.push(.Uncast { kind })
+    if kind == .Screen { a.sounds.push(.Share { conn: .None }) }
+    if a.live() { a.up(.Show { showing: wire.Showing { kind, w: 0, h: 0, fps: 0, sound: false }, on: false }); let you = a.conns[a.at].you; a.unwatch(a.at, you, kind) }
+}
+pub fn App.loudness(mut a: App, i: u64, p: wire.Client, db: Option<f32>, flip: bool) {
+    let was = Loudness { uid: p.uid.clone(), db: 0.0, muted: false }
+    for l in a.set.loud { if l.uid == p.uid { was = l.clone() } }
+    if db is .Some(d) { was.db = d }
+    if flip { was.muted = !was.muted }
+    a.set.loud.retain { l => l.uid != p.uid }
+    if was.db != 0.0 || was.muted { a.set.loud.push(was) }
+    a.save = true
+    a.voice_of(i, p)
+}
+
+/// What a question was answered with.
+pub fn App.answer(mut a: App, s: Sheet) {
+    let t = s.s[0].trim().clone()
+    match s.cmd.clone() {
+        .Nick => a.rename(t)
+        .Poke { client } => a.up(.Poke { client, text: t })
+        .Kick { client } => a.up(.Kick { client, reason: t })
+        .Ban { uid, .. } => a.up(.Ban { uid, on: true })
+        .DropRoom { channel } => a.up(.DropRoom { id: channel })
+        .NewCode => a.up(.NewCode)
+        _ => {}
+    }
+}
+pub fn App.rename(mut a: App, nick: str) { if nick.trim().is_empty() || nick == a.set.nick { return }; a.set.nick = nick.trim().clone(); a.save = true; if a.live() { let nick = a.set.nick.clone(); a.up(.Nick { nick }) } }
+
+pub fn App.sound_news(mut a: App, n: audio.News) {
+    match n {
+        .Me { talking } => if a.live() { let you = a.conns[a.at].you; a.conns[a.at].talking.retain { t => t != you }; if talking { a.conns[a.at].talking.push(you) } }
+        .Level { db } => a.level = db
+        .Speaks { conn, who, on } => if a.conn(conn) is .Some(i) { a.conns[i].talking.retain { t => t != who }; if on { a.conns[i].talking.push(who) } }
+        .Devices { list } => a.devices = list.clone()
+        .Problem { mic, why } => {
+            if mic { a.no_mic = why.clone(); a.tell_status() }
+            if !why.is_empty() && a.conns.len() > 0 { a.write(a.at, "wrong", if mic { "Nobody can hear you: ${rich.quote(why)}. Check System Settings, Privacy & Security, Microphone" } else { "You will not hear anyone: ${rich.quote(why)}" }, WRONG) }
+        }
+    }
+}
+
+/// Asks how the line of whoever is on show is doing, now and then, while anyone looks. Returns whether to ask again.
+pub fn App.ask_health(mut a: App) -> bool {
+    if !a.front || !a.live() { return false }
+    let who = match a.conns[a.at].pick { .Client { id } => id, _ => return false }
+    if a.asked.0 != who || wire.since(a.now, a.asked.1) >= 4000 * SEC / 1000 { a.asked = (who, a.now); a.up(.Health { client: who }) }
+    true
+}
+
+/// Things that happen by themselves with time. Returns when the next one is due, or 0.
+pub fn App.tick(mut a: App) -> u64 {
+    let next: u64 = 0
+    for i in 0..a.conns.len() {
+        if a.conns[i].stage == .Lost && a.conns[i].retry != 0 { if a.now >= a.conns[i].retry { a.conns[i].retry = 0; a.dial(i) } else { next = sooner(next, a.conns[i].retry) } }
+        // Nobody rings for ever.
+        for r in a.conns[i].rung.clone() {
+            if wire.since(a.now, r.1) <= 32 * SEC { next = sooner(next, r.1 + 32 * SEC + 1); continue }
+            a.up(.Answer { client: r.0, yes: false })
+            a.conns[i].rung.retain { x => x.0 != r.0 }
+            for s in mut a.sheets { if s.kind == .Ring && s.n[0] == r.0.to_u64() { s.done = true } }
+            a.ringer()
+        }
+    }
+    a.aim_voice()
+    next
+}
+pub fn sooner(a: u64, b: u64) -> u64 { if a == 0 { b } else if b == 0 { a } else { std.num.min(a, b) } }

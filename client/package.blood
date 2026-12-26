@@ -1,0 +1,14 @@
+/// The Mac app.
+Package {
+    name: "client"
+    entry: "uplink.main"
+    deps: [Dep { name: "wire", caps: [.Random] }]
+    ffi: Ffi {
+        symbols: ["*", "@indirect", "_Block_copy"]
+        macos: Link {
+            frameworks: ["AppKit", "AudioToolbox", "AVFoundation", "Carbon", "CoreAudio", "CoreGraphics", "CoreMedia", "CoreText", "CoreVideo", "Metal", "QuartzCore", "ScreenCaptureKit", "VideoToolbox"]
+            libs: ["opus", "compression"]
+            lib_dirs: ["lib"]
+        }
+    }
+}

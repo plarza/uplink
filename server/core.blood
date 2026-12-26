@@ -1,0 +1,750 @@
+/// Everything the server does, given datagrams and the time. It owns no socket: what should be sent collects in `out`.
+namespace uplinkd
+
+priv const SEC: u64 = 1000000000
+priv const PIECE: u64 = 32768
+
+pub struct Post { pub to: std.sys.SocketAddr, pub data: std.bytes.Bytes }
+
+priv struct Half { cid: u32, app: u32, shake: wire.Shake, at: u64, reply: std.bytes.Bytes }
+
+/// A file on its way to or from someone.
+priv struct Job { id: u32, path: str, up: bool, size: u64, at: u64, started: bool }
+
+/// Pictures one person is sending.
+priv struct Feed { kind: wire.Shown, shelf: wire.Shelf, repair: wire.Repair }
+
+pub struct Peer {
+    pub cid: u32
+    app: u32
+    pub addr: std.sys.SocketAddr
+    pub link: wire.Link
+    pub client: wire.Client
+    watching: Vec<(u16, wire.Shown)>
+    ringing: Vec<u16>
+    feeds: Vec<Feed>
+    jobs: Vec<Job>
+    said: f64
+    said_at: u64
+    gone: bool
+}
+
+pub struct Core {
+    pub dir: str
+    pub saved: Saved
+    pub keys: wire.Keys
+    pub peers: Vec<Peer>
+    half: Vec<Half>
+    next_id: u16
+    pub out: Vec<Post>
+    dirty: bool
+    saved_at: u64
+    scratch: std.bytes.Bytes
+}
+
+pub fn Core.new(dir: str, move saved: Saved) -> Core fails { wire.Bad } {
+    let keys = wire.Keys.from_secret(wire.unhex32(saved.secret)?)
+    // Temporary channels do not outlive the server.
+    saved.channels.retain { ch => !ch.room.temporary }
+    Core { dir: dir.clone(), saved: move saved, keys, peers: [], half: [], next_id: 1, out: [], dirty: false, saved_at: 0, scratch: std.bytes.Bytes.with_capacity(2048) }
+}
+
+priv fn unix() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1000000000).to_u64() }
+
+fn note(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text) }
+
+fn Core.at(c: Core, id: u16) -> Option<u64> { for i in 0..c.peers.len() { if c.peers[i].client.id == id && !c.peers[i].gone { return .Some(i) } }; .None }
+fn Core.room(c: Core, id: u32) -> Option<u64> { for i in 0..c.saved.channels.len() { if c.saved.channels[i].id == id { return .Some(i) } }; .None }
+fn Core.known(c: Core, uid: str) -> Option<u64> { for i in 0..c.saved.known.len() { if c.saved.known[i].uid == uid { return .Some(i) } }; .None }
+
+fn Core.tell(mut c: Core, i: u64, m: wire.Down) { let b = wire.pack(m); c.peers[i].link.send(wire.RAIL_TALK, b) }
+fn Core.tell_all(mut c: Core, m: wire.Down) {
+    let b = wire.pack(m)
+    for p in mut c.peers { if !p.gone { p.link.send(wire.RAIL_TALK, b) } }
+}
+
+/// Whether `i` is at least `least`; tells them when not.
+fn Core.ask(mut c: Core, i: u64, least: wire.Role) -> bool {
+    if c.peers[i].client.role.is(least) { return true }
+    c.tell(i, .No { why: if least == .Admin { "Only an admin can do that" } else { "Guests cannot do that. Ask an admin to make you a member" } })
+    false
+}
+
+/// Someone as others see them: guests are not told where people connect from.
+priv fn seen_by(who: wire.Client, role: wire.Role) -> wire.Client { if role.is(.Member) { who.clone() } else { wire.Client { address: "", ..who.clone() } } }
+/// Tells everyone but `but` about `i`, with what they may know.
+fn Core.tell_of(mut c: Core, i: u64, came: bool, but: Option<u64>) {
+    let who = c.peers[i].client.clone()
+    let full = wire.pack(if came { wire.Down.Came { client: who.clone() } } else { wire.Down.ClientIs { client: who.clone() } })
+    let bare = seen_by(who, .Guest)
+    let less = wire.pack(if came { wire.Down.Came { client: bare } } else { wire.Down.ClientIs { client: bare } })
+    for j in 0..c.peers.len() { if !c.peers[j].gone && but != .Some(j) { c.peers[j].link.send(wire.RAIL_TALK, if c.peers[j].client.role.is(.Member) { full.view_of() } else { less.view_of() }) } }
+}
+fn Core.refresh(mut c: Core, i: u64) { c.tell_of(i, false, .None) }
+fn Core.tell_rooms(mut c: Core, what: wire.Change, name: str, by: str) { let channels = c.saved.channels.clone(); c.tell_all(.Rooms { channels, what, name: name.clone(), by: by.clone() }) }
+fn Core.home(c: Core) -> u32 { for ch in c.saved.channels { if ch.room.default { return ch.id } }; if c.saved.channels.is_empty() { 0 } else { c.saved.channels[0].id } }
+
+// ---- Arriving and leaving ----
+
+/// Takes in one datagram.
+pub fn Core.take(mut c: Core, from: std.sys.SocketAddr, d: [u8], now: u64) needs { std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs } {
+    let .Some(cid) = wire.addressed(d) else { return }
+    if d[0] == wire.DATA {
+        let at: Option<u64> = .None
+        for i in 0..c.peers.len() { if c.peers[i].cid == cid { at = .Some(i); break } }
+        let .Some(i) = at else { return }
+        let took = c.peers[i].link.take(d, now)
+        if !took.ok { return }
+        if took.newest && c.peers[i].addr != from {
+            c.peers[i].addr = from
+            let ip = from.ip().text()
+            if !c.peers[i].gone && c.peers[i].client.address != ip { c.peers[i].client.address = ip; c.refresh(i) }
+        }
+        for m in mut took.media { c.media(i, mut m, now) }
+        for m in took.messages {
+            if c.peers[i].gone { return }
+            let up: Option<wire.Up> = wire.unpack(m.1)
+            if move up is .Some(u) { c.handle(i, move u) }
+        }
+    } else if d[0] == wire.INIT {
+        // At least as long as the answer, so that nobody can be flooded through this server.
+        if d.len() < 1000 { return }
+        for h in c.half { if h.app == cid && wire.since(now, h.at) < SEC { c.out.push(Post { to: from, data: h.reply.clone() }); return } }
+        let _ = try c.meet(from, cid, d[5..], now)
+    } else if d[0] == wire.FINISH {
+        let _ = try c.finish(from, cid, d[5..], now)
+    }
+}
+
+fn Core.meet(mut c: Core, from: std.sys.SocketAddr, app: u32, m: [u8], now: u64) needs { std.sys.Random } fails { wire.Bad } {
+    if c.half.len() >= 256 { c.half.drop_front(128) }
+    let shake = wire.Shake.start(c.keys, wire.Keys.make()?, false)
+    shake.read1(m[0..32])?
+    let raw = std.sys.Random.bytes(4) catch { _ => fail wire.Bad { why: "no randomness" } }
+    let cid = std.bytes.load_u32_le(raw, 0)
+    // Two connections must never share a number.
+    while c.half.view_of().any({ h => h.cid == cid }) || c.peers.view_of().any({ p => p.cid == cid }) { cid = cid.wrapping_add(1) }
+    let reply = std.bytes.Bytes.new()
+    reply.push_byte(wire.REPLY)
+    reply.push_u32_le(app)
+    reply.push_u32_le(cid)
+    let body = std.bytes.Bytes.new()
+    shake.write2(c.saved.server.name, mut body)?
+    reply.push_bytes(body)
+    c.out.push(Post { to: from, data: reply.clone() })
+    c.half.push(Half { cid, app, shake, at: now, reply })
+}
+
+fn Core.finish(mut c: Core, from: std.sys.SocketAddr, cid: u32, m: [u8], now: u64) needs { std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs } fails { wire.Bad } {
+    // The app repeats this until it hears back; the first one did the work.
+    for p in c.peers { if p.cid == cid { return } }
+    let .Some(i) = c.half.find_index({ h => h.cid == cid }) else { return }
+    let shake = c.half[i].shake.clone()
+    let raw = shake.read3(m)?
+    let app = c.half[i].app
+    let _ = try c.half.remove(i)
+    let link = wire.Link.new(shake.split()?, app, now)?
+    let .Some(hello) = wire.unpack<wire.Hello>(raw) else { fail wire.Bad { why: "not a greeting" } }
+    let uid = wire.uid(shake.their_static)
+    let ip = from.ip().text()
+    let peer = Peer {
+        cid, app, addr: from, link: move link, watching: [], ringing: [], feeds: [], jobs: [], said: 0.0, said_at: now, gone: false,
+        client: wire.Client { id: 0, uid: uid.clone(), nick: "", channel: 0, role: .Guest, status: hello.status.clone(), version: clip(hello.app, 64), platform: clip(hello.platform, 64), country: clip(hello.country, 8), address: ip.clone(), since: unix(), avatar: 0, showing: [] },
+    }
+    c.peers.push(move peer)
+    let i = c.peers.len() - 1
+    match c.judge(hello, uid, ip) {
+        .Ok(role) => { c.peers[i].client.role = role; c.enter(i, hello) }
+        .Err(why) => { c.tell(i, .Refused { why }); c.peers[i].gone = true }
+    }
+}
+
+fn clip(s: str, most: u64) -> str { if s.len() <= most { s.clone() } else { s[0..s.floor_char_boundary(most)].clone() } }
+
+/// Addresses many people can share, or that say nothing about who it is.
+priv fn is_local(ip: str) -> bool { ip.starts_with("10.") || ip.starts_with("192.168.") || ip.starts_with("127.") || ip.starts_with("fe80:") || ip.starts_with("fd") || ip.starts_with("fc") || ip == "::1" || (ip.starts_with("172.") && (std.num.parse_u64(ip.split(".")[1].clone()) ?? 0) >> 4 == 1) }
+
+/// What `hello` makes of them here, or why they cannot come in.
+fn Core.judge(mut c: Core, hello: wire.Hello, uid: str, ip: str) -> std.Result<wire.Role, str> needs { std.sys.Fs } {
+    if hello.version != wire.VERSION { return .Err("This server is ${if hello.version < wire.VERSION { "newer" } else { "older" }} than your Uplink. Update the ${if hello.version < wire.VERSION { "app" } else { "server" }}") }
+    let was: Option<wire.Known> = .None
+    for k in c.saved.known {
+        if k.banned && (k.uid == uid || (k.address == ip && !is_local(ip))) { return .Err("You are banned from this server") }
+        if k.uid == uid { was = .Some(k.clone()) }
+    }
+    let live: u64 = 0
+    for p in c.peers { if !p.gone { live += 1 } }
+    if live > c.saved.server.max.to_u64() { return .Err("The server is full") }
+    if c.use_token(hello.token) { return .Ok(.Admin) }
+    let role: wire.Role = if was is .Some(k) { k.role } else { .Guest }
+    if role.is(.Member) { return .Ok(role) }
+    if !c.saved.code.is_empty() && std.crypto.ct_eq(std.bytes.of_str(hello.code), std.bytes.of_str(c.saved.code)) { return .Ok(.Member) }
+    if c.saved.server.guests { return .Ok(.Guest) }
+    .Err(if hello.code.is_empty() { "You need an invitation to join this server. Ask someone on it for a link" } else { "This invitation is no longer good. Ask for a new link" })
+}
+
+fn Core.free_nick(c: Core, want: str, but: u64) -> str {
+    let base = clip(want.trim(), 30)
+    if base.len() == 0 { base = "UplinkUser" }
+    let name = base.clone()
+    let n: u64 = 1
+    loop {
+        let taken = false
+        for j in 0..c.peers.len() { if j != but && !c.peers[j].gone && c.peers[j].client.nick == name { taken = true } }
+        if !taken { return name }
+        name = "$base$n"
+        n += 1
+    }
+}
+
+fn Core.enter(mut c: Core, i: u64, hello: wire.Hello) needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+    let wall = unix()
+    let uid = c.peers[i].client.uid.clone()
+    let role = c.peers[i].client.role
+    let address = c.peers[i].client.address.clone()
+    // The same person from before their line dropped would otherwise stand beside themselves until it is noticed.
+    for j in 0..c.peers.len() { if j != i && !c.peers[j].gone && c.peers[j].client.uid == uid { c.leave(j, .Lost, "", "connected again") } }
+    let nick = c.free_nick(hello.nick, i)
+    if c.known(uid) is .Some(k) { let q = c.saved.known[k].clone(); c.saved.known[k] = wire.Known { nick: nick.clone(), role, last: wall, address, ..q } }
+    else { c.saved.known.push(wire.Known { uid: uid.clone(), nick: nick.clone(), role, last: wall, banned: false, address }) }
+    c.dirty = true
+    loop {
+        let id = c.next_id
+        c.next_id = if c.next_id >= 65000 { 1 } else { c.next_id + 1 }
+        if c.at(id).is_none() { c.peers[i].client.id = id; break }
+    }
+    let to = c.home()
+    for ch in c.saved.channels { if ch.room.name == hello.channel && !ch.call && c.shut(i, ch).is_none() { to = ch.id; break } }
+    c.peers[i].client.nick = nick
+    c.peers[i].client.channel = to
+    c.peers[i].client.avatar = avatar_stamp(c.dir, uid)
+    let clients: Vec<wire.Client> = []
+    for p in c.peers { if !p.gone && p.client.id != 0 { clients.push(seen_by(p.client, role)) } }
+    let hi = wire.Down.Welcome { you: c.peers[i].client.id, server: c.saved.server.clone(), code: if role.is(.Member) { c.saved.code.clone() } else { "" }, channels: c.saved.channels.clone(), clients }
+    c.tell(i, hi)
+    c.recall(i)
+    let mine: Vec<wire.Past> = []
+    for m in c.saved.letters { if m.to == uid { mine.push(m.line.clone()) } }
+    if !mine.is_empty() { c.saved.letters.retain { m => m.to != uid }; c.tell(i, .Past { lines: mine, letters: true }) }
+    c.tell_of(i, true, .Some(i))
+    note("client connected '${c.peers[i].client.nick}' ($uid) from ${c.peers[i].addr.text()}")
+}
+/// Tells someone what was said in their channel before they came.
+fn Core.recall(mut c: Core, i: u64) {
+    let lines: Vec<wire.Past> = []
+    for k in c.saved.said { if k.channel == c.peers[i].client.channel { lines.push(k.line.clone()) } }
+    if !lines.is_empty() { c.tell(i, .Past { lines, letters: false }) }
+}
+/// Why someone may not go into a channel, if they may not.
+fn Core.shut(c: Core, i: u64, ch: wire.Channel) -> Option<str> {
+    if ch.call { return .Some("That is a private call") }
+    let role = c.peers[i].client.role
+    if !role.is(ch.room.who) { return .Some("\"${ch.room.name}\" is for ${ch.room.who.name().lower()}s only") }
+    if ch.room.max == 0 || role == .Admin { return .None }
+    let there: u32 = 0
+    for p in c.peers { if !p.gone && p.client.channel == ch.id { there += 1 } }
+    if there >= ch.room.max { .Some("\"${ch.room.name}\" is full") } else { .None }
+}
+
+fn Core.leave(mut c: Core, i: u64, why: wire.Why, by: str, reason: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+    if c.peers[i].gone { return }
+    let id = c.peers[i].client.id
+    let channel = c.peers[i].client.channel
+    c.stop_ringing(i)
+    c.tell_all(.Went { id, why, by: by.clone(), reason: reason.clone() })
+    c.peers[i].gone = true
+    if c.known(c.peers[i].client.uid) is .Some(k) { c.saved.known[k].last = unix(); c.dirty = true }
+    for p in mut c.peers { p.watching.retain { w => w.0 != id } }
+    note("client disconnected '${c.peers[i].client.nick}': ${if reason.is_empty() { "leaving" } else { reason }}")
+    c.sweep(channel)
+}
+
+fn Core.stop_ringing(mut c: Core, i: u64) {
+    let id = c.peers[i].client.id
+    let called = std.mem.replace(mut c.peers[i].ringing, [])
+    for to in called { if c.at(to) is .Some(j) { c.tell(j, .CallOver { client: id, answered: false }) } }
+    for j in 0..c.peers.len() {
+        if c.peers[j].ringing.contains(id) { c.peers[j].ringing.retain { r => r != id }; c.tell(j, .CallOver { client: id, answered: false }) }
+    }
+}
+
+/// Removes a temporary channel nobody is in any more.
+fn Core.sweep(mut c: Core, channel: u32) needs { std.sys.Stdio, std.sys.Fs } {
+    let .Some(r) = c.room(channel) else { return }
+    if !c.saved.channels[r].room.temporary { return }
+    for p in c.peers { if !p.gone && p.client.channel == channel { return } }
+    c.drop_room(channel, "")
+}
+fn Core.drop_room(mut c: Core, id: u32, by: str) needs { std.sys.Stdio, std.sys.Fs } {
+    let .Some(r) = c.room(id) else { return }
+    let name = c.saved.channels[r].room.name.clone()
+    let _ = try c.saved.channels.remove(r)
+    c.saved.said.retain { k => k.channel != id }
+    // Its files go with it: no other channel will ever have its number.
+    let _ = try std.sys.Fs.remove_tree("${c.dir}/files/$id")
+    c.dirty = true
+    c.tell_rooms(.Gone, name, by)
+    note("channel '$name' deleted")
+}
+
+fn Core.move_to(mut c: Core, j: u64, channel: u32, why: wire.Why, by: str) needs { std.sys.Stdio, std.sys.Fs } {
+    let was = c.peers[j].client.channel
+    if was == channel { return }
+    let id = c.peers[j].client.id
+    c.peers[j].client.channel = channel
+    c.tell_all(.Moved { id, channel, why, by: by.clone() })
+    // Pictures are only for those in the same channel.
+    c.peers[j].watching.clear()
+    for p in mut c.peers { if p.client.channel != channel { p.watching.retain { w => w.0 != id } } }
+    c.recall(j)
+    c.sweep(was)
+}
+
+// ---- Requests ----
+
+fn Core.handle(mut c: Core, i: u64, move up: wire.Up) needs { std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs } {
+    let me = c.peers[i].client.id
+    let nick = c.peers[i].client.nick.clone()
+    let uid = c.peers[i].client.uid.clone()
+    match up {
+        .Bye { reason } => c.leave(i, .Left, "", clip(reason, 80))
+        .Say { scope, text } => c.say(i, scope, clip(text, 8192))
+        .Poke { client, text } => if c.calm(i) { if c.at(client) is .Some(j) { c.tell(j, .Poked { from: me, uid, nick, text: clip(text, 256) }); c.tell(i, .Poke) } }
+        .Join { client, channel } => {
+            let .Some(j) = c.at(if client == 0 { me } else { client }) else { return }
+            let .Some(r) = c.room(channel) else { return }
+            if j != i { if c.ask(i, .Admin) { c.move_to(j, channel, .Moved, nick) }; return }
+            let ch = c.saved.channels[r].clone()
+            if c.shut(i, ch) is .Some(why) { c.tell(i, .No { why }); return }
+            c.move_to(i, channel, .Switched, nick)
+        }
+        .Nick { nick } => {
+            let name = c.free_nick(nick, i)
+            c.peers[i].client.nick = name.clone()
+            if c.known(uid) is .Some(k) { c.saved.known[k].nick = name; c.dirty = true }
+            c.refresh(i)
+        }
+        .Now { status } => { if c.peers[i].client.status != status { c.peers[i].client.status = status.clone(); c.refresh(i) } }
+        .MakeRoom { room } => {
+            if !c.ask(i, .Member) { return }
+            if c.saved.channels.len() >= 256 { c.tell(i, .No { why: "There are too many channels already" }); return }
+            if c.name_taken(room.name, 0) { c.tell(i, .No { why: "There is already a channel called \"${rich_free(room.name)}\"" }); return }
+            let id = c.saved.next
+            c.saved.next += 1
+            let made = wire.Channel { id, room: tidy(room) }
+            if !c.peers[i].client.role.is(made.room.who) { made.room.who = c.peers[i].client.role }
+            if made.room.default { if c.peers[i].client.role != .Admin { made.room.default = false } else { c.only_default(id) } }
+            let name = made.room.name.clone()
+            c.saved.channels.push(made)
+            c.dirty = true
+            note("channel '$name' created by '$nick'")
+            c.tell_rooms(.Made, name, nick)
+            if room.temporary { c.move_to(i, id, .Switched, "") }
+        }
+        .EditRoom { id, room } => {
+            if !c.ask(i, .Admin) { return }
+            let .Some(r) = c.room(id) else { return }
+            if c.saved.channels[r].call { return }
+            if c.name_taken(room.name, id) { c.tell(i, .No { why: "There is already a channel called \"${rich_free(room.name)}\"" }); return }
+            let new = tidy(room)
+            // There is always one to arrive in, and it is open to all and stays.
+            if new.default { c.only_default(id) }
+            if c.saved.channels[r].room.default { new.default = true }
+            if new.default { new.temporary = false; new.who = .Guest; new.max = 0 }
+            let name = new.name.clone()
+            c.saved.channels[r].room = new
+            c.dirty = true
+            c.tell_rooms(.Edited, name, nick)
+            c.sweep(id)
+        }
+        .MoveRoom { id, before } => {
+            if !c.ask(i, .Admin) || id == before { return }
+            let .Some(r) = c.room(id) else { return }
+            let ch = c.saved.channels[r].clone()
+            let _ = try c.saved.channels.remove(r)
+            let list: Vec<wire.Channel> = []
+            let put = false
+            for o in c.saved.channels { if o.id == before { list.push(ch.clone()); put = true }; list.push(o.clone()) }
+            if !put { list.push(ch.clone()) }
+            c.saved.channels = list
+            c.dirty = true
+            c.tell_rooms(.Moved, ch.room.name, nick)
+        }
+        .DropRoom { id } => {
+            if !c.ask(i, .Admin) { return }
+            let .Some(r) = c.room(id) else { return }
+            if c.saved.channels[r].room.default { c.tell(i, .No { why: "People arrive in this channel, so it has to stay. Choose another for that first" }); return }
+            let home = c.home()
+            for j in 0..c.peers.len() { if !c.peers[j].gone && c.peers[j].client.channel == id { c.move_to(j, home, .Moved, nick) } }
+            c.drop_room(id, nick)
+        }
+        .Kick { client, reason } => {
+            if !c.ask(i, .Admin) { return }
+            let .Some(j) = c.at(client) else { return }
+            if i != j { c.leave(j, .Kicked, nick, clip(reason, 80)) }
+        }
+        .Ban { uid: who, on } => {
+            if !c.ask(i, .Admin) || who == uid { return }
+            let .Some(k) = c.known(who) else { return }
+            c.saved.known[k].banned = on
+            // Whoever is let back in starts over.
+            if on { c.saved.known[k].role = .Guest } else { c.saved.known[k].role = .Member }
+            c.dirty = true
+            if on { for j in 0..c.peers.len() { if !c.peers[j].gone && c.peers[j].client.uid == who { c.leave(j, .Banned, nick, "") } } }
+            c.tell_people(i)
+        }
+        .SetRole { uid: who, role } => {
+            if !c.ask(i, .Admin) { return }
+            let .Some(k) = c.known(who) else { return }
+            let admins: u64 = 0
+            for q in c.saved.known { if q.role == .Admin && !q.banned { admins += 1 } }
+            if c.saved.known[k].role == .Admin && role != .Admin && admins < 2 { c.tell(i, .No { why: "A server needs at least one admin" }); return }
+            c.saved.known[k].role = role
+            c.dirty = true
+            for j in 0..c.peers.len() {
+                if c.peers[j].gone || c.peers[j].client.uid != who || c.peers[j].client.role == role { continue }
+                c.peers[j].client.role = role
+                c.refresh(j)
+                let (server, code) = (c.saved.server.clone(), if role.is(.Member) { c.saved.code.clone() } else { "" })
+                c.tell(j, .ServerIs { server, code })
+            }
+            c.tell_people(i)
+        }
+        .EditServer { server } => {
+            if !c.ask(i, .Admin) { return }
+            let name = clip(server.name.trim(), 64)
+            if !name.is_empty() { c.saved.server.name = name }
+            c.saved.server.welcome = clip(server.welcome, 1024)
+            c.saved.server.max = std.num.clamp(server.max, 2, 512)
+            c.saved.server.guests = server.guests
+            note("server edited by '$nick'")
+            c.tell_server()
+        }
+        .NewCode => if c.ask(i, .Admin) {
+            let raw = std.sys.Random.bytes(16) catch { _ => return }
+            c.saved.code = wire.hex(raw)
+            note("invitations renewed by '$nick'")
+            c.tell_server()
+        }
+        .People => c.tell_people(i)
+        .Show { showing, on } => {
+            let kind = showing.kind
+            c.peers[i].client.showing.retain { s => s.kind != kind }
+            c.peers[i].feeds.retain { f => f.kind != kind }
+            if on { c.peers[i].client.showing.push(showing.clone()); c.peers[i].feeds.push(Feed { kind, shelf: wire.Shelf.new(), repair: wire.Repair.new() }) }
+            else { for p in mut c.peers { p.watching.retain { w => !(w.0 == me && w.1 == kind) } } }
+            c.refresh(i)
+        }
+        .Watch { client, kind, on } => {
+            let .Some(j) = c.at(client) else { return }
+            c.peers[i].watching.retain { w => !(w.0 == client && w.1 == kind) }
+            if on {
+                if c.peers[j].client.channel != c.peers[i].client.channel || !c.peers[j].client.showing.view_of().any({ s => s.kind == kind }) { return }
+                c.peers[i].watching.push((client, kind))
+            }
+            c.tell(j, .Watched { viewer: me, kind, on })
+        }
+        .Call { client } => {
+            let .Some(j) = c.at(client) else { return }
+            if i == j || !c.calm(i) { return }
+            if !c.peers[i].ringing.contains(client) { c.peers[i].ringing.push(client) }
+            c.tell(j, .Ring { from: me })
+        }
+        .Answer { client, yes } => {
+            // The caller hanging up before an answer.
+            if !yes && c.peers[i].ringing.contains(client) {
+                c.peers[i].ringing.retain { r => r != client }
+                if c.at(client) is .Some(j) { c.tell(j, .CallOver { client: me, answered: false }) }
+                return
+            }
+            let .Some(j) = c.at(client) else { return }
+            if !c.peers[j].ringing.contains(me) { return }
+            c.peers[j].ringing.retain { r => r != me }
+            c.tell(j, .CallOver { client: me, answered: yes })
+            if yes {
+                let id = c.saved.next
+                c.saved.next += 1
+                let theirs = c.peers[j].client.nick.clone()
+                let name = clip("Call: $theirs and $nick", 64)
+                c.saved.channels.push(wire.Channel { id, call: true, room: wire.Room { name: name.clone(), temporary: true } })
+                c.tell_rooms(.Made, name, "")
+                c.move_to(j, id, .Switched, "")
+                c.move_to(i, id, .Switched, "")
+            }
+        }
+        .Avatar { png } => {
+            if png.len() > 1048576 { return }
+            let _ = try std.sys.Fs.make_dir_all("${c.dir}/avatars")
+            let path = "${c.dir}/avatars/$uid"
+            if png.is_empty() { let _ = try std.sys.Fs.remove(path) } else { let _ = try std.sys.Fs.write(path, png.clone()) }
+            c.peers[i].client.avatar = if png.is_empty() { 0 } else { unix() }
+            c.refresh(i)
+        }
+        .GetAvatar { uid: who } => {
+            if !plain_name(who) { return }
+            let png = std.sys.Fs.read("${c.dir}/avatars/$who") catch { _ => return }
+            let b = wire.pack(wire.Down.Avatar { uid: who.clone(), stamp: avatar_stamp(c.dir, who), png })
+            c.peers[i].link.send(wire.RAIL_BULK, b)
+        }
+        .Files { channel, path } => c.files(i, channel, path)
+        .Fetch { job, channel, path } => {
+            if !c.ask(i, .Member) || c.peers[i].jobs.len() >= 64 { return }
+            let .Some(p) = c.place(channel, path) else { c.tell(i, .JobFailed { job, why: "that name cannot be used" }); return }
+            let st = std.sys.Fs.stat(p) catch { _ => { c.tell(i, .JobFailed { job, why: "it is not there any more" }); return } }
+            c.peers[i].jobs.push(Job { id: job, path: p, up: false, size: st.len, at: 0, started: false })
+        }
+        .Store { job, channel, path, size } => {
+            if !c.ask(i, .Member) || c.peers[i].jobs.len() >= 64 { return }
+            let .Some(p) = c.place(channel, path) else { c.tell(i, .JobFailed { job, why: "that name cannot be used" }); return }
+            let _ = try std.sys.Fs.make_dir_all(std.path.parent(p) ?? c.dir)
+            let fd = std.sys.Fs.open("$p.part", .Truncate) catch { _ => { c.tell(i, .JobFailed { job, why: "the server cannot write it" }); return } }
+            let _ = try std.sys.Fs.close(move fd)
+            c.peers[i].jobs.push(Job { id: job, path: p, up: true, size, at: 0, started: true })
+        }
+        .Piece { job, bytes, last } => {
+            let .Some(k) = c.peers[i].jobs.find_index({ x => x.id == job && x.up }) else { return }
+            let p = c.peers[i].jobs[k].path.clone()
+            let ok = try {
+                let fd = std.sys.Fs.open("$p.part", .Append)?
+                defer std.sys.Fs.close_quiet(move fd)
+                std.sys.Fs.write_all(fd, bytes)?
+                true
+            } catch { _ => false }
+            c.peers[i].jobs[k].at += bytes.len()
+            if !ok || c.peers[i].jobs[k].at > c.peers[i].jobs[k].size { c.tell(i, .JobFailed { job, why: "the server cannot write it" }) }
+            else if last { let _ = try std.sys.Fs.rename("$p.part", p); c.tell(i, .Stored { job }) }
+            if last || !ok { let _ = try c.peers[i].jobs.remove(k) }
+        }
+        .DropFile { channel, path } => if !path.trim().is_empty() && path != "/" && c.ask(i, .Admin) { if c.place(channel, path) is .Some(p) { let _ = try std.sys.Fs.remove_tree(p) }; c.files(i, channel, std.path.parent(path) ?? "") }
+        .MakeFolder { channel, path } => if c.ask(i, .Member) { if c.place(channel, path) is .Some(p) { let _ = try std.sys.Fs.make_dir_all(p) }; c.files(i, channel, std.path.parent(path) ?? "") }
+        .Health { client } => {
+            let .Some(j) = c.at(client) else { return }
+            let l = c.peers[j].link
+            c.tell(i, .Health { client, health: wire.Health { ping: (l.rtt / 1000).to_u32(), jitter: (l.jitter / 1000).to_u32(), lost: l.lost, got: l.got } })
+        }
+    }
+}
+
+/// A name inside a sentence that is shown with formatting.
+fn rich_free(s: str) -> str { s.replace("[", "(").replace("]", ")") }
+fn tidy(r: wire.Room) -> wire.Room {
+    let name = clip(r.name.trim(), 64)
+    wire.Room { name: if name.is_empty() { "Channel" } else { name }, about: clip(r.about, 8192), ..r.clone() }
+}
+fn Core.name_taken(c: Core, name: str, but: u32) -> bool { for ch in c.saved.channels { if ch.id != but && ch.room.name.lower() == name.trim().lower() { return true } }; false }
+fn Core.only_default(mut c: Core, id: u32) { for ch in mut c.saved.channels { if ch.id != id { ch.room.default = false } } }
+fn Core.tell_server(mut c: Core) {
+    c.dirty = true
+    let (server, code) = (c.saved.server.clone(), c.saved.code.clone())
+    for i in 0..c.peers.len() { if !c.peers[i].gone { let mine = if c.peers[i].client.role.is(.Member) { code.clone() } else { "" }; c.tell(i, .ServerIs { server: server.clone(), code: mine }) } }
+}
+fn Core.tell_people(mut c: Core, i: u64) {
+    let role = c.peers[i].client.role
+    let rows: Vec<wire.Known> = []
+    for k in c.saved.known { if role == .Admin { rows.push(k.clone()) } else if !k.banned { rows.push(wire.Known { address: "", ..k.clone() }) } }
+    c.tell(i, .People { rows })
+}
+/// `uplinkd invite --admin` leaves keys as files, since it runs beside the server. Each is good once.
+fn Core.use_token(mut c: Core, key: str) -> bool needs { std.sys.Fs } {
+    let path = "${c.dir}/keys/$key"
+    if !plain_name(key) || !(std.sys.Fs.exists(path) ?? false) { return false }
+    let _ = try std.sys.Fs.remove(path)
+    true
+}
+
+/// Ten things at once, then two a second.
+fn Core.calm(mut c: Core, i: u64) -> bool needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    c.peers[i].said = std.f64.max(c.peers[i].said - wire.since(now, c.peers[i].said_at).to_f64() / SEC.to_f64() * 2.0, 0.0)
+    c.peers[i].said_at = now
+    if c.peers[i].said > 10.0 { c.tell(i, .No { why: "Slow down a little" }); return false }
+    c.peers[i].said += 1.0
+    true
+}
+fn Core.say(mut c: Core, i: u64, scope: wire.Scope, text: str) needs { std.sys.Clock } {
+    if text.trim().is_empty() || !c.calm(i) { return }
+    let who = c.peers[i].client.clone()
+    let line = wire.Past { uid: who.uid.clone(), nick: who.nick.clone(), text: text.clone(), at: unix() }
+    let b = wire.pack(wire.Down.Said { from: who.id, uid: who.uid.clone(), nick: who.nick.clone(), scope: scope.clone(), text: text.clone() })
+    match scope {
+        .Server => for p in mut c.peers { if !p.gone { p.link.send(wire.RAIL_TALK, b) } }
+        .Channel => {
+            for p in mut c.peers { if !p.gone && p.client.channel == who.channel { p.link.send(wire.RAIL_TALK, b) } }
+            c.saved.said.push(Kept { channel: who.channel, line: line.clone() })
+            // The last 128 of each channel are kept.
+            let n: u64 = 0
+            for k in c.saved.said { if k.channel == who.channel { n += 1 } }
+            if n > 128 { if c.saved.said.find_index({ k => k.channel == who.channel }) is .Some(first) { let _ = try c.saved.said.remove(first) } }
+            c.dirty = true
+        }
+        .Person { uid } => {
+            let there = false
+            for p in mut c.peers { if !p.gone && (p.client.uid == uid || p.client.id == who.id) { p.link.send(wire.RAIL_TALK, b); if p.client.uid == uid { there = true } } }
+            if there || c.known(uid).is_none() { return }
+            let n: u64 = 0
+            for m in c.saved.letters { if m.to == uid { n += 1 } }
+            if n >= 256 { c.tell(i, .No { why: "Too many messages are waiting for them already" }); return }
+            c.saved.letters.push(Letter { to: uid.clone(), line: line.clone() })
+            c.dirty = true
+        }
+    }
+}
+
+// ---- Files ----
+
+fn plain_name(s: str) -> bool { if s.is_empty() || s.len() > 128 { return false }; for b in std.bytes.of_str(s) { if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'z') { return false } }; true }
+fn avatar_stamp(dir: str, uid: str) -> u64 needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat("$dir/avatars/$uid") catch { _ => return 0 }
+    std.num.max((st.modified.ns / 1000000000).to_u64(), 1)
+}
+/// Where a channel's file is on disk, or nothing for a path that tries to leave the channel's folder.
+fn Core.place(c: Core, channel: u32, path: str) -> Option<str> {
+    if c.room(channel).is_none() || path.len() > 1024 { return .None }
+    let out = "${c.dir}/files/$channel"
+    for part in path.split("/") {
+        if part.is_empty() { continue }
+        if part.starts_with(".") || part.contains("\0") || part.ends_with(".part") { return .None }
+        out.push("/")
+        out.push(part)
+    }
+    .Some(out)
+}
+fn Core.files(mut c: Core, i: u64, channel: u32, path: str) needs { std.sys.Fs } {
+    if !c.ask(i, .Member) { return }
+    let .Some(p) = c.place(channel, path) else { return }
+    let rows: Vec<wire.FileRow> = []
+    let list = std.sys.Fs.list(p) catch { _ => [] }
+    for e in list {
+        if e.name.ends_with(".part") { continue }
+        let st = std.sys.Fs.stat("$p/${e.name}") catch { _ => continue }
+        rows.push(wire.FileRow { name: e.name.clone(), folder: st.kind is .Dir, size: st.len, at: (st.modified.ns / 1000000000).to_u64() })
+    }
+    c.tell(i, .Files { channel, path: path.clone(), rows })
+}
+/// Sends more of the files being fetched, as fast as the line takes them.
+fn Core.feed(mut c: Core, i: u64) needs { std.sys.Fs } {
+    while c.peers[i].link.bulk_left() < 512 {
+        let .Some(k) = c.peers[i].jobs.find_index({ x => !x.up }) else { return }
+        let job = c.peers[i].jobs[k].clone()
+        let bytes = std.bytes.Bytes.new()
+        let ok = try {
+            let fd = std.sys.Fs.open(job.path, .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let _ = std.sys.Fs.read_at(fd, job.at, PIECE, mut bytes)?
+            true
+        } catch { _ => false }
+        if !ok || (bytes.is_empty() && job.at < job.size) { c.tell(i, .JobFailed { job: job.id, why: "the server cannot read it" }); let _ = try c.peers[i].jobs.remove(k); continue }
+        let at = job.at + bytes.len()
+        let last = at >= job.size
+        let b = wire.pack(wire.Down.Piece { job: job.id, size: job.size, bytes: bytes.into_vec(), last })
+        c.peers[i].link.send(wire.RAIL_BULK, b)
+        if last { let _ = try c.peers[i].jobs.remove(k) } else { c.peers[i].jobs[k].at = at }
+    }
+}
+
+// ---- Voice and pictures ----
+
+fn Core.pass(mut c: Core, j: u64, kind: u8, data: [u8]) {
+    let body = std.mem.replace(mut c.scratch, std.bytes.Bytes.new())
+    body.clear()
+    let at = wire.begin_media(mut body, kind)
+    body.push_bytes(data)
+    wire.end_media(mut body, at)
+    let d = std.bytes.Bytes.with_capacity(body.len() + 32)
+    c.peers[j].link.wrap(body, mut d)
+    c.out.push(Post { to: c.peers[j].addr, data: d })
+    c.scratch = move body
+}
+
+fn kind_of(k: u8) -> wire.Shown { if k == 1 { .Camera } else { .Screen } }
+
+fn Core.media(mut c: Core, i: u64, mut m: wire.Media, now: u64) {
+    if c.peers[i].gone { return }
+    let me = c.peers[i].client.id
+    let data = std.mem.replace(mut m.data, std.bytes.Bytes.new())
+    if m.kind == wire.F_VOICE {
+        let .Some(h) = wire.get_voice(data) else { return }
+        data.put_u16_le(0, me)
+        let channel = c.peers[i].client.channel
+        for ch in c.saved.channels { if ch.id == channel && ch.room.silent && h.flags & wire.V_STREAM == 0 { return } }
+        // A stream's own sound goes only to those watching it.
+        let own = h.flags & wire.V_STREAM != 0
+        for j in 0..c.peers.len() {
+            if j == i || c.peers[j].gone || c.peers[j].client.channel != channel || c.peers[j].client.status.sound_muted { continue }
+            if own && !c.peers[j].watching.contains((me, wire.Shown.Screen)) { continue }
+            c.pass(j, wire.F_VOICE, data)
+        }
+    } else if m.kind == wire.F_VIDEO {
+        let .Some(h) = wire.get_video(data) else { return }
+        let kind = kind_of(h.kind)
+        let .Some(f) = c.peers[i].feeds.find_index({ x => x.kind == kind }) else { return }
+        if !c.peers[i].feeds[f].repair.arrived(h.packet, now) { return }
+        data.put_u16_le(0, me)
+        for j in 0..c.peers.len() { if !c.peers[j].gone && c.peers[j].watching.contains((me, kind)) { c.pass(j, wire.F_VIDEO, data) } }
+        c.peers[i].feeds[f].shelf.keep(h.packet, move data)
+    } else if m.kind == wire.F_NACK {
+        let .Some((who, k, packets)) = wire.get_nack(data) else { return }
+        let .Some(j) = c.at(who) else { return }
+        if !c.peers[i].watching.contains((who, kind_of(k))) { return }
+        let .Some(f) = c.peers[j].feeds.find_index({ x => x.kind == kind_of(k) }) else { return }
+        for n in packets { if c.peers[j].feeds[f].shelf.find(n) is .Some(d) { d.set(15, d.byte(15) | wire.P_AGAIN); c.pass(i, wire.F_VIDEO, d) } }
+    } else if m.kind == wire.F_REPORT || m.kind == wire.F_DECODED || m.kind == wire.F_REFRESH {
+        if data.len() < 5 { return }
+        let who = std.bytes.load_u16_le(data, 0)
+        let .Some(j) = c.at(who) else { return }
+        data.put_u16_le(2, me)
+        c.pass(j, m.kind, data)
+    }
+}
+
+// ---- Time ----
+
+/// Everything that happens by itself. Returns how long it can wait until the next call, in nanoseconds.
+pub fn Core.tick(mut c: Core, now: u64) -> u64 needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+    // With nobody here there is nothing to do until someone comes.
+    let wait: u64 = 3600 * SEC
+    for i in 0..c.peers.len() {
+        if !c.peers[i].gone && wire.since(now, c.peers[i].link.heard) > 16 * SEC { c.leave(i, .Lost, "", "connection lost") }
+        if !c.peers[i].gone {
+            if !c.peers[i].jobs.is_empty() { c.feed(i) }
+            let me = c.peers[i].client.id
+            let rtt = c.peers[i].link.rtt
+            for f in 0..c.peers[i].feeds.len() {
+                if c.peers[i].feeds[f].repair.open() == 0 { continue }
+                wait = std.num.min(wait, SEC / 256)
+                let asks = c.peers[i].feeds[f].repair.asks(now, rtt, SEC / 4)
+                if !asks.is_empty() {
+                    let b = std.bytes.Bytes.new()
+                    wire.put_nack(mut b, me, if c.peers[i].feeds[f].kind == .Camera { 1 } else { 0 }, asks)
+                    c.pass(i, wire.F_NACK, b)
+                }
+            }
+        }
+        let due = c.peers[i].link.due(now)
+        if due > 0 { wait = std.num.min(wait, due); continue }
+        let out: Vec<std.bytes.Bytes> = []
+        c.peers[i].link.flush(now, mut out)
+        let to = c.peers[i].addr
+        for d in move out { c.out.push(Post { to, data: move d }) }
+        wait = std.num.min(wait, std.num.max(c.peers[i].link.due(now), SEC / 1024))
+    }
+    if !c.half.is_empty() { c.half.retain { h => wire.since(now, h.at) < 8 * SEC }; wait = std.num.min(wait, 8 * SEC) }
+    // Someone who left still gets their last messages, for a while.
+    c.peers.retain { p => !(p.gone && (p.link.settled() || wire.since(now, p.link.heard) > 4 * SEC)) }
+    if c.dirty { if wire.since(now, c.saved_at) > SEC { c.keep(now) } else { wait = std.num.min(wait, SEC) } }
+    wait
+}
+pub fn Core.keep(mut c: Core, now: u64) needs { std.sys.Fs, std.sys.Stdio } {
+    c.dirty = false
+    c.saved_at = now
+    let ok = try { save(c.dir, c.saved)?; true } catch { _ => false }
+    if !ok { std.sys.Stdio.eprintln("uplinkd: cannot write ${c.dir}/server.json") }
+}
+/// Whether everyone has all that was said to them.
+pub fn Core.quiet(c: Core) -> bool { for p in c.peers { if !p.gone && !p.link.settled() { return false } }; true }
+/// Says goodbye to everyone.
+pub fn Core.close(mut c: Core, now: u64) needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+    for i in 0..c.peers.len() { let id = c.peers[i].client.id; c.tell(i, .Went { id, why: .Restart, by: "", reason: "server shutdown" }) }
+    let _ = c.tick(now)
+    c.keep(now)
+}

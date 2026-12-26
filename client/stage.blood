@@ -1,0 +1,527 @@
+/// Between macOS and the app. AppKit has the main thread to itself; the app draws on another, so no menu, drag or
+/// resize ever waits for it. What happens goes over as an `Ev`, and what should happen comes back as a `Do`.
+namespace stage
+
+pub enum Ev {
+    Opened { key: u32, window: mac.Obj, layer: mac.Obj, number: i64, w: f32, h: f32, scale: f32 }
+    Closed { key: u32 }
+    Size { window: i64, w: f32, h: f32, scale: f32 }
+    Active { window: i64, on: bool }
+    /// Whether any of it can be seen.
+    Seen { window: i64, on: bool }
+    /// `kind` is AppKit's: 1 and 2 the left button down and up, 3 and 4 the right, 5 moved, 6 dragged, 9 left, 22 the wheel.
+    Mouse { window: i64, kind: u64, x: f32, y: f32, clicks: i64, wheel: f32, mods: kit.Mods }
+    Key { window: i64, key: kit.Key }
+    Text { window: i64, text: str }
+    Marked { window: i64, text: str }
+    Menu { tag: i64 }
+    Global { code: u16, mods: kit.Mods, down: bool }
+    Clip { text: str }
+    Url { url: str }
+    File { id: u32, path: str }
+    Dropped { path: str }
+    Quit
+    /// A line of a test's script.
+    Script { line: str }
+    /// The network's news for the app.
+    Net { conn: u32, news: net.News }
+    Sound { news: audio.News }
+    Video { news: video.News }
+}
+
+/// A row of the menu bar: how deep it is, its words, its key, a number to answer with, and whether it can be chosen.
+@derive(Eq) pub struct Row { pub depth: u32, pub title: str, pub key: str, pub mods: u64, pub tag: i64, pub on: bool, pub tick: bool, pub sub: bool }
+
+pub enum Do {
+    Open { key: u32, title: str, w: f32, h: f32, least: (f32, f32), size: bool, over: i64 }
+    Close { window: mac.Obj }
+    Front { window: mac.Obj }
+    Title { window: mac.Obj, text: str }
+    Resize { window: mac.Obj, w: f32, h: f32 }
+    Full { window: mac.Obj }
+    Menu { rows: Vec<Row> }
+    Cursor { which: kit.Cursor }
+    Caret { x: f32, y: f32, h: f32 }
+    Copy { text: str }
+    Read
+    Url { url: str }
+    Badge { text: str }
+    Attention
+    PickFile { id: u32 }
+    SaveFile { id: u32, name: str }
+    Listen
+    Share { options: video.Options }
+    Hide { window: mac.Obj }
+    /// For tests: a real event to a real window, and where its buttons are.
+    Poke { kind: str, x: f64, y: f64, code: u16, text: str, mods: u64 }
+    Quit
+}
+
+pub struct Post { sink: std.sync.Sink<Ev> }
+priv struct Inbox { list: std.sync.Receiver<Do> }
+
+priv const EVENTS: std.ffi.CStr = c"uplink events"
+priv const JOBS: std.ffi.CStr = c"uplink jobs"
+priv const MARK: std.ffi.CStr = c"uplink mark"
+priv const CARET: std.ffi.CStr = c"uplink caret"
+priv const FRAME: std.ffi.CStr = c"uplink frame"
+priv const ANSWER: std.ffi.CStr = c"uplink answer"
+priv const VERDICT: std.ffi.CStr = c"uplink verdict"
+
+priv fn global(key: std.ffi.CStr) -> u64 needs { mac.Sys } { mac.Sys.kept(mac.Sys.c_object(), key) }
+/// Tells the app something, from any thread.
+pub fn tell(move e: Ev) needs { mac.Sys } {
+    let id = global(EVENTS)
+    if id == 0 { return }
+    let left: Option<Ev> = .Some(move e)
+    // Someone else may be posting this very moment; it takes them less than a microsecond.
+    for _ in 0..100000u64 {
+        let done = std.hot.try_with_box_mut<Post, ()>(id, { mut p => let x = std.mem.replace(mut left, .None); if move x is .Some(v) { let _ = p.sink.try_send(move v) } })
+        if done.is_some() { return }
+    }
+}
+
+/// Whether the app may end now, for macOS, which is waiting to hear.
+pub fn verdict(yes: bool) needs { mac.Sys, mac.Low } { mac.Sys.keep(mac.Sys.c_object(), VERDICT, if yes { 1 } else { 0 }, 0); let s = global(ANSWER); if s != 0 { let _ = mac.Low.signal(mac.from_id(s)) } }
+
+// ---- What macOS calls ----
+
+priv fn mods_of(m: u64) -> kit.Mods { kit.Mods { shift: m & 0x20000 != 0, ctrl: m & 0x40000 != 0, alt: m & 0x80000 != 0, cmd: m & 0x100000 != 0 } }
+priv fn number_of(view: mac.Obj) -> i64 needs { mac.Kit } { match mac.Kit.window(view) { .Some(w) => mac.Kit.number(w), .None => 0 } }
+
+@c_fn("uplink_mouse")
+pub fn on_mouse(this: mac.Obj, cmd: mac.Obj, e: mac.Obj) {
+    provide { mac.Sys, mac.Kit } {
+        let kind = mac.Kit.kind(e)
+        let p = mac.Kit.spot(e)
+        let h = mac.Kit.bounds(this).h
+        let clicks = if kind >= 1 && kind <= 4 { mac.Kit.clicks(e) } else { 0 }
+        let wheel: f64 = if kind == 22 { let d = mac.Kit.wheel(e); if mac.Kit.precise(e) { d } else { d * 24.0 } } else { 0.0 }
+        // The glass is a handle for the window.
+        let y = h - p.y
+        if kind == 1 && (y < 39.0 || p.x < 8.0 || y > h - 9.0) && clicks == 1 { if mac.Kit.window(this) is .Some(w) { mac.Kit.drag(w, e) } }
+        tell(.Mouse { window: number_of(this), kind, x: p.x.to_f32(), y: y.to_f32(), clicks, wheel: -wheel.to_f32(), mods: mods_of(mac.Kit.mods(e)) })
+    }
+}
+@c_fn("uplink_key")
+pub fn on_key(this: mac.Obj, cmd: mac.Obj, e: mac.Obj) {
+    provide { mac.Sys, mac.Kit } {
+        let m = mods_of(mac.Kit.mods(e))
+        // While an input method is at work the keys are its own.
+        let marking = mac.Sys.kept(this, MARK) != 0
+        if !marking {
+            let text = match mac.Kit.chars(e) { .Some(s) => mac.read_text(s).lower(), .None => "" }
+            if !mac.Kit.again(e) { tell(.Global { code: mac.Kit.code(e), mods: m, down: true }) }
+            if global(GHOST) != 0 { provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln("key ${mac.Kit.code(e)}, input context ${mac.Kit.input_context(this).is_some()}") } }
+            tell(.Key { window: number_of(this), key: kit.Key { code: mac.Kit.code(e), text, mods: m, again: mac.Kit.again(e) } })
+        }
+        if marking || !(m.ctrl || m.cmd) {
+            let one = mac.Sys.new(mac.Sys.c_array())
+            mac.Sys.push(one, e)
+            mac.Kit.interpret(this, one)
+            mac.Sys.release(one)
+        }
+    }
+}
+priv fn words(o: mac.Obj) -> str needs { mac.Sys, mac.Kit } { mac.read_text(if mac.Sys.is_a(o, mac.Sys.c_string()) { o } else { mac.Sys.plain(o) }) }
+
+@c_fn("uplink_insert")
+pub fn on_insert(this: mac.Obj, cmd: mac.Obj, text: mac.Obj, move range: mac.Span) {
+    provide { mac.Sys, mac.Kit } {
+        mac.Sys.keep(this, MARK, 0, 0)
+        let n = number_of(this)
+        tell(.Marked { window: n, text: "" })
+        let s = words(text)
+        // Function keys arrive as letters from a private part of Unicode.
+        if !s.is_empty() && !(std.text.decode_char(s, 0).c >= 0xf700 && std.text.decode_char(s, 0).c <= 0xf8ff) && s.byte(0) >= 32 { tell(.Text { window: n, text: s }) }
+    }
+}
+@c_fn("uplink_mark")
+pub fn on_mark(this: mac.Obj, cmd: mac.Obj, text: mac.Obj, move chosen: mac.Span, move range: mac.Span) {
+    provide { mac.Sys, mac.Kit } { let s = words(text); mac.Sys.keep(this, MARK, if s.is_empty() { 0 } else { 1 }, 0); tell(.Marked { window: number_of(this), text: s }) }
+}
+@c_fn("uplink_unmark")
+pub fn on_unmark(this: mac.Obj, cmd: mac.Obj) { provide { mac.Sys, mac.Kit } { mac.Sys.keep(this, MARK, 0, 0); tell(.Marked { window: number_of(this), text: "" }) } }
+@c_fn("uplink_has_mark")
+pub fn has_mark(this: mac.Obj, cmd: mac.Obj) -> bool { provide { mac.Sys } { mac.Sys.kept(this, MARK) != 0 } }
+@c_fn("uplink_range")
+pub fn on_range(this: mac.Obj, cmd: mac.Obj) -> mac.Span { mac.Span { at: 0x7fffffffffffffff, len: 0 } }
+@c_fn("uplink_nothing")
+pub fn on_nothing(this: mac.Obj, cmd: mac.Obj, move range: mac.Span, actual: u64) -> u64 { 0 }
+@c_fn("uplink_attributes")
+pub fn on_attributes(this: mac.Obj, cmd: mac.Obj) -> mac.Obj { provide { mac.Sys } { mac.Sys.new(mac.Sys.c_array()) } }
+@c_fn("uplink_index")
+pub fn on_index(this: mac.Obj, cmd: mac.Obj, move p: mac.Pair) -> u64 { 0 }
+@c_fn("uplink_place")
+pub fn on_place(this: mac.Obj, cmd: mac.Obj, move range: mac.Span, actual: u64) -> mac.Rect {
+    provide { mac.Sys, mac.Kit } {
+        // The caret's place is kept as three numbers in one.
+        let c = mac.Sys.kept(this, CARET)
+        let r = mac.Rect { x: (c & 0xffff).to_f64(), y: mac.Kit.bounds(this).h - (c >> 16 & 0xffff).to_f64() - 18.0, w: 1.0, h: 18.0 }
+        match mac.Kit.window(this) { .Some(w) => mac.Kit.to_screen(w, r), .None => r }
+    }
+}
+@c_fn("uplink_command")
+pub fn on_command(this: mac.Obj, cmd: mac.Obj, sel: mac.Obj) {}
+@c_fn("uplink_yes")
+pub fn on_yes(this: mac.Obj, cmd: mac.Obj) -> bool { true }
+@c_fn("uplink_drag_over")
+pub fn on_drag_over(this: mac.Obj, cmd: mac.Obj, info: mac.Obj) -> u64 { 1 }
+@c_fn("uplink_drop")
+pub fn on_drop(this: mac.Obj, cmd: mac.Obj, info: mac.Obj) -> bool {
+    provide { mac.Sys, mac.Kit } {
+        let .Some(files) = mac.Kit.get_list(mac.Kit.dragged(info), mac.text("NSFilenamesPboardType")) else { return false }
+        for i in 0..mac.Sys.count(files) { tell(.Dropped { path: mac.read_text(mac.Sys.at(files, i)) }) }
+        true
+    }
+}
+
+@c_fn("uplink_resized")
+pub fn on_resized(this: mac.Obj, cmd: mac.Obj, note: mac.Obj) {
+    provide { mac.Sys, mac.Kit, mac.Low, Notes } {
+        let w = Notes.object(note)
+        let b = mac.Kit.bounds(mac.Kit.content(w))
+        tell(.Size { window: mac.Kit.number(w), w: b.w.to_f32(), h: b.h.to_f32(), scale: mac.Kit.scale(w).to_f32() })
+        // Holds the window's edge until its new inside is drawn, but never long enough to notice.
+        let s = global(FRAME)
+        if s != 0 { let _ = Notes.wait_raw(s, mac.Low.soon(0, 12000000)) }
+    }
+}
+@c_fn("uplink_active")
+pub fn on_active(this: mac.Obj, cmd: mac.Obj, note: mac.Obj) { provide { mac.Sys, mac.Kit, Notes } { tell(.Active { window: mac.Kit.number(Notes.object(note)), on: true }) } }
+@c_fn("uplink_seen")
+pub fn on_seen(this: mac.Obj, cmd: mac.Obj, note: mac.Obj) { provide { mac.Sys, mac.Kit, Notes, Front } { let w = Notes.object(note); tell(.Seen { window: mac.Kit.number(w), on: Front.seen(w) & 2 != 0 }) } }
+@c_fn("uplink_key_up")
+pub fn on_key_up(this: mac.Obj, cmd: mac.Obj, e: mac.Obj) { provide { mac.Sys, mac.Kit } { tell(.Global { code: mac.Kit.code(e), mods: mods_of(mac.Kit.mods(e)), down: false }) } }
+@c_fn("uplink_flags")
+pub fn on_flags(this: mac.Obj, cmd: mac.Obj, e: mac.Obj) { provide { mac.Sys, mac.Kit } { let f = mac.Kit.mods(e); let c = mac.Kit.code(e); tell(.Global { code: c, mods: mods_of(f), down: f & flag_of(c) != 0 }) } }
+/// The bit that says a modifier key itself is down, left and right apart.
+fn flag_of(c: u16) -> u64 { match c { 56 => 0x2, 60 => 0x4, 59 => 0x1, 62 => 0x2000, 58 => 0x20, 61 => 0x40, 55 => 0x8, 54 => 0x10, 57 => 0x10000, 63 => 0x800000, _ => 0 } }
+@c_fn("uplink_idle")
+pub fn on_idle(this: mac.Obj, cmd: mac.Obj, note: mac.Obj) { provide { mac.Sys, mac.Kit, Notes } { tell(.Active { window: mac.Kit.number(Notes.object(note)), on: false }) } }
+@c_fn("uplink_should_close")
+pub fn on_should_close(this: mac.Obj, cmd: mac.Obj, w: mac.Obj) -> bool { provide { mac.Sys, mac.Kit } { tell(.Mouse { window: mac.Kit.number(w), kind: 100, x: 0.0, y: 0.0, clicks: 0, wheel: 0.0, mods: kit.Mods {} }) }; false }
+@c_fn("uplink_terminate")
+pub fn on_terminate(this: mac.Obj, cmd: mac.Obj, app: mac.Obj) -> u64 {
+    provide { mac.Sys, mac.Low, Notes } {
+        // The app says goodbye to its servers and answers; it takes a moment, and never more than a second.
+        tell(.Quit)
+        let s = global(ANSWER)
+        if s != 0 && Notes.wait_raw(s, mac.Low.soon(0, 1000000000)) != 0 { return 1 }
+        global(VERDICT)
+    }
+}
+@c_fn("uplink_reopen")
+pub fn on_reopen(this: mac.Obj, cmd: mac.Obj, app: mac.Obj, visible: bool) -> bool { provide { mac.Sys } { tell(.Menu { tag: -1 }) }; true }
+@c_fn("uplink_urls")
+pub fn on_urls(this: mac.Obj, cmd: mac.Obj, app: mac.Obj, urls: mac.Obj) { provide { mac.Sys } { for i in 0..mac.Sys.count(urls) { tell(.Url { url: mac.read_text(mac.Sys.url_text(mac.Sys.at(urls, i))) }) } } }
+@c_fn("uplink_pick")
+pub fn on_pick(this: mac.Obj, cmd: mac.Obj, item: mac.Obj) { provide { mac.Sys, mac.Kit } { tell(.Menu { tag: mac.Kit.tag(item) }) } }
+@c_fn("uplink_ready")
+pub fn on_ready(this: mac.Obj, cmd: mac.Obj, note: mac.Obj) { provide { mac.Sys, mac.Kit } { if global(GHOST) == 0 { mac.Kit.activate(mac.Kit.app(mac.Kit.c_app()), true) } } }
+
+@c_fn("uplink_tap")
+pub fn on_tap(proxy: u64, kind: u32, e: mac.Obj, ctx: u64) -> mac.Obj {
+    provide { mac.Sys, mac.Low } {
+        let m = mods_of(mac.Low.event_flags(e))
+        match kind {
+            10 | 11 => if mac.Low.event_int(e, 8) == 0 { tell(.Global { code: mac.Low.event_int(e, 9).to_u16(), mods: m, down: kind == 10 }) }
+            // A modifier by itself: down if its own flag is set now.
+            12 => { let c = mac.Low.event_int(e, 9).to_u16(); let f = mac.Low.event_flags(e); tell(.Global { code: c, mods: m, down: f & flag_of(c) != 0 }) }
+            // Mouse buttons after the first two, numbered from 1000.
+            25 | 26 => tell(.Global { code: (1000 + mac.Low.event_int(e, 3)).to_u16(), mods: m, down: kind == 25 })
+            _ => {}
+        }
+    }
+    e
+}
+
+pub shareable extern service Notes {
+    @objc("object") fn object(n: mac.Obj) -> mac.Obj;
+    fn wait_raw(s: u64, until: u64) -> i64 = "dispatch_semaphore_wait";
+    @c_symbol("uplink_mouse") fn f_mouse() -> std.ffi.CFn<fn(mac.Obj, mac.Obj, mac.Obj) -> ()>;
+    @c_symbol("uplink_key") fn f_key() -> std.ffi.CFn<fn(mac.Obj, mac.Obj, mac.Obj) -> ()>;
+    @c_symbol("uplink_insert") fn f_insert() -> std.ffi.CFn<fn(mac.Obj, mac.Obj, mac.Obj, move mac.Span) -> ()>;
+    @c_symbol("uplink_mark") fn f_mark() -> std.ffi.CFn<fn(mac.Obj, mac.Obj, mac.Obj, move mac.Span, move mac.Span) -> ()>;
+    @c_symbol("uplink_unmark") fn f_unmark() -> std.ffi.CFn<fn(mac.Obj, mac.Obj) -> ()>;
+    @c_symbol("uplink_has_mark") fn f_has_mark() -> std.ffi.CFn<fn(mac.Obj, mac.Obj) -> bool>;
+    @c_symbol("uplink_range") fn f_range() -> std.ffi.CFn<fn(mac.Obj, mac.Obj) -> mac.Span>;
+    @c_symbol("uplink_nothing") fn f_nothing() -> std.ffi.CFn<fn(mac.Obj, mac.Obj, move mac.Span, u64) -> u64>;
+    @c_symbol("uplink_attributes") fn f_attributes() -> std.ffi.CFn<fn(mac.Obj, mac.Obj) -> mac.Obj>;
+    @c_symbol("uplink_index") fn f_index() -> std.ffi.CFn<fn(mac.Obj, mac.Obj, move mac.Pair) -> u64>;
+    @c_symbol("uplink_place") fn f_place() -> std.ffi.CFn<fn(mac.Obj, mac.Obj, move mac.Span, u64) -> mac.Rect>;
+    @c_symbol("uplink_command") fn f_command() -> std.ffi.CFn<fn(mac.Obj, mac.Obj, mac.Obj) -> ()>;
+    @c_symbol("uplink_yes") fn f_yes() -> std.ffi.CFn<fn(mac.Obj, mac.Obj) -> bool>;
+    @c_symbol("uplink_drag_over") fn f_drag_over() -> std.ffi.CFn<fn(mac.Obj, mac.Obj, mac.Obj) -> u64>;
+    @c_symbol("uplink_drop") fn f_drop() -> std.ffi.CFn<fn(mac.Obj, mac.Obj, mac.Obj) -> bool>;
+    @c_symbol("uplink_resized") fn f_resized() -> std.ffi.CFn<fn(mac.Obj, mac.Obj, mac.Obj) -> ()>;
+    @c_symbol("uplink_active") fn f_active() -> std.ffi.CFn<fn(mac.Obj, mac.Obj, mac.Obj) -> ()>;
+    @c_symbol("uplink_seen") fn f_seen() -> std.ffi.CFn<fn(mac.Obj, mac.Obj, mac.Obj) -> ()>;
+    @c_symbol("uplink_key_up") fn f_key_up() -> std.ffi.CFn<fn(mac.Obj, mac.Obj, mac.Obj) -> ()>;
+    @c_symbol("uplink_flags") fn f_flags() -> std.ffi.CFn<fn(mac.Obj, mac.Obj, mac.Obj) -> ()>;
+    @c_symbol("uplink_idle") fn f_idle() -> std.ffi.CFn<fn(mac.Obj, mac.Obj, mac.Obj) -> ()>;
+    @c_symbol("uplink_should_close") fn f_should_close() -> std.ffi.CFn<fn(mac.Obj, mac.Obj, mac.Obj) -> bool>;
+    @c_symbol("uplink_terminate") fn f_terminate() -> std.ffi.CFn<fn(mac.Obj, mac.Obj, mac.Obj) -> u64>;
+    @c_symbol("uplink_reopen") fn f_reopen() -> std.ffi.CFn<fn(mac.Obj, mac.Obj, mac.Obj, bool) -> bool>;
+    @c_symbol("uplink_urls") fn f_urls() -> std.ffi.CFn<fn(mac.Obj, mac.Obj, mac.Obj, mac.Obj) -> ()>;
+    @c_symbol("uplink_pick") fn f_pick() -> std.ffi.CFn<fn(mac.Obj, mac.Obj, mac.Obj) -> ()>;
+    @c_symbol("uplink_ready") fn f_ready() -> std.ffi.CFn<fn(mac.Obj, mac.Obj, mac.Obj) -> ()>;
+    @c_symbol("uplink_tap") fn f_tap() -> std.ffi.CFn<fn(u64, u32, mac.Obj, u64) -> mac.Obj>;
+    @c_symbol("uplink_do") fn f_do() -> std.ffi.CFn<fn(u64) -> ()>;
+}
+
+priv fn learn(c: mac.Obj, name: std.ffi.CStr, f: u64, types: std.ffi.CStr) needs { mac.Sys } { let _ = mac.Sys.method(c, mac.Sys.selector(name), f, types) }
+
+/// Makes the two classes macOS talks to.
+priv fn classes() needs { mac.Sys, mac.Kit, Notes } {
+    if mac.Sys.new_class(mac.Kit.c_view(), c"UplinkView", mac.size(0)) is .Some(c) {
+        for s in [c"mouseDown:", c"mouseUp:", c"mouseDragged:", c"mouseMoved:", c"rightMouseDown:", c"rightMouseUp:", c"rightMouseDragged:", c"mouseExited:", c"scrollWheel:"] { learn(c, s, Notes.f_mouse().raw(), c"v@:@") }
+        learn(c, c"keyDown:", Notes.f_key().raw(), c"v@:@")
+        learn(c, c"keyUp:", Notes.f_key_up().raw(), c"v@:@")
+        learn(c, c"flagsChanged:", Notes.f_flags().raw(), c"v@:@")
+        learn(c, c"insertText:replacementRange:", Notes.f_insert().raw(), c"v@:@{_NSRange=QQ}")
+        learn(c, c"setMarkedText:selectedRange:replacementRange:", Notes.f_mark().raw(), c"v@:@{_NSRange=QQ}{_NSRange=QQ}")
+        learn(c, c"unmarkText", Notes.f_unmark().raw(), c"v@:")
+        learn(c, c"hasMarkedText", Notes.f_has_mark().raw(), c"B@:")
+        learn(c, c"selectedRange", Notes.f_range().raw(), c"{_NSRange=QQ}@:")
+        learn(c, c"markedRange", Notes.f_range().raw(), c"{_NSRange=QQ}@:")
+        learn(c, c"attributedSubstringForProposedRange:actualRange:", Notes.f_nothing().raw(), c"@@:{_NSRange=QQ}^v")
+        learn(c, c"validAttributesForMarkedText", Notes.f_attributes().raw(), c"@@:")
+        learn(c, c"characterIndexForPoint:", Notes.f_index().raw(), c"Q@:{CGPoint=dd}")
+        learn(c, c"firstRectForCharacterRange:actualRange:", Notes.f_place().raw(), c"{CGRect={CGPoint=dd}{CGSize=dd}}@:{_NSRange=QQ}^v")
+        learn(c, c"doCommandBySelector:", Notes.f_command().raw(), c"v@::")
+        learn(c, c"acceptsFirstResponder", Notes.f_yes().raw(), c"B@:")
+        learn(c, c"acceptsFirstMouse:", Notes.f_yes().raw(), c"B@:@")
+        learn(c, c"draggingEntered:", Notes.f_drag_over().raw(), c"Q@:@")
+        learn(c, c"draggingUpdated:", Notes.f_drag_over().raw(), c"Q@:@")
+        learn(c, c"performDragOperation:", Notes.f_drop().raw(), c"B@:@")
+        if mac.Sys.protocol(c"NSTextInputClient") is .Some(p) { let _ = mac.Sys.conform(c, p) }
+        mac.Sys.done_class(c)
+    }
+    if mac.Sys.new_class(mac.Sys.c_object(), c"UplinkPilot", mac.size(0)) is .Some(c) {
+        learn(c, c"windowDidResize:", Notes.f_resized().raw(), c"v@:@")
+        learn(c, c"windowDidChangeBackingProperties:", Notes.f_resized().raw(), c"v@:@")
+        learn(c, c"windowDidBecomeKey:", Notes.f_active().raw(), c"v@:@")
+        learn(c, c"windowDidResignKey:", Notes.f_idle().raw(), c"v@:@")
+        learn(c, c"windowDidChangeOcclusionState:", Notes.f_seen().raw(), c"v@:@")
+        learn(c, c"windowShouldClose:", Notes.f_should_close().raw(), c"B@:@")
+        learn(c, c"applicationShouldTerminate:", Notes.f_terminate().raw(), c"Q@:@")
+        learn(c, c"applicationShouldHandleReopen:hasVisibleWindows:", Notes.f_reopen().raw(), c"B@:@B")
+        learn(c, c"applicationDidFinishLaunching:", Notes.f_ready().raw(), c"v@:@")
+        learn(c, c"application:openURLs:", Notes.f_urls().raw(), c"v@:@@")
+        learn(c, c"pick:", Notes.f_pick().raw(), c"v@:@")
+        mac.Sys.done_class(c)
+    }
+}
+
+// ---- What the app asks for ----
+
+/// The app's way of asking.
+pub struct Desk {
+    pub jobs: std.sync.Sink<Do>
+    pub frame: mac.Obj
+    /// Nothing is shown and nothing on the Mac is touched: for tests.
+    pub hidden: bool
+}
+pub fn Desk.ask(d: Desk, move x: Do) needs { mac.Sys, mac.Low, Notes } {
+    if d.hidden { if x is .Open { key, w, h, .. } { let o = mac.Sys.new(mac.Sys.c_object()); tell(.Opened { key, window: o, layer: mac.Sys.new(mac.Sys.c_layer()), number: key.to_i64() + 1, w, h, scale: 2.0 }) }; return }
+    let _ = d.jobs.try_send(move x); mac.Low.later(mac.Low.main_queue(), 0, Notes.f_do()) }
+
+@c_fn("uplink_do")
+pub fn on_do(ctx: u64) {
+    provide { mac.Sys, mac.Kit, mac.Low, Notes, Front, video.Cap, std.sys.SystemStdio } {
+        let id = global(JOBS)
+        loop {
+            let job: Option<Do> = .None
+            let _ = std.hot.try_with_box_mut<Inbox, ()>(id, { mut b => job = match b.list.try_recv() { .Ok(x) => .Some(x), .Err(_) => .None } })
+            let .Some(j) = move job else { break }
+            let pool = mac.Sys.pool_push()
+            act_on(move j)
+            mac.Sys.pool_pop(pool)
+        }
+    }
+}
+
+priv fn pilot() -> mac.Obj needs { mac.Sys } {
+    let was = global(c"uplink pilot")
+    if was != 0 { return as_obj(was) }
+    match mac.Sys.class_named(c"UplinkPilot") { .Some(c) => { let p = mac.Sys.new(c); mac.Sys.keep(mac.Sys.c_object(), c"uplink pilot", p.id(), 0); p }, .None => mac.Sys.new(mac.Sys.c_object()) }
+}
+priv fn as_obj(x: u64) -> mac.Obj { mac.from_id(x) }
+
+/// Makes a window with the Mac's own three buttons over the glass.
+pub fn make_window(title: str, w: f32, h: f32, least: (f32, f32), size: bool) -> (mac.Obj, mac.Obj) needs { mac.Sys, mac.Kit } {
+    let r = mac.Rect { x: 0.0, y: 0.0, w: w.to_f64(), h: h.to_f64() }
+    // Titled, closable, and its content reaching under the title; dialogs cannot be shrunk or stretched.
+    let style: u64 = 1 | 2 | 32768 | (if size { 4 | 8 } else { 0 })
+    let win = mac.Kit.init_window(mac.Sys.alloc(mac.Kit.c_window()), r, style, 2, false)
+    mac.Kit.set_disposable(win, false)
+    mac.Kit.set_title(win, mac.text(title))
+    mac.Kit.set_title_shown(win, 1)
+    mac.Kit.set_clear_bar(win, true)
+    mac.Kit.set_separator(win, 1)
+    // An empty toolbar makes the title as tall as the glass, with the buttons in its middle.
+    let bar = mac.Kit.init_named(mac.Sys.alloc(mac.Kit.c_toolbar()), mac.text("uplink"))
+    mac.Kit.set_toolbar(win, bar)
+    mac.Kit.set_toolbar_style(win, 4)
+    mac.Kit.set_moves(win, true)
+    mac.Kit.set_tabbing(win, 2)
+    mac.Kit.set_least(win, mac.Pair { x: least.0.to_f64(), y: least.1.to_f64() })
+    let class = mac.Sys.class_named(c"UplinkView") ?? mac.Kit.c_view()
+    let view = mac.Kit.init_view(mac.Sys.alloc(class), r)
+    let layer = mac.Sys.new(mac.Sys.c_layer())
+    mac.Sys.set_format(layer, 80)
+    mac.Sys.set_space(layer, mac.Sys.space_named(mac.text("kCGColorSpaceSRGB")))
+    mac.Sys.set_gravity(layer, mac.text("topLeft"))
+    mac.Sys.set_opaque(layer, true)
+    mac.Kit.set_layer(view, layer)
+    mac.Kit.set_wants_layer(view, true)
+    mac.Kit.set_content(win, view)
+    mac.Kit.set_delegate(win, pilot())
+    // Moved, entered and left; always; whatever size the view is.
+    mac.Kit.add_tracking(view, mac.Kit.init_tracking(mac.Sys.alloc(mac.Kit.c_tracking()), r, 0x1 | 0x2 | 0x40 | 0x200, view, .None))
+    let kinds = mac.Sys.new(mac.Sys.c_array())
+    mac.Sys.push(kinds, mac.text("NSFilenamesPboardType"))
+    mac.Kit.accept(view, kinds)
+    let _ = mac.Kit.respond(win, view)
+    (win, layer)
+}
+
+priv const GHOST: std.ffi.CStr = c"uplink ghost"
+priv fn poke(kind: str, x: f64, y: f64, code: u16, text: str, mods: u64) needs { mac.Sys, mac.Kit, Front, std.sys.Stdio } {
+    let id = global(c"uplink first window")
+    if id == 0 { return }
+    let w = mac.from_id(id)
+    let h = mac.Kit.bounds(mac.Kit.content(w)).h
+    let at = mac.Pair { x, y: h - y }
+    let n = mac.Kit.number(w)
+    if kind == "lights" {
+        for i in 0..3u64 { if Front.light(w, i) is .Some(b) { let r = Front.to_window(b, mac.Kit.bounds(b), .None); { std.sys.Stdio.eprintln("button $i: from (${r.x.to_i64()}, ${(h - r.y - r.h).to_i64()}), ${r.w.to_i64()} x ${r.h.to_i64()}") } } }
+        return
+    }
+    if kind == "key" {
+        for t in [10u64, 11] { if Front.key_event(Front.c_event(), t, at, mods, 0.0, n, .None, mac.text(text), mac.text(text), false, code) is .Some(e) { Front.send(w, e) } }
+        return
+    }
+    if kind == "hit" { if Front.hit(mac.Kit.content(w), at) is .Some(v) { std.sys.Stdio.eprintln("at ($x, $y): ${mac.read_text(Front.name(v))}") }; if Front.above(mac.Kit.content(w)) is .Some(f) { if Front.hit(f, at) is .Some(v) { std.sys.Stdio.eprintln("  through the frame: ${mac.read_text(Front.name(v))}") } }; return }
+    let kinds: [u64; 2] = if kind == "right" { [3, 4] } else { [1, 2] }
+    if kind == "move" { if Front.mouse_event(Front.c_event(), 5, at, 0, 0.0, n, .None, 0, 0, 0.0) is .Some(e) { Front.send(w, e) }; return }
+    for t in kinds { if Front.mouse_event(Front.c_event(), t, at, mods, 0.0, n, .None, 0, 1, 1.0) is .Some(e) { if Front.hit(mac.Kit.content(w), at) is .Some(v) { match t { 1 => Front.press(v, e), 2 => Front.lift(v, e), 3 => Front.press_right(v, e), _ => Front.lift_right(v, e) } } } }
+}
+
+priv fn act_on(move j: Do) needs { mac.Sys, mac.Kit, mac.Low, Notes, Front, video.Cap, std.sys.Stdio } {
+    let app = mac.Kit.app(mac.Kit.c_app())
+    // A ghost makes real windows but shows none, and leaves the rest of the Mac alone.
+    if global(GHOST) != 0 { if !(j is .Open { .. } || j is .Close { .. } || j is .Title { .. } || j is .Resize { .. } || j is .Menu { .. } || j is .Poke { .. } || j is .Quit || j is .Caret { .. }) { return } }
+    match j {
+        .Open { key, title, w, h, least, size, over } => {
+            let (win, layer) = make_window(title, w, h, least, size)
+            mac.Sys.set_scale(layer, mac.Kit.scale(win))
+            mac.Kit.center(win)
+            if key == 0 { let _ = mac.Kit.remember(win, mac.text("Uplink")) }
+            let b = mac.Kit.bounds(mac.Kit.content(win))
+            tell(.Opened { key, window: win, layer, number: mac.Kit.number(win), w: b.w.to_f32(), h: b.h.to_f32(), scale: mac.Kit.scale(win).to_f32() })
+            // Shown once there is something in it, so that it never flashes empty.
+            let s = global(FRAME)
+            if s != 0 { let _ = Notes.wait_raw(s, mac.Low.soon(0, 500000000)) }
+            if key == 0 { mac.Sys.keep(mac.Sys.c_object(), c"uplink first window", win.id(), 0) }
+            if global(GHOST) == 0 { mac.Kit.front(win, .None) }
+        }
+        .Close { window } => { mac.Kit.close(window); mac.Sys.release(window) }
+        .Front { window } => { mac.Kit.front(window, .None); mac.Kit.activate(app, true) }
+        .Title { window, text } => mac.Kit.set_title(window, mac.text(text))
+        .Resize { window, w, h } => { let f = mac.Kit.frame(window); mac.Kit.set_frame(window, mac.Rect { x: f.x, y: f.y + f.h - h.to_f64(), w: w.to_f64(), h: h.to_f64() }, true) }
+        .Full { window } => mac.Kit.full(window, .None)
+        .Menu { rows } => menu_bar(app, rows)
+        .Cursor { which } => { let c = mac.Kit.c_cursor(); mac.Kit.use_cursor(match which { .Arrow => mac.Kit.arrow(c), .Beam => mac.Kit.beam(c), .Hand => mac.Kit.hand(c), .Across => mac.Kit.across(c), .UpDown => mac.Kit.up_down(c) }) }
+        .Caret { x, y, h } => if Front.key_window(app) is .Some(w) { mac.Sys.keep(mac.Kit.content(w), CARET, (x.to_u64() & 0xffff) | ((y.to_u64() & 0xffff) << 16), 0) }
+        .Copy { text } => { let b = mac.Kit.board(mac.Kit.c_board()); let _ = mac.Kit.wipe(b); let _ = mac.Kit.put_text(b, mac.text(text), mac.text("public.utf8-plain-text")) }
+        .Read => { let b = mac.Kit.board(mac.Kit.c_board()); tell(.Clip { text: match mac.Kit.get_text(b, mac.text("public.utf8-plain-text")) { .Some(s) => mac.read_text(s), .None => "" } }) }
+        .Url { url } => if rich.safe_url(url) { if mac.Sys.url(mac.Sys.c_url(), mac.text(url)) is .Some(u) { let _ = mac.Kit.open_url(mac.Kit.workspace(mac.Kit.c_workspace()), u) } }
+        .Badge { text } => mac.Kit.set_badge(mac.Kit.dock(app), mac.text(text))
+        .Attention => { let _ = mac.Kit.attention(app, 10) }
+        .PickFile { id } => { let p = mac.Kit.open_panel(mac.Kit.c_open()); if mac.Kit.ask(p) == 1 { if mac.Kit.chosen(p) is .Some(u) { if mac.Sys.url_path(u) is .Some(s) { tell(.File { id, path: mac.read_text(s) }) } } } }
+        .SaveFile { id, name } => { let p = mac.Kit.save_panel(mac.Kit.c_save()); mac.Kit.set_name(p, mac.text(name)); if mac.Kit.ask(p) == 1 { if mac.Kit.chosen(p) is .Some(u) { if mac.Sys.url_path(u) is .Some(s) { tell(.File { id, path: mac.read_text(s) }) } } } }
+        .Listen => listen()
+        .Share { options } => video.choose(options)
+        .Poke { kind, x, y, code, text, mods } => poke(kind, x, y, code, text, mods)
+        .Hide { window } => Front.hide(window, .None)
+        .Quit => mac.Kit.terminate(app, .None)
+    }
+}
+pub shareable extern service Front {
+    @objc("keyWindow") fn key_window(a: mac.Obj) -> Option<mac.Obj>;
+    @objc("orderOut:") fn hide(w: mac.Obj, from: Option<mac.Obj>);
+    @objc("standardWindowButton:") fn light(w: mac.Obj, which: u64) -> Option<mac.Obj>;
+    @objc("convertRect:toView:") fn to_window(v: mac.Obj, move r: mac.Rect, to: Option<mac.Obj>) -> mac.Rect;
+    @objc("hitTest:") fn hit(v: mac.Obj, move at: mac.Pair) -> Option<mac.Obj>;
+    @objc("mouseDown:") fn press(v: mac.Obj, e: mac.Obj);
+    @objc("mouseUp:") fn lift(v: mac.Obj, e: mac.Obj);
+    @objc("rightMouseDown:") fn press_right(v: mac.Obj, e: mac.Obj);
+    @objc("rightMouseUp:") fn lift_right(v: mac.Obj, e: mac.Obj);
+    @objc("superview") fn above(v: mac.Obj) -> Option<mac.Obj>;
+    @objc("className") fn name(v: mac.Obj) -> mac.Obj;
+    @objc("sendEvent:") fn send(w: mac.Obj, e: mac.Obj);
+    @objc_class("NSEvent") fn c_event() -> mac.Obj;
+    @objc("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:")
+    fn mouse_event(c: mac.Obj, kind: u64, move at: mac.Pair, mods: u64, time: f64, window: i64, context: Option<mac.Obj>, n: i64, clicks: i64, pressure: f32) -> Option<mac.Obj>;
+    @objc("keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:")
+    fn key_event(c: mac.Obj, kind: u64, move at: mac.Pair, mods: u64, time: f64, window: i64, context: Option<mac.Obj>, chars: mac.Obj, plain: mac.Obj, again: bool, code: u16) -> Option<mac.Obj>;
+    @objc("occlusionState") fn seen(w: mac.Obj) -> u64;
+}
+
+/// Hears keys while other apps are in front, for push-to-talk. It only listens; every key still goes where it was going.
+priv fn listen() needs { mac.Sys, mac.Low, Notes } {
+    if global(c"uplink tap") != 0 { return }
+    if !mac.Low.may_listen() && !mac.Low.ask_listen() { return }
+    let mask: u64 = 1 << 10 | 1 << 11 | 1 << 12 | 1 << 25 | 1 << 26
+    let .Some(port) = mac.Low.tap(1, 0, 1, mask, Notes.f_tap(), 0) else { return }
+    mac.Low.add_source(mac.Low.main_loop(), mac.Low.port_source(0, port, 0), mac.text("kCFRunLoopCommonModes"))
+    mac.Low.tap_on(port, true)
+    mac.Sys.keep(mac.Sys.c_object(), c"uplink tap", port.id(), 0)
+}
+
+priv fn menu_bar(app: mac.Obj, rows: Vec<Row>) needs { mac.Sys, mac.Kit } {
+    let bar = mac.Kit.init_menu(mac.Sys.alloc(mac.Kit.c_menu()), mac.text(""))
+    let stack: Vec<mac.Obj> = [bar]
+    let to = pilot()
+    for r in rows {
+        stack.truncate(r.depth.to_u64() + 1)
+        let menu = stack[stack.len() - 1]
+        if r.title == "-" { mac.Kit.add_item(menu, mac.Kit.separator(mac.Kit.c_item())); continue }
+        // Hide, Quit and the rest are the app object's own.
+        let own: Option<std.ffi.CStr> = match r.tag { -10 => .Some(c"hide:"), -11 => .Some(c"hideOtherApplications:"), -12 => .Some(c"unhideAllApplications:"), -13 => .Some(c"terminate:"), -14 => .Some(c"performMiniaturize:"), -15 => .Some(c"performZoom:"), -16 => .Some(c"arrangeInFront:"), -17 => .Some(c"toggleFullScreen:"), _ => .None }
+        let action: Option<mac.Obj> = if r.sub { .None } else { .Some(mac.Sys.selector(own ?? c"pick:")) }
+        let it = mac.Kit.init_item(mac.Sys.alloc(mac.Kit.c_item()), mac.text(r.title), action, mac.text(r.key))
+        mac.Kit.set_key_mods(it, r.mods)
+        if own.is_none() && !r.sub { mac.Kit.set_target(it, .Some(to)) }
+        mac.Kit.set_tag(it, r.tag)
+        mac.Kit.set_enabled(it, r.on)
+        mac.Kit.set_state(it, if r.tick { 1 } else { 0 })
+        mac.Kit.add_item(menu, it)
+        if r.sub {
+            let m = mac.Kit.init_menu(mac.Sys.alloc(mac.Kit.c_menu()), mac.text(r.title))
+            mac.Kit.set_auto(m, false)
+            mac.Kit.set_submenu(it, m)
+            if r.title == "Window" { mac.Kit.set_windows_menu(app, m) }
+            stack.push(m)
+        }
+    }
+    mac.Kit.set_main_menu(app, bar)
+}
+
+/// Gives the main thread to macOS until the app quits. `app` runs on a thread of its own.
+pub fn run(events: std.sync.Channel<Ev>, jobs: std.sync.Channel<Do>, frame: mac.Obj, hidden: bool, ghost: bool) needs { mac.Sys, mac.Kit, mac.Low, Notes } {
+    match std.hot.try_box_new_shared<Post>(Post { sink: events.sink() }) { .Ok(id) => mac.Sys.keep(mac.Sys.c_object(), EVENTS, id, 0), .Err(p) => { let Post { sink } = move p; std.sync.Sink.release(move sink) } }
+    std.sync.Channel.with_receiver<Do, ()>(jobs, { r => match std.hot.try_box_new_shared<Inbox>(Inbox { list: r.share() }) { .Ok(id) => mac.Sys.keep(mac.Sys.c_object(), JOBS, id, 0), .Err(p) => { let Inbox { list } = move p; std.sync.Receiver.release(move list) } } })
+    mac.Sys.keep(mac.Sys.c_object(), FRAME, frame.id(), 0)
+    mac.Sys.keep(mac.Sys.c_object(), ANSWER, mac.Low.semaphore(0).id(), 0)
+    if hidden { return }
+    if ghost { mac.Sys.keep(mac.Sys.c_object(), GHOST, 1, 0) }
+    classes()
+    let app = mac.Kit.app(mac.Kit.c_app())
+    let _ = mac.Kit.set_policy(app, if ghost { 2 } else { 0 })
+    mac.Kit.set_delegate(app, pilot())
+}
+
+pub fn Desk.close(move d: Desk) { let Desk { jobs, .. } = move d; std.sync.Sink.release(move jobs) }

@@ -1,0 +1,70 @@
+/// Finds holes in a numbered stream of packets and says when to ask for them again.
+namespace wire
+
+priv struct Hole { packet: u32, asked: u64, tries: u32, since: u64 }
+
+pub struct Repair { started: bool, first: u32, top: u32, holes: Vec<Hole>, pub lost: u64 }
+pub fn Repair.new() -> Repair { Repair { started: false, first: 0, top: 0, holes: [], lost: 0 } }
+
+/// A packet arrived. False if it is a repeat.
+pub fn Repair.arrived(mut r: Repair, packet: u32, now: u64) -> bool {
+    if !r.started { r.started = true; r.first = packet; r.top = packet; return true }
+    if before(r.top, packet) {
+        let gap = packet.wrapping_sub(r.top)
+        // After a long silence there is nothing worth asking for.
+        if gap <= 512 { let at = r.top.wrapping_add(1); while at != packet { r.holes.push(Hole { packet: at, asked: 0, tries: 0, since: now }); at = at.wrapping_add(1) } } else { r.holes.clear() }
+        r.top = packet
+        return true
+    }
+    let n = r.holes.len()
+    r.holes.retain { h => h.packet != packet }
+    if r.holes.len() != n { return true }
+    // Sent before the first that came, and only overtaken by it.
+    if before(packet, r.first) && r.first.wrapping_sub(packet) <= 256 { r.first = packet; return true }
+    false
+}
+/// Asks for the `n` packets before the first one that came.
+pub fn Repair.back(mut r: Repair, n: u32, now: u64) {
+    let from = r.first
+    for i in 0..std.num.min(n, 256u32) { r.first = from.wrapping_sub(i + 1); r.holes.push(Hole { packet: r.first, asked: 0, tries: 0, since: now }) }
+}
+
+/// How many packets are missing.
+pub fn Repair.open(r: Repair) -> u64 { r.holes.len() }
+
+/// The packets to ask for now. Gives up on those older than `patience`.
+pub fn Repair.asks(mut r: Repair, now: u64, rtt: u64, patience: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let n = r.holes.len()
+    r.holes.retain { h => since(now, h.since) < patience }
+    r.lost += n - r.holes.len()
+    for h in mut r.holes {
+        if out.len() >= 256 { break }
+        // A little time first: it may only be out of order.
+        let due = if h.tries == 0 { since(now, h.since) >= 2 * MS } else { since(now, h.asked) >= rtt + rtt / 4 + 2 * MS }
+        if due { h.asked = now; h.tries += 1; out.push(h.packet) }
+    }
+    out
+}
+
+pub fn put_nack(mut b: std.bytes.Bytes, who: u16, kind: u8, packets: [u32]) {
+    b.push_u16_le(who); b.push_byte(kind)
+    for p in packets { b.push_u32_le(p) }
+}
+pub fn get_nack(b: [u8]) -> Option<(u16, u8, Vec<u32>)> {
+    if b.len() < 3 { return .None }
+    let out: Vec<u32> = []
+    let at: u64 = 3
+    while at + 4 <= b.len() { out.push(std.bytes.load_u32_le(b, at)); at += 4 }
+    .Some((std.bytes.load_u16_le(b, 0), b[2], out))
+}
+
+/// The last packets of a stream, for whoever missed one.
+pub struct Shelf { slots: Vec<Option<(u32, std.bytes.Bytes)>> }
+priv const SHELF: u64 = 4096
+pub fn Shelf.new() -> Shelf { let slots: Vec<Option<(u32, std.bytes.Bytes)>> = []; for _ in 0..SHELF { slots.push(.None) }; Shelf { slots } }
+pub fn Shelf.keep(mut s: Shelf, packet: u32, move data: std.bytes.Bytes) { s.slots[packet.to_u64() % SHELF] = .Some((packet, move data)) }
+pub fn Shelf.find(s: Shelf, packet: u32) -> Option<std.bytes.Bytes> {
+    if s.slots[packet.to_u64() % SHELF] is .Some(x) { if x.0 == packet { return .Some(x.1.clone()) } }
+    .None
+}

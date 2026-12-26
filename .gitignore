@@ -1,0 +1,10 @@
+.blood/
+dist/
+deps/build/
+.DS_Store
+client/lib/
+*.o
+shot-*
+result
+__pycache__/
+art/sheet.png

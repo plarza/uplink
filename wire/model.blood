@@ -1,0 +1,258 @@
+/// What a server is made of, and every message about it.
+namespace wire
+
+pub const VERSION: u32 = 2
+pub const PORT: u16 = 9987
+
+/// What someone is on a server. Guests can talk; members can also make channels, share files and invite; admins run the place.
+@derive(bind.Pack, std.Json, Copy, Eq)
+pub enum Role { Guest, Member, Admin }
+pub fn Role.rank(r: Role) -> u8 { match r { .Guest => 0, .Member => 1, .Admin => 2 } }
+pub fn Role.is(r: Role, least: Role) -> bool { r.rank() >= least.rank() }
+pub fn Role.name(r: Role) -> str { match r { .Guest => "Guest", .Member => "Member", .Admin => "Admin" } }
+
+/// A channel's own settings, as its editor shows them.
+@derive(bind.Pack, std.Json, Eq)
+pub struct Room {
+    pub name: str = ""
+    pub about: str = ""
+    /// Goes away when the last person leaves.
+    pub temporary: bool = false
+    /// Stereo, at a higher rate.
+    pub music: bool = false
+    /// 0 is unlimited.
+    pub max: u32 = 0
+    /// Nobody is heard here.
+    pub silent: bool = false
+    /// Where people arrive.
+    pub default: bool = false
+    /// Who may come in.
+    pub who: Role = .Guest
+}
+@derive(bind.Pack, std.Json, Eq)
+pub struct Channel {
+    pub id: u32
+    /// Made for a call, for the people in it alone.
+    pub call: bool = false
+    pub room: Room
+}
+
+@derive(bind.Pack, Eq)
+pub struct Status {
+    pub mic_muted: bool = false
+    pub sound_muted: bool = false
+    /// No microphone, or macOS does not let Uplink use it.
+    pub no_mic: bool = false
+    pub away: bool = false
+    pub recording: bool = false
+}
+@derive(bind.Pack, Copy, Eq)
+pub enum Shown { Screen, Camera }
+@derive(bind.Pack, Eq)
+pub struct Showing { pub kind: Shown, pub w: u32, pub h: u32, pub fps: u32, pub sound: bool }
+
+@derive(bind.Pack, Eq)
+pub struct Client {
+    pub id: u16
+    pub uid: str
+    pub nick: str
+    pub channel: u32
+    pub role: Role
+    pub status: Status
+    pub version: str
+    pub platform: str
+    pub country: str
+    /// Where they connect from; empty for guests, who are not told.
+    pub address: str
+    /// Seconds since 1970.
+    pub since: u64
+    pub avatar: u64
+    pub showing: Vec<Showing>
+}
+
+@derive(bind.Pack, std.Json, Eq)
+pub struct Server {
+    pub name: str = "Uplink"
+    pub welcome: str = ""
+    pub max: u32 = 32
+    /// Whether people without an invitation may come in, as guests.
+    pub guests: bool = false
+    pub version: str = ""
+    pub platform: str = ""
+    pub created: u64 = 0
+    pub started: u64 = 0
+}
+
+@derive(bind.Pack, Eq)
+pub struct Hello {
+    pub version: u32 = 2
+    pub nick: str = ""
+    /// From the invitation. Needed once; after that the server knows them.
+    pub code: str = ""
+    /// Makes whoever brings it an admin, once.
+    pub token: str = ""
+    pub channel: str = ""
+    pub app: str = ""
+    pub platform: str = ""
+    pub country: str = ""
+    pub status: Status = Status {}
+}
+
+@derive(bind.Pack, Eq)
+pub enum Scope { Server, Channel, Person { uid: str } }
+
+/// Something said earlier.
+@derive(bind.Pack, std.Json, Eq)
+pub struct Past { pub uid: str, pub nick: str, pub text: str, pub at: u64 }
+@derive(bind.Pack, Eq)
+pub struct FileRow { pub name: str, pub folder: bool, pub size: u64, pub at: u64 }
+/// Someone the server has seen, there now or not.
+@derive(bind.Pack, std.Json, Eq)
+pub struct Known { pub uid: str, pub nick: str, pub role: Role, pub last: u64, pub banned: bool, pub address: str }
+
+/// How someone's line is doing: microseconds, and datagrams.
+@derive(bind.Pack, Copy, Eq)
+pub struct Health { pub ping: u32, pub jitter: u32, pub lost: u64, pub got: u64 }
+
+/// From the app to the server.
+@derive(bind.Pack)
+pub enum Up {
+    Bye { reason: str }
+    Say { scope: Scope, text: str }
+    Poke { client: u16, text: str }
+    /// Oneself when `client` is 0.
+    Join { client: u16, channel: u32 }
+    Nick { nick: str }
+    Now { status: Status }
+    MakeRoom { room: Room }
+    EditRoom { id: u32, room: Room }
+    /// Puts a channel in front of another, or last when `before` is 0.
+    MoveRoom { id: u32, before: u32 }
+    DropRoom { id: u32 }
+    Kick { client: u16, reason: str }
+    Ban { uid: str, on: bool }
+    SetRole { uid: str, role: Role }
+    EditServer { server: Server }
+    /// Makes the old invitations worthless.
+    NewCode
+    People
+    Show { showing: Showing, on: bool }
+    Watch { client: u16, kind: Shown, on: bool }
+    Call { client: u16 }
+    Answer { client: u16, yes: bool }
+    Avatar { png: Vec<u8> }
+    GetAvatar { uid: str }
+    Files { channel: u32, path: str }
+    Fetch { job: u32, channel: u32, path: str }
+    Store { job: u32, channel: u32, path: str, size: u64 }
+    Piece { job: u32, bytes: Vec<u8>, last: bool }
+    DropFile { channel: u32, path: str }
+    MakeFolder { channel: u32, path: str }
+    Health { client: u16 }
+}
+
+@derive(bind.Pack, Copy, Eq)
+pub enum Why { Left, Lost, Kicked, Banned, Moved, Switched, Restart }
+@derive(bind.Pack, Copy, Eq)
+pub enum Change { Made, Edited, Moved, Gone }
+
+/// From the server to the app.
+@derive(bind.Pack)
+pub enum Down {
+    /// `code` is for invitations, and empty for guests, who cannot invite.
+    Welcome { you: u16, server: Server, code: str, channels: Vec<Channel>, clients: Vec<Client> }
+    Refused { why: str }
+    ServerIs { server: Server, code: str }
+    Came { client: Client }
+    Went { id: u16, why: Why, by: str, reason: str }
+    Moved { id: u16, channel: u32, why: Why, by: str }
+    ClientIs { client: Client }
+    /// Every channel in order, and what happened to the one called `name`.
+    Rooms { channels: Vec<Channel>, what: Change, name: str, by: str }
+    Said { from: u16, uid: str, nick: str, scope: Scope, text: str }
+    /// What was said in this channel before, or to this person while they were away.
+    Past { lines: Vec<Past>, letters: bool }
+    Poked { from: u16, uid: str, nick: str, text: str }
+    /// A request that was not done.
+    No { why: str }
+    Poke
+    People { rows: Vec<Known> }
+    Watched { viewer: u16, kind: Shown, on: bool }
+    Ring { from: u16 }
+    CallOver { client: u16, answered: bool }
+    Avatar { uid: str, stamp: u64, png: Vec<u8> }
+    Files { channel: u32, path: str, rows: Vec<FileRow> }
+    Piece { job: u32, size: u64, bytes: Vec<u8>, last: bool }
+    Stored { job: u32 }
+    JobFailed { job: u32, why: str }
+    Health { client: u16, health: Health }
+}
+
+pub fn pack<T: bind.Pack>(x: T) -> Vec<u8> {
+    let out: buf<u8> = std.buf.new<u8>()
+    x.pack(mut out)
+    Vec { items: out }
+}
+pub fn unpack<T: bind.Pack>(b: [u8]) -> Option<T> {
+    try {
+        let r = bind.reader(b)?
+        let x: T = bind.Pack.unpack(b, mut r)?
+        bind.finished(b, r)?
+        .Some(move x)
+    } catch { _ => .None }
+}
+
+/// Bits a second for a voice, and for music in stereo.
+pub fn bitrate(music: bool) -> u32 { if music { 256000 } else { 96000 } }
+
+/// Media headers. `who` is the sender when it comes from the server; the server fills it in.
+@derive(Copy, Eq)
+pub struct VoiceHead { pub who: u16, pub seq: u16, pub flags: u8 }
+pub const V_LAST: u8 = 1
+pub const V_STREAM: u8 = 4
+pub const V_STEREO: u8 = 8
+pub const VOICE_HEAD: u64 = 5
+pub fn put_voice(mut b: std.bytes.Bytes, h: VoiceHead) { b.push_u16_le(h.who); b.push_u16_le(h.seq); b.push_byte(h.flags) }
+pub fn get_voice(b: [u8]) -> Option<VoiceHead> {
+    if b.len() < VOICE_HEAD { return .None }
+    .Some(VoiceHead { who: std.bytes.load_u16_le(b, 0), seq: std.bytes.load_u16_le(b, 2), flags: b[4] })
+}
+
+/// One piece of a picture. `packet` counts pieces, `frame` counts pictures, `sent` is the sender's clock in microseconds.
+@derive(Copy, Eq)
+pub struct VideoHead { pub who: u16, pub kind: u8, pub packet: u32, pub frame: u32, pub index: u16, pub count: u16, pub flags: u8, pub sent: u32 }
+/// Needs nothing before it.
+pub const P_KEY: u8 = 1
+/// Builds only on a picture every viewer said it has.
+pub const P_REPAIR: u8 = 2
+/// The sender wants to know when this one is decoded.
+pub const P_MARK: u8 = 4
+/// Sent again after being lost, so its time says nothing about the line.
+pub const P_AGAIN: u8 = 8
+pub const VIDEO_HEAD: u64 = 20
+pub const VIDEO_ROOM: u64 = 1176
+pub fn put_video(mut b: std.bytes.Bytes, h: VideoHead) {
+    b.push_u16_le(h.who); b.push_byte(h.kind); b.push_u32_le(h.packet); b.push_u32_le(h.frame)
+    b.push_u16_le(h.index); b.push_u16_le(h.count); b.push_byte(h.flags); b.push_u32_le(h.sent)
+}
+pub fn get_video(b: [u8]) -> Option<VideoHead> {
+    if b.len() < VIDEO_HEAD { return .None }
+    .Some(VideoHead { who: std.bytes.load_u16_le(b, 0), kind: b[2], packet: std.bytes.load_u32_le(b, 3), frame: std.bytes.load_u32_le(b, 7), index: std.bytes.load_u16_le(b, 11), count: std.bytes.load_u16_le(b, 13), flags: b[15], sent: std.bytes.load_u32_le(b, 16) })
+}
+
+/// A viewer's word to the sender of a picture stream: `who` sends it, `viewer` watches it.
+@derive(Copy, Eq)
+pub struct Report { pub who: u16, pub viewer: u16, pub kind: u8, pub got: u32, pub lost: u32, pub bytes: u32,pub queued: u32 }
+pub fn put_report(mut b: std.bytes.Bytes, r: Report) { b.push_u16_le(r.who); b.push_u16_le(r.viewer); b.push_byte(r.kind); b.push_u32_le(r.got); b.push_u32_le(r.lost); b.push_u32_le(r.bytes); b.push_u32_le(r.queued) }
+pub fn get_report(b: [u8]) -> Option<Report> {
+    if b.len() < 21 { return .None }
+    .Some(Report { who: std.bytes.load_u16_le(b, 0), viewer: std.bytes.load_u16_le(b, 2), kind: b[4], got: std.bytes.load_u32_le(b, 5), lost: std.bytes.load_u32_le(b, 9), bytes: std.bytes.load_u32_le(b, 13), queued: std.bytes.load_u32_le(b, 17) })
+}
+/// For `F_DECODED` and `F_REFRESH`: one picture of a stream.
+@derive(Copy, Eq)
+pub struct Mark { pub who: u16, pub viewer: u16, pub kind: u8, pub frame: u32 }
+pub fn put_mark(mut b: std.bytes.Bytes, m: Mark) { b.push_u16_le(m.who); b.push_u16_le(m.viewer); b.push_byte(m.kind); b.push_u32_le(m.frame) }
+pub fn get_mark(b: [u8]) -> Option<Mark> {
+    if b.len() < 9 { return .None }
+    .Some(Mark { who: std.bytes.load_u16_le(b, 0), viewer: std.bytes.load_u16_le(b, 2), kind: b[4], frame: std.bytes.load_u32_le(b, 5) })
+}

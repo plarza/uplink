@@ -1,0 +1,373 @@
+/// One encrypted connection over UDP, without a socket or a clock: datagrams go in, datagrams and messages come out.
+/// Messages on a rail arrive whole, once and in order. Media frames are sent once and never wait for anything.
+namespace wire
+
+pub const INIT: u8 = 1
+pub const REPLY: u8 = 2
+pub const FINISH: u8 = 3
+pub const DATA: u8 = 4
+
+/// Most bytes of frames in one datagram. With the headers of IPv6, UDP and this protocol it fits a 1280-byte link.
+pub const BODY: u64 = 1200
+priv const HEAD: u64 = 13
+priv const SEG: u64 = 1024
+priv const MS: u64 = 1000000
+priv const PING: u64 = 2000 * MS
+
+pub const RAIL_TALK: u64 = 0
+pub const RAIL_BULK: u64 = 1
+
+priv const F_ACK: u8 = 1
+priv const F_SEG: u8 = 2
+priv const F_PING: u8 = 5
+priv const F_PONG: u8 = 6
+/// The first frame kind that belongs to media; the link hands these over untouched.
+pub const F_VOICE: u8 = 16
+pub const F_VIDEO: u8 = 17
+pub const F_NACK: u8 = 18
+pub const F_REPORT: u8 = 19
+pub const F_DECODED: u8 = 20
+pub const F_REFRESH: u8 = 21
+
+priv struct Out { seq: u32, last: bool, sent: u64, tries: u32, acked: bool, data: std.bytes.Bytes }
+
+priv struct Rail {
+    /// Not yet acknowledged, oldest first.
+    flying: Vec<Out>
+    waiting: Vec<Option<Out>>
+    /// How many of `waiting` have already gone.
+    gone: u64
+    next_seq: u32
+    window: f64
+    cut: u64
+    /// Next segment expected from the other side.
+    want: u32
+    early: Vec<Option<(bool, std.bytes.Bytes)>>
+    part: std.bytes.Bytes
+    ack_due: bool
+}
+priv const EARLY: u64 = 1024
+
+priv fn Rail.new() -> Rail {
+    let early: Vec<Option<(bool, std.bytes.Bytes)>> = []
+    for _ in 0..EARLY { early.push(.None) }
+    Rail { flying: [], waiting: [], gone: 0, next_seq: 0, window: 32.0, cut: 0, want: 0, early, part: std.bytes.Bytes.new(), ack_due: false }
+}
+
+pub struct Link {
+    seal: std.crypto.AesGcmKey
+    open: std.crypto.AesGcmKey
+    /// The number the other side knows this connection by.
+    pub peer: u32
+    counter: u64
+    newest: u64
+    seen: [u64; 16]
+    talk: Rail
+    bulk: Rail
+    /// Smoothed round trip, and how much it varies, in nanoseconds.
+    pub rtt: u64
+    pub jitter: u64
+    measured: bool
+    pub heard: u64
+    pinged: u64
+    pub lost: u64
+    pub sent: u64
+    pub got: u64
+    pub bytes_out: u64
+    pub bytes_in: u64
+    /// A ping waiting to be answered.
+    echo: Option<u64>
+    clear: std.bytes.Bytes
+}
+
+/// A media frame as it arrived.
+pub struct Media { pub kind: u8, pub data: std.bytes.Bytes }
+
+/// What one datagram brought.
+pub struct Took {
+    pub ok: bool
+    /// Newer than everything before it, so its address is where the other side is now.
+    pub newest: bool
+    pub messages: Vec<(u64, std.bytes.Bytes)>
+    pub media: Vec<Media>
+}
+
+pub fn Link.new(split: Split, peer: u32, now: u64) -> Link fails { Bad } {
+    let seal = std.crypto.AesGcmKey.new(split.send) catch { _ => fail Bad { why: "bad key" } }
+    let open = std.crypto.AesGcmKey.new(split.recv) catch { _ => fail Bad { why: "bad key" } }
+    Link { seal, open, peer, counter: 1, newest: 0, seen: [0; 16], talk: Rail.new(), bulk: Rail.new(), rtt: 100 * MS, jitter: 25 * MS, measured: false, heard: now, pinged: 0, lost: 0, sent: 0, got: 0, bytes_out: 0, bytes_in: 0, echo: .None, clear: std.bytes.Bytes.with_capacity(2048) }
+}
+
+priv fn nonce_le(n: u64) -> [u8; 12] {
+    let out: [u8; 12] = [0; 12]
+    for i in 0..8u64 { out[i] = (n >> (i * 8)).to_u8() }
+    out
+}
+
+/// Encrypts `body`, whole frames of at most `BODY` bytes, into one datagram.
+pub fn Link.wrap(mut l: Link, body: [u8], mut out: std.bytes.Bytes) {
+    out.clear()
+    out.push_byte(DATA)
+    out.push_u32_le(l.peer)
+    out.push_u64_le(l.counter)
+    let head: [u8; 13] = [0; 13]
+    for i in 0..HEAD { head[i] = out.byte(i) }
+    l.seal.seal(nonce_le(l.counter), head, body, mut out) catch { _ => assert false }
+    l.counter += 1
+    l.sent += 1
+    l.bytes_out += out.len()
+}
+
+/// The connection number a datagram is addressed to, if it is long enough to have one.
+pub fn addressed(d: [u8]) -> Option<u32> { if d.len() < 5 { .None } else { .Some(std.bytes.load_u32_le(d, 1)) } }
+
+priv fn Link.fresh(mut l: Link, n: u64) -> bool {
+    if n > l.newest {
+        let step = n - l.newest
+        if step >= 1024 { l.seen = [0; 16] } else { for k in l.newest + 1..n + 1 { l.seen[k / 64 % 16] &= ~(1u64 << (k % 64)) } }
+        l.newest = n
+    } else if l.newest - n >= 1024 { return false }
+    let bit = 1u64 << (n % 64)
+    if l.seen[n / 64 % 16] & bit != 0 { return false }
+    l.seen[n / 64 % 16] |= bit
+    true
+}
+
+/// Takes in one datagram.
+pub fn Link.take(mut l: Link, d: [u8], now: u64) -> Took {
+    let took = Took { ok: false, newest: false, messages: [], media: [] }
+    if d.len() < HEAD + 16 || d[0] != DATA { return took }
+    let n = std.bytes.load_u64_le(d, 5)
+    l.clear.clear()
+    let opened = try { l.open.open(nonce_le(n), d[0..HEAD], d[HEAD..], mut l.clear)?; true } catch { _ => false }
+    if !opened { return took }
+    let before = l.newest
+    if !l.fresh(n) { return took }
+    if n > before + 1 { l.lost += n - before - 1 } else if n < before && l.lost > 0 { l.lost -= 1 }
+    took.ok = true
+    took.newest = n > before
+    l.got += 1
+    l.bytes_in += d.len()
+    l.heard = now
+    let body = std.mem.replace(mut l.clear, std.bytes.Bytes.new())
+    l.frames(body, now, mut took)
+    l.clear = move body
+    took
+}
+
+priv fn Link.frames(mut l: Link, body: [u8], now: u64, mut took: Took) {
+    let at: u64 = 0
+    while at < body.len() {
+        let kind = body[at]
+        let left = body.len() - at
+        if kind == F_ACK && left >= 14 {
+            let next = std.bytes.load_u32_le(body, at + 2)
+            let bits = std.bytes.load_u64_le(body, at + 6)
+            if body[at + 1] == 0 { let r = l.talk.acked(next, bits, now, l.rtt); l.sample(r) } else { let r = l.bulk.acked(next, bits, now, l.rtt); l.sample(r) }
+            at += 14
+        } else if kind == F_SEG && left >= 9 {
+            let n = std.bytes.load_u16_le(body, at + 7).to_u64()
+            if left < 9 + n { return }
+            let seq = std.bytes.load_u32_le(body, at + 2)
+            let last = body[at + 6] == 1
+            if body[at + 1] == 0 { l.talk.segment(RAIL_TALK, seq, last, body[at + 9..at + 9 + n], mut took) } else { l.bulk.segment(RAIL_BULK, seq, last, body[at + 9..at + 9 + n], mut took) }
+            at += 9 + n
+        } else if kind == F_PING && left >= 9 {
+            l.echo = .Some(std.bytes.load_u64_le(body, at + 1))
+            at += 9
+        } else if kind == F_PONG && left >= 9 {
+            let t = std.bytes.load_u64_le(body, at + 1)
+            if t <= now { l.sample(.Some(since(now, t))) }
+            at += 9
+        } else if kind >= F_VOICE && left >= 3 {
+            let n = std.bytes.load_u16_le(body, at + 1).to_u64()
+            if left < 3 + n { return }
+            let data = std.bytes.Bytes.with_capacity(n)
+            data.push_bytes(body[at + 3..at + 3 + n])
+            took.media.push(Media { kind, data })
+            at += 3 + n
+        } else { return }
+    }
+}
+
+priv fn Link.sample(mut l: Link, got: Option<u64>) {
+    let .Some(r) = got else { return }
+    if !l.measured { l.rtt = r; l.jitter = r / 2; l.measured = true; return }
+    let off = if r > l.rtt { r - l.rtt } else { l.rtt - r }
+    l.jitter = (l.jitter * 3 + off) / 4
+    l.rtt = (l.rtt * 7 + r) / 8
+}
+
+/// How long after `then` it is. Clocks are read on several threads, so `then` can be the later by a hair; that is no time at all.
+pub fn since(now: u64, then: u64) -> u64 { if now > then { now - then } else { 0 } }
+
+/// Whether `a` comes before `b`, counting round past the end.
+pub fn before(a: u32, b: u32) -> bool { a.wrapping_sub(b).to_i32() < 0 }
+
+priv fn Rail.acked(mut r: Rail, next: u32, bits: u64, now: u64, rtt: u64) -> Option<u64> {
+    let sample: Option<u64> = .None
+    let top = next
+    for i in 0..64u64 { if bits >> i & 1 == 1 { top = next.wrapping_add(i.to_u32() + 1) } }
+    for o in mut r.flying {
+        let there = before(o.seq, next) || { let d = o.seq.wrapping_sub(next); d >= 1 && d <= 64 && bits >> (d - 1).to_u64() & 1 == 1 }
+        if there && !o.acked {
+            o.acked = true
+            if o.tries == 1 { sample = .Some(since(now, o.sent)) }
+            r.window = if r.window < 64.0 { r.window + 1.0 } else { r.window + 4.0 / r.window }
+            if r.window > 2048.0 { r.window = 2048.0 }
+        } else if !o.acked && before(o.seq.wrapping_add(3), top) && since(now, o.sent) > rtt + rtt / 8 {
+            // Three later ones got there, so this one did not.
+            o.sent = 0
+            if since(now, r.cut) > rtt { r.window = std.f64.max(r.window * 0.7, 16.0); r.cut = now }
+        }
+    }
+    r.flying.retain { o => !o.acked }
+    sample
+}
+
+priv fn Rail.segment(mut r: Rail, rail: u64, seq: u32, last: bool, data: [u8], mut took: Took) {
+    r.ack_due = true
+    let ahead = seq.wrapping_sub(r.want).to_u64()
+    if ahead >= EARLY { return }
+    let slot = seq.to_u64() % EARLY
+    if r.early[slot].is_none() {
+        let b = std.bytes.Bytes.with_capacity(data.len())
+        b.push_bytes(data)
+        r.early[slot] = .Some((last, move b))
+    }
+    loop {
+        let at = r.want.to_u64() % EARLY
+        let got = std.mem.replace(mut r.early[at], .None)
+        let .Some(piece) = move got else { break }
+        r.part.push_bytes(piece.1)
+        r.want = r.want.wrapping_add(1)
+        if piece.0 { took.messages.push((rail, std.mem.replace(mut r.part, std.bytes.Bytes.new()))) }
+    }
+}
+
+priv fn Rail.queue(mut r: Rail, message: [u8]) {
+    let at: u64 = 0
+    loop {
+        let end = std.num.min(at + SEG, message.len())
+        let data = std.bytes.Bytes.with_capacity(end - at)
+        data.push_bytes(message[at..end])
+        r.waiting.push(.Some(Out { seq: r.next_seq, last: end == message.len(), sent: 0, tries: 0, acked: false, data }))
+        r.next_seq = r.next_seq.wrapping_add(1)
+        at = end
+        if at == message.len() { break }
+    }
+}
+
+priv fn Rail.bits(r: Rail) -> u64 {
+    let bits: u64 = 0
+    for i in 0..64u64 { if r.early[(r.want.to_u64() + 1 + i) % EARLY].is_some() { bits |= 1u64 << i } }
+    bits
+}
+
+/// Puts a message on a rail. It leaves with the next `flush`.
+pub fn Link.send(mut l: Link, rail: u64, message: [u8]) { if rail == RAIL_TALK { l.talk.queue(message) } else { l.bulk.queue(message) } }
+
+/// How many pieces of large transfers have not arrived yet, for holding back more of them.
+pub fn Link.bulk_left(l: Link) -> u64 { l.bulk.flying.len() + l.bulk.waiting.len() - l.bulk.gone }
+/// Whether everything said has been acknowledged.
+pub fn Link.settled(l: Link) -> bool { l.talk.flying.is_empty() && l.talk.waiting.len() == l.talk.gone }
+
+priv fn Rail.pop(mut r: Rail) -> Option<Out> {
+    if r.gone == r.waiting.len() { r.waiting.clear(); r.gone = 0; return .None }
+    let at = r.gone
+    r.gone += 1
+    std.mem.replace(mut r.waiting[at], .None)
+}
+
+priv fn put_seg(mut body: std.bytes.Bytes, rail: u8, o: Out) {
+    body.push_byte(F_SEG)
+    body.push_byte(rail)
+    body.push_u32_le(o.seq)
+    body.push_byte(if o.last { 1 } else { 0 })
+    body.push_u16_le(o.data.len().to_u16())
+    body.push_bytes(o.data)
+}
+
+priv fn Rail.due(mut r: Rail, rail: u8, rto: u64, now: u64, mut l_out: Vec<std.bytes.Bytes>, room: u64) {
+    let quota = room
+    for o in mut r.flying {
+        if quota == 0 { return }
+        let wait = patience(rto, o.tries)
+        if o.sent == 0 || since(now, o.sent) >= wait {
+            if o.sent != 0 && since(now, r.cut) > rto { r.window = std.f64.max(r.window * 0.5, 16.0); r.cut = now }
+            let body = std.bytes.Bytes.with_capacity(BODY)
+            put_seg(mut body, rail, o)
+            l_out.push(move body)
+            o.sent = now
+            o.tries += 1
+            quota -= 1
+        }
+    }
+    while quota > 0 && r.flying.len().to_f64() < r.window {
+        let .Some(o) = r.pop() else { return }
+        o.sent = now
+        o.tries = 1
+        let joined = if l_out.len() > 0 { let i = l_out.len() - 1; if l_out[i].len() + o.data.len() + 9 <= BODY { put_seg(mut l_out[i], rail, o); true } else { false } } else { false }
+        if !joined {
+            let body = std.bytes.Bytes.with_capacity(BODY)
+            put_seg(mut body, rail, o)
+            l_out.push(move body)
+            quota -= 1
+        }
+        r.flying.push(move o)
+    }
+}
+
+/// How long until `flush` has something to send, if nothing comes in before then: 0 is now.
+pub fn Link.due(l: Link, now: u64) -> u64 {
+    if l.talk.ack_due || l.bulk.ack_due || l.echo.is_some() { return 0 }
+    let past = since(now, l.pinged)
+    if past >= PING { return 0 }
+    let wait = PING - past
+    let rto = std.num.max(l.rtt + l.jitter * 4, 20 * MS)
+    for r in [l.talk.next(rto, now), l.bulk.next(rto, now)] { wait = std.num.min(wait, r) }
+    wait
+}
+/// How long to wait for word of a segment sent `tries` times: longer each time, but never so long that people notice.
+priv fn patience(rto: u64, tries: u32) -> u64 { std.num.min(rto << std.num.min(tries, 5u32).to_u64(), std.num.max(rto, 512 * MS)) }
+priv fn Rail.next(r: Rail, rto: u64, now: u64) -> u64 {
+    if r.waiting.len() > r.gone && r.flying.len().to_f64() < r.window { return 0 }
+    let wait = std.u64.MAX
+    for o in r.flying { let at = o.sent + patience(rto, o.tries); if o.sent == 0 || at <= now { return 0 }; wait = std.num.min(wait, at - now) }
+    wait
+}
+
+/// Everything that should leave now: acknowledgements, new and repeated segments, and a ping every two seconds.
+/// `out` gets finished datagrams.
+pub fn Link.flush(mut l: Link, now: u64, mut out: Vec<std.bytes.Bytes>) {
+    let bodies: Vec<std.bytes.Bytes> = []
+    let first = std.bytes.Bytes.with_capacity(BODY)
+    if l.talk.ack_due { put_ack(mut first, 0, l.talk); l.talk.ack_due = false }
+    if l.bulk.ack_due { put_ack(mut first, 1, l.bulk); l.bulk.ack_due = false }
+    if l.echo is .Some(t) { first.push_byte(F_PONG); first.push_u64_le(t); l.echo = .None }
+    if since(now, l.pinged) >= PING { l.pinged = now; first.push_byte(F_PING); first.push_u64_le(now) }
+    if !first.is_empty() { bodies.push(move first) }
+    let rto = std.num.max(l.rtt + l.jitter * 4, 20 * MS)
+    l.talk.due(0, rto, now, mut bodies, 64)
+    l.bulk.due(1, rto, now, mut bodies, 32)
+    for b in bodies {
+        let d = std.bytes.Bytes.with_capacity(b.len() + HEAD + 16)
+        l.wrap(b, mut d)
+        out.push(move d)
+    }
+}
+priv fn put_ack(mut body: std.bytes.Bytes, rail: u8, r: Rail) {
+    body.push_byte(F_ACK)
+    body.push_byte(rail)
+    body.push_u32_le(r.want)
+    body.push_u64_le(r.bits())
+}
+
+/// Starts a media frame in `body`; `end_media` closes it.
+pub fn begin_media(mut body: std.bytes.Bytes, kind: u8) -> u64 {
+    body.push_byte(kind)
+    let at = body.len()
+    body.push_u16_le(0)
+    at
+}
+pub fn end_media(mut body: std.bytes.Bytes, at: u64) { let n = body.len() - at - 2; body.put_u16_le(at, n.to_u16()) }

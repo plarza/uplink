@@ -1,0 +1,156 @@
+/// Text with TeamSpeak's formatting codes: [b], [i], [u], [s], [color], [url], and bare links.
+namespace rich
+
+@derive(Copy, Eq) pub struct Look { pub bold: bool = false, pub slant: bool = false, pub under: bool = false, pub struck: bool = false, pub ink: Option<gfx.Ink> = .None }
+@derive(Eq) pub struct Run { pub text: str, pub look: Look, pub url: str }
+
+priv fn colour(s: str) -> Option<gfx.Ink> {
+    let name = s.trim().lower()
+    if name.starts_with("#") && name.len() == 7 {
+        let raw = std.bytes.Bytes.new()
+        let n = raw.push_hex_decoded(name[1..7]) catch { _ => return .None }
+        if n != 3 { return .None }
+        return .Some(gfx.ink(raw.byte(0).to_u32() << 16 | raw.byte(1).to_u32() << 8 | raw.byte(2).to_u32()))
+    }
+    let rgb: u32 = match name { "red" => 0xe00000, "blue" => 0x0000f0, "green" => 0x008000, "black" => 0, "white" => 0xffffff, "yellow" => 0xd0b000, "orange" => 0xff8000, "purple" => 0x800080, "gray" | "grey" => 0x808080, "navy" => 0x000080, "darkgreen" => 0x006400, "darkred" => 0x8b0000, "magenta" => 0xff00ff, "cyan" => 0x00a0a0, "brown" => 0x8b4513, "pink" => 0xff69b4, _ => return .None }
+    .Some(gfx.ink(rgb))
+}
+
+/// Whether an address is one worth opening: only the web's own kinds and this app's.
+pub fn safe_url(u: str) -> bool { let l = u.lower(); l.starts_with("http://") || l.starts_with("https://") || l.starts_with("uplink://") || l.starts_with("mailto:") || l.starts_with("uplink-file:") }
+/// A link to a file kept in a channel.
+pub fn file_link(channel: u32, size: u64, name: str) -> str { "uplink-file:$channel/$size/${name.replace("%", "%25").replace("[", "%5B").replace("]", "%5D")}" }
+pub fn read_file_link(u: str) -> Option<(u32, u64, str)> {
+    if !u.starts_with("uplink-file:") { return .None }
+    let rest = u[12..u.len()].clone()
+    let a = rest.find("/") catch { _ => return .None }
+    let b = rest.find_from("/", a + 1) catch { _ => return .None }
+    let channel = std.num.parse_u64(rest[0..a].clone()) catch { _ => return .None }
+    let size = std.num.parse_u64(rest[a + 1..b].clone()) catch { _ => return .None }
+    let name = rest[b + 1..rest.len()].clone().replace("%5D", "]").replace("%5B", "[").replace("%25", "%").clone()
+    if name.is_empty() || name.contains("/") || channel > 0xffffffff { return .None }
+    .Some((channel.to_u32(), size, name))
+}
+
+/// Splits out bare links.
+priv fn plain(text: str, look: Look, url: str, mut out: Vec<Run>) {
+    if text.is_empty() { return }
+    if !url.is_empty() { out.push(Run { text: text.clone(), look, url: url.clone() }); return }
+    let from: u64 = 0
+    while from < text.len() {
+        let a = text.find_from("http://", from) catch { _ => text.len() }
+        let b = text.find_from("https://", from) catch { _ => text.len() }
+        let c = text.find_from("uplink://", from) catch { _ => text.len() }
+        let at = std.num.min(std.num.min(a, b), c)
+        if at > from { out.push(Run { text: text[from..at].clone(), look, url: "" }) }
+        if at >= text.len() { return }
+        let end = at
+        while end < text.len() { let ch = text.byte(end); if ch == ' ' || ch == '\n' || ch == '"' || ch == '<' || ch == '>' { break }; end += 1 }
+        // Punctuation that ends a sentence is not part of the address.
+        while end > at + 8 { let ch = text.byte(end - 1); if ch == '.' || ch == ',' || ch == ')' || ch == '!' || ch == '?' { end -= 1 } else { break } }
+        out.push(Run { text: text[at..end].clone(), look, url: text[at..end].clone() })
+        from = end
+    }
+}
+
+pub fn parse(s: str) -> Vec<Run> {
+    let out: Vec<Run> = []
+    let stack: Vec<(str, Look, str)> = []
+    let look = Look {}
+    let url = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) != '[' { i += 1; continue }
+        let close = s.find_from("]", i) catch { _ => break }
+        let tag = s[i + 1..close].clone()
+        let low = tag.lower()
+        let name = ""
+        let arg = ""
+        let eq = tag.find("=") catch { _ => tag.len() }
+        name = low[0..eq].clone()
+        if eq < tag.len() { arg = tag[eq + 1..tag.len()].clone() }
+        let known = name == "b" || name == "i" || name == "u" || name == "s" || name == "color" || name == "url" || name == "size" || name == "center" || name == "left" || name == "right"
+        if name.starts_with("/") {
+            let what = name[1..name.len()].clone()
+            let k = stack.len()
+            while k > 0 && stack[k - 1].0 != what { k -= 1 }
+            if k > 0 {
+                plain(s[from..i].clone(), look, url, mut out)
+                look = stack[k - 1].1
+                url = stack[k - 1].2.clone()
+                stack.truncate(k - 1)
+                from = close + 1
+                i = from
+                continue
+            }
+        } else if known {
+            plain(s[from..i].clone(), look, url, mut out)
+            stack.push((name.clone(), look, url.clone()))
+            match name {
+                "b" => look.bold = true
+                "i" => look.slant = true
+                "u" => look.under = true
+                "s" => look.struck = true
+                "color" => if colour(arg) is .Some(c) { look.ink = .Some(c) }
+                "url" => {
+                    let end = s.find_from("[/url]", close) catch { _ => s.len() }
+                    let to = if arg.is_empty() { s[close + 1..end].clone() } else { arg }
+                    if safe_url(to) { url = to }
+                }
+                _ => {}
+            }
+            from = close + 1
+            i = from
+            continue
+        }
+        i += 1
+    }
+    plain(s[from..s.len()].clone(), look, url, mut out)
+    out
+}
+/// The words alone.
+pub fn strip(s: str) -> str { let o = ""; for r in parse(s) { o.push(r.text) }; o }
+/// Someone's name inside a message, safe from being read as formatting.
+pub fn quote(s: str) -> str { s.replace("[", "\u{ff3b}") }
+
+/// A piece of a line where it will be drawn.
+pub struct Part { pub x: f32, pub run: u64, pub from: u64, pub to: u64, pub w: f32 }
+/// Lays `runs` out in lines of `w` points, the first starting at `first`.
+pub fn wrap(mut l: gfx.Letters, runs: Vec<Run>, w: f32, first: f32, size: f32) -> Vec<Vec<Part>> needs { mac.Sys } {
+    let lines: Vec<Vec<Part>> = [[]]
+    let x = first
+    for r in 0..runs.len() {
+        let t = runs[r].text.clone()
+        let ty = type_of(runs[r].look, size)
+        let i: u64 = 0
+        while i < t.len() {
+            if t.byte(i) == '\n' { lines.push([]); x = 0.0; i += 1; continue }
+            // A word and the spaces after it.
+            let j = i
+            while j < t.len() && t.byte(j) != ' ' && t.byte(j) != '\n' { j = gfx.next_char(t, j) }
+            let word = l.width(t[i..j], ty)
+            let k = j
+            while k < t.len() && t.byte(k) == ' ' { k += 1 }
+            if x + word > w && x > 0.0 { lines.push([]); x = 0.0 }
+            // A word wider than the line is cut where it must be.
+            while word > w && j > i + 1 {
+                let c = std.num.max(l.place(t[i..j], ty, w - 8.0), gfx.next_char(t, i) - i)
+                let part = l.width(t[i..i + c], ty)
+                lines[lines.len() - 1].push(Part { x, run: r, from: i, to: i + c, w: part })
+                lines.push([])
+                x = 0.0
+                i += c
+                word = l.width(t[i..j], ty)
+            }
+            let whole = l.width(t[i..k], ty)
+            let n = lines.len() - 1
+            let m = lines[n].len()
+            if m > 0 && lines[n][m - 1].run == r && lines[n][m - 1].to == i { lines[n][m - 1].to = k; lines[n][m - 1].w += whole } else { lines[n].push(Part { x, run: r, from: i, to: k, w: whole }) }
+            x += whole
+            i = k
+        }
+    }
+    lines
+}
+pub fn type_of(k: Look, size: f32) -> gfx.Type { gfx.Type { face: if k.bold { .Bold } else if k.slant { .Slant } else { .Plain }, size } }

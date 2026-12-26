@@ -1,0 +1,5 @@
+/// What the app and the server say to each other: handshake, encrypted datagrams, reliable messages and media frames.
+Package {
+    name: "wire"
+    caps: [.Random]
+}

@@ -1,0 +1,278 @@
+/// People who talk to the server without a network: datagrams are carried by hand.
+namespace uplinkd
+
+priv struct Bot { addr: std.sys.SocketAddr, keys: wire.Keys, link: Option<wire.Link>, shake: wire.Shake, heard: Vec<wire.Down>, media: Vec<wire.Media> }
+
+priv fn bot(name: str, port: u16) -> Bot {
+    let keys = wire.Keys.from_secret(std.crypto.sha256(name))
+    let eph = wire.Keys.from_secret(std.crypto.sha256("$name eph"))
+    Bot { addr: std.sys.SocketAddr.localhost(port), keys, link: .None, shake: wire.Shake.start(keys, eph, true), heard: [], media: [] }
+}
+
+/// Carries everything that is waiting, for `ms` milliseconds.
+priv fn run_for(mut c: Core, mut bots: [Bot], mut now: u64, ms: u64) needs { std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs } {
+    for _ in 0..ms {
+        now += 1000000
+        for b in mut bots {
+            let out: Vec<std.bytes.Bytes> = []
+            if b.link is .Some(_) { let l = std.mem.replace(mut b.link, .None); if move l is .Some(k) { let k2 = move k; k2.flush(now, mut out); b.link = .Some(move k2) } }
+            for d in out { c.take(b.addr, d, now) }
+        }
+        let _ = c.tick(now)
+        let posts = std.mem.replace(mut c.out, [])
+        for p in posts {
+            for b in mut bots {
+                if b.addr != p.to { continue }
+                let l = std.mem.replace(mut b.link, .None)
+                if move l is .Some(k) {
+                    let k2 = move k
+                    let t = k2.take(p.data, now)
+                    for m in t.messages { let d: Option<wire.Down> = wire.unpack(m.1); if move d is .Some(x) { b.heard.push(move x) } }
+                    for m in t.media { b.media.push(wire.Media { kind: m.kind, data: m.data.clone() }) }
+                    b.link = .Some(move k2)
+                }
+            }
+        }
+    }
+}
+
+priv fn join(mut c: Core, mut b: Bot, name: str, code: str, token: str, now: u64) needs { std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs } fails { wire.Bad } {
+    let m = std.bytes.Bytes.new()
+    m.push_byte(wire.INIT); m.push_u32_le(77)
+    let one = std.bytes.Bytes.new()
+    b.shake.write1(mut one)?
+    m.push_bytes(one)
+    m.resize(1200, 0)
+    c.out.clear()
+    c.take(b.addr, m, now)
+    let reply = c.out[0].data.clone()
+    let cid = std.bytes.load_u32_le(reply, 5)
+    let _ = b.shake.read2(reply.view_range(9, reply.len()))?
+    assert b.shake.their_static == c.keys.public
+    let f = std.bytes.Bytes.new()
+    f.push_byte(wire.FINISH); f.push_u32_le(cid)
+    let three = std.bytes.Bytes.new()
+    b.shake.write3(wire.pack(wire.Hello { nick: name.clone(), code: code.clone(), token: token.clone() }), mut three)?
+    f.push_bytes(three)
+    c.take(b.addr, f, now)
+    c.take(b.addr, f, now)
+    c.out.clear()
+    b.link = .Some(wire.Link.new(b.shake.split()?, cid, now)?)
+}
+priv fn say(mut b: Bot, u: wire.Up) { let l = std.mem.replace(mut b.link, .None); if move l is .Some(k) { let k2 = move k; k2.send(wire.RAIL_TALK, wire.pack(u)); b.link = .Some(move k2) } }
+priv fn me(b: Bot) -> u16 { for d in b.heard { if d is .Welcome { you, .. } { return you } }; 0 }
+
+priv fn new_core() -> Core fails { wire.Bad } { Core.new("/data", fresh(wire.hex(std.crypto.sha256("server")), "good", "Test", 1))? }
+
+test "two people join, talk and hear each other" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Fixed } {
+        let c = new_core()?
+        let now: u64 = 1000000000
+        let bots = [bot("a", 1001), bot("b", 1002)]
+        join(mut c, mut bots[0], "Aiden", "good", "", now)?
+        join(mut c, mut bots[1], "Aiden", "good", "", now)?
+        run_for(mut c, mut bots, mut now, 50)
+        assert me(bots[0]) != 0 && me(bots[1]) != 0 && c.peers.len() == 2
+        // Two people cannot have one name.
+        assert c.peers[1].client.nick == "Aiden1"
+        say(mut bots[0], .Say { scope: .Channel, text: "hello" })
+        run_for(mut c, mut bots, mut now, 50)
+        let got = false
+        for d in bots[1].heard { if d is .Said { text, nick, .. } { got = text == "hello" && nick == "Aiden" } }
+        assert got
+    }
+}
+
+test "voice reaches the channel, carries the speaker and stops at mute" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Fixed } {
+        let c = new_core()?
+        let now: u64 = 1000000000
+        let bots = [bot("a", 1001), bot("b", 1002), bot("c", 1003)]
+        for i in 0..3u64 { join(mut c, mut bots[i], "p$i", "good", "", now)? }
+        run_for(mut c, mut bots, mut now, 50)
+        let away = me(bots[2])
+        assert away != 0
+        say(mut bots[2], .Join { client: 0, channel: 2 })
+        run_for(mut c, mut bots, mut now, 50)
+        let b = std.bytes.Bytes.new()
+        let at = wire.begin_media(mut b, wire.F_VOICE)
+        wire.put_voice(mut b, wire.VoiceHead { who: 999, seq: 5, flags: 0 })
+        b.push_str("sound")
+        wire.end_media(mut b, at)
+        let d = std.bytes.Bytes.new()
+        let l = std.mem.replace(mut bots[0].link, .None)
+        if move l is .Some(k) { let k2 = move k; k2.wrap(b, mut d); bots[0].link = .Some(move k2) }
+        c.take(bots[0].addr, d, now)
+        run_for(mut c, mut bots, mut now, 10)
+        assert bots[1].media.len() == 1 && bots[2].media.is_empty() && bots[0].media.is_empty()
+        let h = wire.get_voice(bots[1].media[0].data)
+        assert h is .Some(x) && x.who == me(bots[0]) && x.seq == 5
+    }
+}
+
+/// Leaves an admin's key where `uplinkd invite --admin` would.
+priv fn key(name: str) -> str needs { std.sys.Fs } { let _ = try std.sys.Fs.make_dir_all("/data/keys"); let _ = try std.sys.Fs.write("/data/keys/$name", []); name.clone() }
+
+test "an admin's key works once, and only admins throw people out" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Fixed } {
+        let c = new_core()?
+        let now: u64 = 1000000000
+        let k = key("abc123")
+        let bots = [bot("a", 1001), bot("b", 1002), bot("c", 1003)]
+        join(mut c, mut bots[0], "chief", "", k, now)?
+        join(mut c, mut bots[1], "member", "good", "", now)?
+        join(mut c, mut bots[2], "late", "", k, now)?
+        run_for(mut c, mut bots, mut now, 50)
+        assert me(bots[0]) != 0 && me(bots[1]) != 0 && me(bots[2]) == 0
+        assert c.peers[0].client.role == .Admin && c.peers[1].client.role == .Member
+        say(mut bots[1], .Kick { client: me(bots[0]), reason: "" })
+        say(mut bots[1], .SetRole { uid: c.peers[1].client.uid.clone(), role: .Admin })
+        run_for(mut c, mut bots, mut now, 50)
+        assert c.peers.len() == 2 && c.peers[1].client.role == .Member
+        // The last admin cannot stop being one.
+        say(mut bots[0], .SetRole { uid: c.peers[0].client.uid.clone(), role: .Guest })
+        run_for(mut c, mut bots, mut now, 50)
+        assert c.peers[0].client.role == .Admin
+        say(mut bots[0], .Ban { uid: c.peers[1].client.uid.clone(), on: true })
+        run_for(mut c, mut bots, mut now, 50)
+        assert c.peers.len() == 1
+        // A good invitation does not bring back someone who was banned.
+        bots[1] = bot("b", 1002)
+        join(mut c, mut bots[1], "member", "good", "", now)?
+        run_for(mut c, mut bots, mut now, 50)
+        assert me(bots[1]) == 0
+    }
+}
+
+test "nobody gets in without an invitation, and new ones end the old" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Fixed } {
+        let c = new_core()?
+        let now: u64 = 1000000000
+        let bots = [bot("a", 1001), bot("b", 1002), bot("c", 1003), bot("d", 1004)]
+        join(mut c, mut bots[0], "a", "", "", now)?
+        join(mut c, mut bots[1], "b", "bad", "", now)?
+        join(mut c, mut bots[2], "c", "good", "", now)?
+        run_for(mut c, mut bots, mut now, 50)
+        assert me(bots[0]) == 0 && me(bots[1]) == 0 && me(bots[2]) != 0
+        c.saved.code = "newer"
+        join(mut c, mut bots[3], "d", "good", "", now)?
+        run_for(mut c, mut bots, mut now, 50)
+        assert me(bots[3]) == 0
+        // Someone who was here before needs no invitation; a stranger may come where guests are let in.
+        say(mut bots[2], .Bye { reason: "" })
+        run_for(mut c, mut bots, mut now, 50)
+        c.saved.server.guests = true
+        bots[2] = bot("c", 1003)
+        bots[0] = bot("a", 1001)
+        join(mut c, mut bots[2], "c", "", "", now)?
+        join(mut c, mut bots[0], "a", "", "", now)?
+        run_for(mut c, mut bots, mut now, 50)
+        assert c.peers.len() == 2 && c.peers[0].client.role == .Member && c.peers[1].client.role == .Guest
+        // A guest is told neither the code nor where people are.
+        for d in bots[0].heard { if d is .Welcome { code, clients, .. } { assert code.is_empty(); for p in clients { assert p.address.is_empty() } } }
+        say(mut bots[0], .MakeRoom { room: wire.Room { name: "mine" } })
+        run_for(mut c, mut bots, mut now, 50)
+        assert c.saved.channels.len() == 2
+    }
+}
+
+test "what was said is there for whoever comes later" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Fixed } {
+        let c = new_core()?
+        let now: u64 = 1000000000
+        let bots = [bot("a", 1001), bot("b", 1002)]
+        join(mut c, mut bots[1], "b", "good", "", now)?
+        run_for(mut c, mut bots, mut now, 50)
+        let b = c.peers[0].client.uid.clone()
+        say(mut bots[1], .Bye { reason: "" })
+        run_for(mut c, mut bots, mut now, 50)
+        join(mut c, mut bots[0], "a", "good", "", now)?
+        run_for(mut c, mut bots, mut now, 50)
+        say(mut bots[0], .Say { scope: .Channel, text: "to all" })
+        say(mut bots[0], .Say { scope: .Person { uid: b }, text: "to you" })
+        run_for(mut c, mut bots, mut now, 50)
+        bots[1] = bot("b", 1002)
+        join(mut c, mut bots[1], "b", "", "", now)?
+        run_for(mut c, mut bots, mut now, 50)
+        let got: Vec<(str, bool)> = []
+        for d in bots[1].heard { if d is .Past { lines, letters } { for l in lines { got.push((l.text.clone(), letters)) } } }
+        assert got == [("to all", false), ("to you", true)] && c.saved.letters.is_empty()
+    }
+}
+
+test "a channel for admins keeps others out, and the arrival channel stays" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Fixed } {
+        let c = new_core()?
+        let now: u64 = 1000000000
+        let k = key("abc123")
+        let bots = [bot("a", 1001), bot("b", 1002)]
+        join(mut c, mut bots[0], "a", "", k, now)?
+        join(mut c, mut bots[1], "b", "good", "", now)?
+        run_for(mut c, mut bots, mut now, 50)
+        say(mut bots[0], .MakeRoom { room: wire.Room { name: "Office", who: .Admin } })
+        run_for(mut c, mut bots, mut now, 50)
+        let id = c.saved.channels[2].id
+        say(mut bots[1], .Join { client: 0, channel: id })
+        say(mut bots[0], .Join { client: 0, channel: id })
+        say(mut bots[0], .DropRoom { id: 1 })
+        say(mut bots[0], .MoveRoom { id, before: 1 })
+        run_for(mut c, mut bots, mut now, 50)
+        assert c.peers[0].client.channel == id && c.peers[1].client.channel == 1
+        assert c.saved.channels.len() == 3 && c.saved.channels[0].id == id
+        say(mut bots[0], .DropRoom { id })
+        run_for(mut c, mut bots, mut now, 50)
+        assert c.peers[0].client.channel == 1 && c.saved.channels.len() == 2
+    }
+}
+
+test "a call makes a private channel that goes away afterwards" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Fixed } {
+        let c = new_core()?
+        let now: u64 = 1000000000
+        let bots = [bot("a", 1001), bot("b", 1002)]
+        for i in 0..2u64 { join(mut c, mut bots[i], "p$i", "good", "", now)? }
+        run_for(mut c, mut bots, mut now, 50)
+        let (a, b) = (me(bots[0]), me(bots[1]))
+        say(mut bots[0], .Call { client: b })
+        run_for(mut c, mut bots, mut now, 50)
+        say(mut bots[1], .Answer { client: a, yes: true })
+        run_for(mut c, mut bots, mut now, 50)
+        assert c.saved.channels.len() == 3 && c.peers[0].client.channel == c.peers[1].client.channel && c.peers[0].client.channel != 1
+        say(mut bots[0], .Join { client: 0, channel: 1 })
+        say(mut bots[1], .Join { client: 0, channel: 1 })
+        run_for(mut c, mut bots, mut now, 50)
+        assert c.saved.channels.len() == 2
+    }
+}
+
+test "files go up and come down, and stay in their channel's folder" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Fixed } {
+        let c = new_core()?
+        assert c.place(1, "../../server.json").is_none() && c.place(1, "a/./b").is_none() && c.place(99, "a").is_none()
+        let now: u64 = 1000000000
+        let bots = [bot("a", 1001)]
+        join(mut c, mut bots[0], "p", "good", "", now)?
+        run_for(mut c, mut bots, mut now, 50)
+        let bytes: Vec<u8> = Vec.filled(100000, 7u8)
+        say(mut bots[0], .Store { job: 1, channel: 1, path: "/x.bin", size: 100000 })
+        say(mut bots[0], .Piece { job: 1, bytes: bytes.clone(), last: true })
+        run_for(mut c, mut bots, mut now, 300)
+        say(mut bots[0], .Fetch { job: 2, channel: 1, path: "/x.bin" })
+        run_for(mut c, mut bots, mut now, 500)
+        let got: u64 = 0
+        let done = false
+        for d in bots[0].heard { if d is .Piece { bytes, last, .. } { got += bytes.len(); done = last } }
+        assert got == 100000 && done
+    }
+}
+
+test "what is saved comes back" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/data")?
+        let c = new_core()?
+        c.saved.said.push(Kept { channel: 1, line: wire.Past { uid: "u", nick: "n", text: "[é]", at: 5 } })
+        c.keep(0)
+        let back = load("/data", "")
+        assert back is .Some(s) && s.said.len() == 1 && s.said[0].line.text == "[é]" && s.channels == c.saved.channels && s.code == "good"
+    }
+}

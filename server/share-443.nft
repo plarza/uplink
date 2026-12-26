@@ -1,0 +1,8 @@
+# Lets Uplink and a web server share UDP port 443. HTTP/3 packets always start with a byte of 64 or more, and Uplink's
+# with 1 to 4, so the kernel can tell them apart. It looks at the first packet of a conversation and sends the rest after.
+table inet uplink {
+	chain prerouting {
+		type nat hook prerouting priority dstnat; policy accept;
+		fib daddr type local udp dport 443 @th,64,8 1-4 redirect to :9987
+	}
+}

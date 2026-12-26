@@ -1,0 +1,151 @@
+/// The handshake: Noise_XX_25519_AESGCM_SHA256. Both sides prove a long-term key, and each connection gets fresh ones.
+namespace wire
+
+pub struct Bad { pub why: str }
+
+priv const PROTOCOL: [u8; 32] = b"Noise_XX_25519_AESGCM_SHA256\x00\x00\x00\x00"
+priv const PROLOGUE: str = "uplink 1"
+
+/// A long-term or one-connection X25519 key pair.
+@derive(Copy)
+pub struct Keys { pub secret: [u8; 32], pub public: [u8; 32] }
+
+pub fn Keys.from_secret(secret: [u8; 32]) -> Keys { Keys { secret, public: std.crypto.x25519_public(secret) } }
+
+pub fn Keys.make() -> Keys needs { std.sys.Random } fails { Bad } {
+    let raw = std.sys.Random.bytes(32) catch { _ => fail Bad { why: "the system has no randomness" } }
+    Keys.from_secret(key32(raw))
+}
+
+pub fn key32(b: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..std.num.min(b.len(), 32) { out[i] = b[i] }
+    out
+}
+
+/// A key as people see it: 64 hex figures.
+pub fn hex(b: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(b.len() * 2)
+    for x in b { out.push_hex(x.to_u64(), 2, .Lower) }
+    out.to_str() ?? ""
+}
+pub fn unhex32(s: str) -> [u8; 32] fails { Bad } {
+    let out = std.bytes.Bytes.new()
+    let n = out.push_hex_decoded(s) catch { _ => fail Bad { why: "not a key" } }
+    if n != 32 { fail Bad { why: "not a key" } }
+    key32(out)
+}
+/// A person's short, stable name on every server, from their public key.
+pub fn uid(public: [u8; 32]) -> str { hex(std.crypto.sha256(public)[0..16]) }
+
+/// One side's view of a handshake in progress.
+pub struct Shake {
+    initiator: bool
+    me: Keys
+    eph: Keys
+    their_eph: [u8; 32]
+    pub their_static: [u8; 32]
+    chain: [u8; 32]
+    hash: [u8; 32]
+    key: [u8; 32]
+    counter: u64
+    keyed: bool
+}
+
+/// Keys for the two directions once a handshake is done.
+pub struct Split { pub send: [u8; 32], pub recv: [u8; 32] }
+
+pub fn Shake.start(me: Keys, eph: Keys, initiator: bool) -> Shake {
+    let s = Shake { initiator, me, eph, their_eph: [0; 32], their_static: [0; 32], chain: PROTOCOL, hash: PROTOCOL, key: [0; 32], counter: 0, keyed: false }
+    s.mix_hash(PROLOGUE)
+    s
+}
+
+priv fn Shake.mix_hash(mut s: Shake, data: [u8]) {
+    let h = std.crypto.Sha256.new()
+    h.update(s.hash)
+    h.update(data)
+    s.hash = h.finish()
+}
+priv fn two(chain: [u8; 32], ikm: [u8]) -> ([u8; 32], [u8; 32]) fails { Bad } {
+    let prk = std.crypto.hkdf_sha256_extract(chain, ikm)
+    let okm = std.crypto.hkdf_sha256_expand(prk, "", 64) catch { _ => fail Bad { why: "cannot derive keys" } }
+    (key32(okm.view_of()[0..32]), key32(okm.view_of()[32..64]))
+}
+priv fn Shake.mix_dh(mut s: Shake, secret: [u8; 32], public: [u8; 32]) fails { Bad } {
+    let shared = std.crypto.x25519_shared(secret, public) catch { _ => fail Bad { why: "weak key" } }
+    let (c, k) = two(s.chain, shared)?
+    s.chain = c
+    s.key = k
+    s.counter = 0
+    s.keyed = true
+}
+priv fn nonce_be(n: u64) -> [u8; 12] {
+    let out: [u8; 12] = [0; 12]
+    for i in 0..8u64 { out[4 + i] = (n >> (56 - i * 8)).to_u8() }
+    out
+}
+priv fn Shake.seal(mut s: Shake, plain: [u8], mut out: std.bytes.Bytes) fails { Bad } {
+    let from = out.len()
+    if s.keyed {
+        std.crypto.aes_gcm_seal(s.key, nonce_be(s.counter), s.hash, plain, mut out) catch { _ => fail Bad { why: "cannot encrypt" } }
+        s.counter += 1
+    } else { out.push_bytes(plain) }
+    s.mix_hash(out.view_range(from, out.len()))
+}
+priv fn Shake.open(mut s: Shake, sealed: [u8]) -> std.bytes.Bytes fails { Bad } {
+    let out = std.bytes.Bytes.new()
+    if s.keyed {
+        std.crypto.aes_gcm_open(s.key, nonce_be(s.counter), s.hash, sealed, mut out) catch { _ => fail Bad { why: "the handshake was tampered with" } }
+        s.counter += 1
+    } else { out.push_bytes(sealed) }
+    s.mix_hash(sealed)
+    out
+}
+
+/// First message, from the app: its fresh key.
+pub fn Shake.write1(mut s: Shake, mut out: std.bytes.Bytes) fails { Bad } {
+    s.mix_hash(s.eph.public)
+    out.push_bytes(s.eph.public)
+    s.seal("", mut out)?
+}
+pub fn Shake.read1(mut s: Shake, m: [u8]) fails { Bad } {
+    if m.len() < 32 { fail Bad { why: "short handshake" } }
+    s.their_eph = key32(m[0..32])
+    s.mix_hash(s.their_eph)
+    let _ = s.open("")?
+}
+/// Second message, from the server: its fresh key, its long-term key and `payload`.
+pub fn Shake.write2(mut s: Shake, payload: [u8], mut out: std.bytes.Bytes) fails { Bad } {
+    s.mix_hash(s.eph.public)
+    out.push_bytes(s.eph.public)
+    s.mix_dh(s.eph.secret, s.their_eph)?
+    s.seal(s.me.public, mut out)?
+    s.mix_dh(s.me.secret, s.their_eph)?
+    s.seal(payload, mut out)?
+}
+pub fn Shake.read2(mut s: Shake, m: [u8]) -> std.bytes.Bytes fails { Bad } {
+    if m.len() < 96 { fail Bad { why: "short handshake" } }
+    s.their_eph = key32(m[0..32])
+    s.mix_hash(s.their_eph)
+    s.mix_dh(s.eph.secret, s.their_eph)?
+    s.their_static = key32(s.open(m[32..80])?)
+    s.mix_dh(s.eph.secret, s.their_static)?
+    s.open(m[80..])?
+}
+/// Third message, from the app: its long-term key and `payload`.
+pub fn Shake.write3(mut s: Shake, payload: [u8], mut out: std.bytes.Bytes) fails { Bad } {
+    s.seal(s.me.public, mut out)?
+    s.mix_dh(s.me.secret, s.their_eph)?
+    s.seal(payload, mut out)?
+}
+pub fn Shake.read3(mut s: Shake, m: [u8]) -> std.bytes.Bytes fails { Bad } {
+    if m.len() < 64 { fail Bad { why: "short handshake" } }
+    s.their_static = key32(s.open(m[0..48])?)
+    s.mix_dh(s.eph.secret, s.their_static)?
+    s.open(m[48..])?
+}
+pub fn Shake.split(s: Shake) -> Split fails { Bad } {
+    let (a, b) = two(s.chain, "")?
+    if s.initiator { Split { send: a, recv: b } } else { Split { send: b, recv: a } }
+}

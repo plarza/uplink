@@ -1,0 +1,210 @@
+/// `uplinkd`: runs the server, or makes an invitation to it.
+namespace uplinkd
+
+priv const HELP: str = "uplinkd: an Uplink server
+
+  uplinkd [run]            run the server
+  uplinkd invite           make a link that lets someone join
+  uplinkd invite --admin   the same, and makes them an admin (good once)
+
+  --dir DIR                where everything is kept (default: UPLINK_DIR, else ./uplink-data)
+  --port N                 UDP port (default 9987)
+  --name NAME              name of a new server
+  --address HOST[:PORT]    how people reach this server, when it cannot be found by itself
+  --no-router              do not ask the router to open the port
+"
+
+priv struct Args { verb: str = "run", dir: str = "", port: u16 = 9987, name: str = "", address: str = "", router: bool = true, admin: bool = false, bad: str = "" }
+
+priv fn read_args() -> Args needs { std.sys.Env } {
+    let a = Args { dir: std.sys.Env.var("UPLINK_DIR") ?? "uplink-data" }
+    let raw = std.os.args()
+    let i: u64 = 0
+    while i < raw.len() {
+        let w = raw[i].clone()
+        let next = raw.get_cloned(i + 1) ?? ""
+        match w {
+            "run" | "invite" | "help" => a.verb = w
+            "--help" | "-h" => a.verb = "help"
+            "--admin" => a.admin = true
+            "--no-router" => a.router = false
+            "--dir" => { a.dir = next; i += 1 }
+            "--name" => { a.name = next; i += 1 }
+            "--address" => { a.address = next; i += 1 }
+            "--port" => { a.port = (std.num.parse_u64(next) ?? 0).to_u16(); if a.port == 0 { a.bad = "--port needs a number from 1 to 65535" }; i += 1 }
+            _ => a.bad = "unknown argument: $w"
+        }
+        i += 1
+    }
+    a
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let a = read_args()
+        if !a.bad.is_empty() { std.sys.Stdio.eprintln("uplinkd: ${a.bad}"); return 2 }
+        let done: Option<str> = match a.verb { "help" => { let _ = try std.sys.Stdio.write_out(HELP); .None }, "invite" => invite(a), _ => run(a) }
+        if done is .Some(why) { std.sys.Stdio.eprintln("uplinkd: $why"); return 1 }
+        0
+    }
+}
+
+priv fn random_hex(n: u64) -> str needs { std.sys.Random } { let raw = std.sys.Random.bytes(n) catch { _ => return "" }; wire.hex(raw) }
+
+/// The link people open to join. It carries the server's key, so nobody in between can pretend to be it.
+priv fn link(s: Saved, address: str, lan: str, port: u16, token: str) -> str {
+    let key = wire.unhex32(s.secret) catch { _ => return "" }
+    let host = if !s.address.is_empty() { s.address.clone() } else if !address.is_empty() { "$address:$port" } else { "$lan:$port" }
+    let out = "uplink://$host?key=${wire.hex(wire.Keys.from_secret(key).public)}&code=${s.code}"
+    if !lan.is_empty() { out.push("&lan=$lan:$port") }
+    if !token.is_empty() { out.push("&token=$token") }
+    out
+}
+
+priv fn dash(x: str) -> str { if x.is_empty() { "-" } else { x.clone() } }
+priv fn undash(x: str) -> str { if x == "-" { "" } else { x.clone() } }
+
+/// A key that makes one person an admin: a file the server looks for.
+priv fn make_key(dir: str) -> str needs { std.sys.Fs, std.sys.Random } {
+    let token = random_hex(20)
+    let made = try { std.sys.Fs.make_dir_all("$dir/keys")?; std.sys.Fs.write("$dir/keys/$token", [])?; true } catch { _ => false }
+    if made { token } else { "" }
+}
+
+priv fn invite(a: Args) -> Option<str> needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net } {
+    let .Some(s) = load(a.dir, "") else { return .Some("no server in ${a.dir}; start it once first") }
+    if s.code.is_empty() { return .Some("restart the server first; it was made by an older version") }
+    let at = std.sys.Fs.read_text("${a.dir}/address") catch { _ => "" }
+    let parts: Vec<str> = at.trim().split(" ")
+    let token = ""
+    if a.admin { token = make_key(a.dir); if token.is_empty() { return .Some("cannot write in ${a.dir}") } }
+    let port: u16 = if parts.len() > 2 { (std.num.parse_u64(parts[2]) ?? 9987).to_u16() } else { a.port }
+    let text = link(s, if parts.len() > 0 { undash(parts[0]) } else { "" }, if parts.len() > 1 { undash(parts[1]) } else { "" }, port, token)
+    let _ = try std.sys.Stdio.write_out("$text\n")
+    .None
+}
+
+priv fn open_socket(family: std.sys.IpFamily, port: u16) -> std.os.Fd needs { std.sys.Net, std.os.Libc } fails { std.sys.IoError } {
+    let fd = std.sys.Net.socket(family, .Datagram)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    // IPv6 only on the IPv6 socket, so both can have the same port.
+    if family is .V6 { let _ = try std.os.set_option(fd, 41, if std.os.target() is .Linux { 26 } else { 27 }, 1) }
+    // Room for a whole picture at once: SO_RCVBUF and SO_SNDBUF.
+    let _ = try std.os.set_option(fd, std.os.SOL_SOCKET, if std.os.target() is .Linux { 8 } else { 0x1002 }, 4194304)
+    let _ = try std.os.set_option(fd, std.os.SOL_SOCKET, if std.os.target() is .Linux { 7 } else { 0x1001 }, 4194304)
+    std.sys.Net.bind(fd, match family { .V4 => std.sys.SocketAddr.unspecified(port), .V6 => std.sys.SocketAddr.unspecified_v6(port) })?
+    std.sys.Net.set_nonblocking(fd, true)?
+    fd
+}
+
+priv fn run(a: Args) -> Option<str> needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Signals, std.sys.Dns, std.sys.Env, std.tasks.Tasks, std.os.Libc } {
+    let made = try { std.sys.Fs.make_dir_all("${a.dir}/keys")?; true } catch { _ => false }
+    if !made { return .Some("cannot make ${a.dir}") }
+    let first = false
+    let saved = if load(a.dir, random_hex(16)) is .Some(s) { s } else {
+        if std.sys.Fs.exists("${a.dir}/server.json") ?? false { return .Some("cannot start with a damaged server.json") }
+        first = true
+        let secret = random_hex(32)
+        if secret.is_empty() { return .Some("the system has no randomness") }
+        let host = std.sys.Env.var("HOSTNAME") ?? ""
+        fresh(secret, random_hex(16), if !a.name.is_empty() { a.name } else if host.is_empty() { "Uplink" } else { host }, (std.sys.Clock.wall().ns / 1000000000).to_u64())
+    }
+    if !a.address.is_empty() { saved.address = if a.address.contains(":") { a.address.clone() } else { "${a.address}:${a.port}" } }
+    saved.server.version = "0.2.0"
+    saved.server.platform = if std.os.target() is .Linux { "Linux" } else { "macOS" }
+    saved.server.started = (std.sys.Clock.wall().ns / 1000000000).to_u64()
+    let core = Core.new(a.dir, move saved) catch { wire.Bad { why } => return .Some(why) }
+    core.keep(0)
+    let fd4 = open_socket(.V4, a.port) catch { _ => return .Some("UDP port ${a.port} is taken") }
+    defer std.sys.Net.close_quiet(move fd4)
+    // A machine without IPv6 does without.
+    let fd6 = open_socket(.V6, a.port) catch { _ => std.sys.Net.socket(.V4, .Datagram) catch { _ => return .Some("no sockets") } }
+    defer std.sys.Net.close_quiet(move fd6)
+    std.sys.Stdio.eprintln("uplinkd: '${core.saved.server.name}' is listening on UDP port ${a.port}")
+    let token = ""
+    if first { token = make_key(a.dir) }
+    let shown = core.saved.clone()
+    // Before any other thread is there: one that does not know of this would be ended by the signal, and all with it.
+    let stop = std.sys.Signals.open([.Term, .Int]) catch { _ => return .Some("no signals") }
+    defer { let _ = try std.sys.Signals.close(move stop) }
+    let quit = std.sync.Channel.new<bool>(1)
+    let why: Option<str> = .None
+    scope {
+        let watch = fork { mapper(a, shown, token, quit) }
+        why = serve(mut core, stop, fd4, fd6)
+        std.sync.Channel.close(quit)
+        watch.join_ok()
+    }
+    std.sync.Channel.release(move quit)
+    why
+}
+
+/// Keeps the router's port open and the address known, and prints the first invitation.
+priv fn mapper(a: Args, s: Saved, token: str, quit: std.sync.Channel<bool>) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Dns, std.sys.Stdio } {
+    let told = false
+    while !quit.is_closed() {
+        let f = if a.router { router.look(a.port) } else { router.Found { lan: if router.lan() is .Some(l) { l.text() } else { "" }, public: "", mapped: false } }
+        let _ = try std.sys.Fs.write("${a.dir}/address", std.bytes.of_str("${dash(f.public)} ${dash(f.lan)} ${a.port}\n"))
+        if !told {
+            told = true
+            if a.router && !f.mapped && s.address.is_empty() { std.sys.Stdio.eprintln("uplinkd: the router did not open the port by itself; forward UDP ${a.port} to ${f.lan} for people outside your network") }
+            if !token.is_empty() { std.sys.Stdio.eprintln("\n  Open this on your Mac to join as an admin. It works once:\n\n  ${link(s, f.public, f.lan, a.port, token)}\n\n  For your friends: uplinkd invite\n") }
+        }
+        let _ = quit.recv_timeout(1800000000000)
+    }
+}
+
+priv fn serve(mut core: Core, stop: std.sys.SignalWatcher, fd4: std.os.Fd, fd6: std.os.Fd) -> Option<str> needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Signals } {
+    let poll = std.sys.Poll.open() catch { _ => return .Some("no poller") }
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    let read = std.sys.Interest.of(.Readable)
+    let _ = try std.sys.Poll.register_fd(mut poll, fd4.borrow(), std.sys.Token { raw: 4 }, read)
+    let _ = try std.sys.Poll.register_fd(mut poll, fd6.borrow(), std.sys.Token { raw: 6 }, read)
+    if std.sys.Signals.poll_fd(stop) is .Some(s) { let _ = try std.sys.Poll.register_fd(mut poll, s, std.sys.Token { raw: 1 }, read) }
+    let events: Vec<std.sys.PollEvent> = []
+    let got = std.bytes.Bytes.with_capacity(65536)
+    let wait: u64 = 0
+    loop {
+        events.clear()
+        let _ = try std.sys.Poll.wait(mut poll, mut events, .Some(wait))
+        let stopped = false
+        // Only so many at a time, so that everything else has its turn; what is left wakes the next look.
+        for e in events {
+            if e.token.raw == 1 { stopped = (std.sys.Signals.try_recv(stop) catch { _ => .None }).is_some(); continue }
+            for _ in 0..1024u64 {
+                let more = if e.token.raw == 4 { hear(mut core, fd4, mut got) } else { hear(mut core, fd6, mut got) }
+                if !more { break }
+                if core.out.len() > 64 { post(mut core, fd4, fd6) }
+            }
+        }
+        if stopped {
+            core.close(std.sys.Clock.now())
+            post(mut core, fd4, fd6)
+            // Until everyone has heard it, or a quarter of a second has gone.
+            for _ in 0..32u64 {
+                if core.quiet() { break }
+                std.sys.Clock.sleep(std.time.millis(8))
+                for _ in 0..64u64 { let a = hear(mut core, fd4, mut got); let b = hear(mut core, fd6, mut got); if !a && !b { break } }
+                let _ = core.tick(std.sys.Clock.now())
+                post(mut core, fd4, fd6)
+            }
+            return .None
+        }
+        wait = core.tick(std.sys.Clock.now())
+        post(mut core, fd4, fd6)
+    }
+}
+
+/// Takes in one datagram, if there is one.
+priv fn hear(mut core: Core, fd: std.os.Fd, mut got: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs } {
+    got.clear()
+    let from = std.sys.Net.recv_from(fd, mut got, 2048) catch { _ => return false }
+    core.take(from.addr, got, std.sys.Clock.now())
+    true
+}
+
+priv fn post(mut core: Core, fd4: std.os.Fd, fd6: std.os.Fd) needs { std.sys.Net } {
+    // A datagram the system has no room for is lost, as on any network; what matters is sent again.
+    for p in core.out { if p.to is .V4 { .. } { let _ = try std.sys.Net.send_to(fd4, p.to, p.data) } else { let _ = try std.sys.Net.send_to(fd6, p.to, p.data) } }
+    core.out.clear()
+}

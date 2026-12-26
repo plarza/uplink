@@ -1,0 +1,144 @@
+/// Opens the port on a home router (NAT-PMP, then UPnP) and finds the address the outside sees.
+namespace uplinkd.router
+
+priv const MS: u64 = 1000000
+
+/// The router's address, from Linux's own table.
+priv fn gateway() -> Option<std.sys.Ipv4Addr> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/net/route") catch { _ => return .None }
+    for line in text.lines() {
+        let cols: Vec<str> = []
+        for w in line.split("\t") { cols.push(w.trim()) }
+        if cols.len() < 4 || cols[1] != "00000000" { continue }
+        let raw = std.bytes.Bytes.new()
+        let n = raw.push_hex_decoded(cols[2]) catch { _ => continue }
+        if n != 4 { continue }
+        return .Some(std.sys.Ipv4Addr.from_octets([raw.byte(3), raw.byte(2), raw.byte(1), raw.byte(0)]))
+    }
+    .None
+}
+
+/// Sends `ask` and waits up to `wait` for an answer that `fits`.
+priv fn exchange(to: std.sys.SocketAddr, ask: [u8], tries: u64, wait: u64, fits: [u8] -> bool) -> Option<std.bytes.Bytes> needs { std.sys.Net, std.sys.Clock } {
+    let fd = std.sys.Net.socket(.V4, .Datagram) catch { _ => return .None }
+    defer std.sys.Net.close_quiet(move fd)
+    let _ = try std.sys.Net.bind(fd, std.sys.SocketAddr.unspecified(0))
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    for _ in 0..tries {
+        let _ = try std.sys.Net.send_to(fd, to, ask)
+        let until = std.sys.Clock.now() + wait
+        while std.sys.Clock.now() < until {
+            let got = std.bytes.Bytes.new()
+            let ok = try { let _ = std.sys.Net.recv_from(fd, mut got, 2048)?; true } catch { _ => false }
+            if ok && fits(got) { return .Some(got) }
+            std.sys.Clock.sleep(std.time.millis(20))
+        }
+    }
+    .None
+}
+
+/// NAT-PMP: asks the router to send `port` here for two hours. Returns the public address.
+priv fn natpmp(port: u16) -> Option<std.sys.Ipv4Addr> needs { std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    let .Some(gw) = gateway() else { return .None }
+    let at = std.sys.SocketAddr.v4(gw, 5351)
+    let ask = std.bytes.Bytes.new()
+    ask.push_byte(0); ask.push_byte(1); ask.push_u16_be(0)
+    ask.push_u16_be(port); ask.push_u16_be(port); ask.push_u32_be(7200)
+    let .Some(r) = exchange(at, ask, 3, 250 * MS, { d => d.len() >= 16 && d[1] == 129 }) else { return .None }
+    if std.bytes.load_u16_be(r, 2) != 0 || std.bytes.load_u16_be(r, 10) != port { return .None }
+    let .Some(a) = exchange(at, [0u8, 0], 3, 250 * MS, { d => d.len() >= 12 && d[1] == 128 }) else { return .None }
+    .Some(std.sys.Ipv4Addr.from_octets([a.byte(8), a.byte(9), a.byte(10), a.byte(11)]))
+}
+
+priv fn between(s: str, a: str, b: str) -> Option<str> {
+    let i = s.find(a) catch { _ => return .None }
+    let from = i + a.len()
+    let j = s.find_from(b, from) catch { _ => return .None }
+    .Some(s[from..j].clone())
+}
+priv fn http(addr: std.sys.SocketAddr, ask: str) -> Option<str> needs { std.sys.Net } {
+    let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 3, nsec: 0 })) catch { _ => return .None }
+    defer std.sys.Net.close_quiet(move fd)
+    let _ = try std.sys.Net.send(fd, ask)
+    let got = std.bytes.Bytes.new()
+    while got.len() < 262144 {
+        let n = std.sys.Net.recv_upto(fd, mut got, 65536) catch { _ => 0 }
+        if n == 0 { break }
+    }
+    .Some(std.text.from_utf8_lossy(got))
+}
+priv fn soap(addr: std.sys.SocketAddr, host: str, path: str, kind: str, action: str, inside: str) -> Option<str> needs { std.sys.Net } {
+    let body = "<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:$action xmlns:u=\"$kind\">$inside</u:$action></s:Body></s:Envelope>"
+    http(addr, "POST $path HTTP/1.0\r\nHost: $host\r\nContent-Type: text/xml; charset=\"utf-8\"\r\nSOAPAction: \"$kind#$action\"\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")
+}
+
+/// UPnP: finds the router by multicast and asks it the same. Returns the public address.
+priv fn upnp(port: u16, lan: std.sys.Ipv4Addr) -> Option<std.sys.Ipv4Addr> needs { std.sys.Net, std.sys.Clock } {
+    let ask = "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n"
+    let to = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([239, 255, 255, 250]), 1900)
+    let .Some(r) = exchange(to, ask, 2, 1500 * MS, { d => std.text.from_utf8_lossy(d).lower().contains("location:") }) else { return .None }
+    let place = ""
+    for line in std.text.from_utf8_lossy(r).lines() { if line.lower().starts_with("location:") { place = line[9..].trim() } }
+    let .Some(rest) = between("$place|", "http://", "|") else { return .None }
+    let slash = rest.find("/") catch { _ => rest.len() }
+    let host = rest[0..slash]
+    let addr = std.sys.SocketAddr.parse(if host.contains(":") { host.clone() } else { "$host:80" }) catch { _ => return .None }
+    let .Some(page) = http(addr, "GET ${if slash < rest.len() { rest[slash..] } else { "/" }} HTTP/1.0\r\nHost: $host\r\nConnection: close\r\n\r\n") else { return .None }
+    for kind in ["urn:schemas-upnp-org:service:WANIPConnection:1", "urn:schemas-upnp-org:service:WANIPConnection:2", "urn:schemas-upnp-org:service:WANPPPConnection:1"] {
+        let at = page.find(kind) catch { _ => continue }
+        let .Some(path) = between(page[at..], "<controlURL>", "</controlURL>") else { continue }
+        let path = if path.starts_with("/") { path } else { "/$path" }
+        for lease in ["7200", "0"] {
+            let inside = "<NewRemoteHost></NewRemoteHost><NewExternalPort>$port</NewExternalPort><NewProtocol>UDP</NewProtocol><NewInternalPort>$port</NewInternalPort><NewInternalClient>${lan.text()}</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>Uplink</NewPortMappingDescription><NewLeaseDuration>$lease</NewLeaseDuration>"
+            let .Some(a) = soap(addr, host, path, kind, "AddPortMapping", inside) else { continue }
+            if !a.contains("AddPortMappingResponse") { continue }
+            let .Some(b) = soap(addr, host, path, kind, "GetExternalIPAddress", "") else { return .None }
+            let .Some(ip) = between(b, "<NewExternalIPAddress>", "</NewExternalIPAddress>") else { return .None }
+            return (try std.sys.Ipv4Addr.parse(ip.trim())).ok()
+        }
+    }
+    .None
+}
+
+/// The address the internet sees, asked of a public STUN server.
+priv fn seen() -> Option<std.sys.Ipv4Addr> needs { std.sys.Net, std.sys.Clock, std.sys.Dns } {
+    let hosts = std.sys.Dns.resolve("stun.cloudflare.com") catch { _ => return .None }
+    for h in hosts {
+        let ip = std.sys.Ipv4Addr.parse(h) catch { _ => continue }
+        let ask = std.bytes.Bytes.new()
+        ask.push_u16_be(1); ask.push_u16_be(0); ask.push_u32_be(0x2112a442); ask.push_str("uplinkuplink")
+        let .Some(r) = exchange(std.sys.SocketAddr.v4(ip, 3478), ask, 2, 1000 * MS, { d => d.len() >= 20 && std.bytes.load_u16_be(d, 0) == 0x0101 }) else { continue }
+        let at: u64 = 20
+        while at + 4 <= r.len() {
+            let kind = std.bytes.load_u16_be(r, at)
+            let n = std.bytes.load_u16_be(r, at + 2).to_u64()
+            if kind == 0x0020 && n >= 8 && at + 12 <= r.len() { return .Some(std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(r, at + 8) ^ 0x2112a442)) }
+            at += 4 + (n + 3) / 4 * 4
+        }
+    }
+    .None
+}
+
+pub struct Found { pub lan: str, pub public: str, pub mapped: bool }
+
+/// This machine's own address on the home network.
+pub fn lan() -> Option<std.sys.Ipv4Addr> needs { std.sys.Net, std.sys.Fs } {
+    let near = gateway()
+    let first: Option<std.sys.Ipv4Addr> = .None
+    let all = std.sys.Net.local_addrs() catch { _ => return .None }
+    for a in all {
+        let o = a.octets()
+        if o[0] == 127 || o[0] == 169 { continue }
+        if near is .Some(g) { let k = g.octets(); if k[0] == o[0] && k[1] == o[1] && k[2] == o[2] { return .Some(a) } }
+        if first.is_none() && (o[0] == 10 || o[0] == 192 || o[0] == 172) { first = .Some(a) }
+    }
+    first
+}
+pub fn look(port: u16) -> Found needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Dns } {
+    let here = lan()
+    let mapped = natpmp(port)
+    if mapped.is_none() { if here is .Some(a) { mapped = upnp(port, a) } }
+    let out = seen()
+    let public = if out is .Some(a) { a.text() } else if mapped is .Some(a) { a.text() } else { "" }
+    Found { lan: if here is .Some(a) { a.text() } else { "" }, public, mapped: mapped.is_some() }
+}

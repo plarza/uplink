@@ -1,0 +1,74 @@
+/// Uplink: starts the threads and gives macOS the main one.
+namespace uplink
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, net.Sock, std.tasks.PoolTasks, std.Unsafe, mac.Sys, mac.Kit, mac.Low, stage.Notes, video.Cap, video.Free, photo.Img, audio.Core, voice.Opus, net.Wake.Live, trial.Exit } {
+        let args = std.os.args()
+        if args.len() > 0 && args[0] == "--version" { std.sys.Stdio.eprintln("Uplink $VERSION"); return 0 }
+        if args.len() > 0 && args[0].starts_with("--") && args[0] != "--shoot" { std.sys.Stdio.eprintln("uplink: unknown argument: ${args[0]}"); return 2 }
+        let pool = mac.Sys.pool_push()
+        try {
+            if args.len() > 2 && args[0] == "--shoot" { shoot(args[1], args[2], 720.0, 820.0)? } else { start(if args.len() > 0 && args[0].starts_with("uplink://") { args[0].clone() } else { "" })? }
+            mac.Sys.pool_pop(pool)
+            0
+        } catch { wire.Bad { why } => { std.sys.Stdio.eprintln("uplink: $why"); 1 } }
+    }
+}
+
+priv fn start(open: str) needs { std.tasks.Tasks, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, net.Sock, std.Unsafe, mac.Sys, mac.Kit, mac.Low, stage.Notes, video.Cap, video.Free, photo.Img, audio.Core, voice.Opus, net.Wake, trial.Exit } fails { wire.Bad } {
+    let events = std.sync.Channel.new<stage.Ev>(0)
+    let jobs = std.sync.Channel.new<stage.Do>(0)
+    let nets = std.sync.Channel.new<net.Order>(0)
+    let looks = std.sync.Channel.new<net.Order>(0)
+    let audios = std.sync.Channel.new<audio.Order>(0)
+    let videos = std.sync.Channel.new<video.Order>(0)
+    let (frame, audio_bell, video_bell) = (mac.Low.semaphore(0), mac.Low.semaphore(0), mac.Low.semaphore(0))
+    let near = if mac.Sys.resources(mac.Sys.bundle(mac.Sys.c_bundle())) is .Some(r) { mac.read_text(r) } else { "client/res" }
+    let res = std.sys.Env.var("UPLINK_RES") ?? near
+    let sounds = "$res/sounds.z"
+    let home = home_dir()
+    let first = open.clone()
+    let user = std.sys.Env.var("USER") ?? "UplinkUser"
+    let script = std.sys.Env.var("UPLINK_SCRIPT") ?? ""
+    // A test that is hidden has no windows at all; a ghost has real ones that are never shown.
+    let ghost = std.sys.Env.var("UPLINK_GHOST").is_some() && !script.is_empty()
+    let hidden = !script.is_empty() && !ghost
+    let fake = hidden || ghost
+    // The one real device a test may open: the speakers, with nothing to play.
+    let speakers = std.sys.Env.var("UPLINK_SPEAKERS").is_some()
+    stage.run(events, jobs, frame, hidden, ghost)
+    video.connect(videos, audios, video_bell, audio_bell)
+    let bells = std.sync.Channel.new<net.Bell>(0)
+    let (mic, ears) = (std.sync.Shared.new(audio.Ring.new()), std.sync.Shared.new(audio.Ring.new()))
+    scope {
+        let t0 = fork { let l = net.Lines { orders: receiver(nets), audio: audios.sink(), video: videos.sink(), audio_bell, video_bell }; let b = bells.sink(); net.run(l, b); std.sync.Sink.release(move b); l.close() }
+        let t1 = fork { let (o, n, b) = (receiver(looks), nets.sink(), bell(bells)); net.lookup(o, n, b); std.sync.Receiver.release(move o); std.sync.Sink.release(move n); net.drop_bell(move b) }
+        let t2 = fork { let l = audio.Lines { orders: receiver(audios), net: nets.sink(), bell: audio_bell, waker: bell(bells) }; let (m, e) = (mic.share(), ears.share()); audio.run(l, m, e, sounds, fake && !speakers); std.sync.Shared.release(move m); std.sync.Shared.release(move e); l.close() }
+        let t3 = fork { let l = video.Lines { orders: receiver(videos), net: nets.sink(), bell: video_bell, waker: bell(bells) }; video.run(l, fake); l.close() }
+        let t5 = fork { if fake && !speakers { let (m, e) = (mic.share(), ears.share()); audio.pretend(m, e, audio_bell); std.sync.Shared.release(move m); std.sync.Shared.release(move e) } }
+        let t4 = fork { let l = Lines { events: receiver(events), desk: stage.Desk { jobs: jobs.sink(), frame, hidden }, net: nets.sink(), look: looks.sink(), audio: audios.sink(), audio_bell, video: videos.sink(), video_bell, waker: bell(bells), res: res.clone(), home: home.clone(), open: first.clone(), user: user.clone() }; ui(l); l.close() }
+        let t6 = fork { if ghost { trial.run(script) } }
+        if hidden { trial.run(script) } else { mac.Kit.run(mac.Kit.app(mac.Kit.c_app())) }
+        // macOS ends the program from inside the line above; what follows is for the day it does not.
+        t4.join_ok()
+        if hidden { trial.Exit.now(0) }
+        t5.join_ok()
+        t6.join_ok()
+        t3.join_ok()
+        t2.join_ok()
+        t1.join_ok()
+        t0.join_ok()
+    }
+    std.sync.Channel.close_drain(move bells) { move b => net.drop_bell(move b) }
+    std.sync.Shared.release(move mic)
+    std.sync.Shared.release(move ears)
+    std.sync.Channel.release(move events)
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move nets)
+    std.sync.Channel.release(move looks)
+    std.sync.Channel.release(move audios)
+    std.sync.Channel.release(move videos)
+}
+priv fn receiver<T: std.Portable>(c: std.sync.Channel<T>) -> std.sync.Receiver<T> { std.sync.Channel.with_receiver<T, std.sync.Receiver<T>>(c, { r => r.share() }) }
+/// The network thread makes these first thing.
+priv fn bell(c: std.sync.Channel<net.Bell>) -> net.Bell { loop { if (try c.recv()).ok() is .Some(b) { return b } } }

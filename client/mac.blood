@@ -1,0 +1,338 @@
+/// The parts of macOS the app talks to, called straight through the Objective-C runtime and C.
+namespace mac
+
+/// Any object macOS hands out. Whoever makes one releases it.
+@repr(transparent) @derive(Copy, Eq) pub struct Obj { priv raw: u64 }
+pub fn Obj.id(o: Obj) -> u64 { o.raw }
+/// An object remembered by its number.
+pub fn from_id(x: u64) -> Obj { Obj { raw: x } }
+
+@repr(C) @derive(Copy) pub struct Pair { pub x: f64, pub y: f64 }
+@repr(C) @derive(Copy) pub struct Rect { pub x: f64, pub y: f64, pub w: f64, pub h: f64 }
+@repr(C) @derive(Copy) pub struct Span { pub at: u64, pub len: u64 }
+@repr(C) @derive(Copy) pub struct Region { pub x: u64, pub y: u64, pub z: u64, pub w: u64, pub h: u64, pub d: u64 }
+@repr(C) @derive(Copy) pub struct Clear { pub r: f64, pub g: f64, pub b: f64, pub a: f64 }
+@repr(C) @derive(Copy) pub struct Slant { pub a: f64, pub b: f64, pub c: f64, pub d: f64, pub x: f64, pub y: f64 }
+@repr(C) @derive(Copy) pub struct Out { pub raw: u64 }
+
+pub shareable extern service Sys {
+    // Memory
+    fn release(o: Obj) = "objc_release";
+    fn retain(o: Obj) -> Obj = "objc_retain";
+    fn pool_push() -> u64 = "objc_autoreleasePoolPush";
+    fn pool_pop(token: u64) = "objc_autoreleasePoolPop";
+    fn inflate(@ptr mut dst: [u8], room: std.ffi.CSize, @ptr src: [u8], n: std.ffi.CSize, scratch: u64, how: u32) -> std.ffi.CSize = "compression_decode_buffer";
+    fn copy_in(dst: std.ffi.MutPtr<u8>, @ptr src: [u8], n: std.ffi.CSize) -> u64 = "memcpy";
+    fn copy_out(@ptr mut dst: [u8], src: std.ffi.MutPtr<u8>, n: std.ffi.CSize) -> u64 = "memcpy";
+    fn class_named(name: std.ffi.CStr) -> Option<Obj> = "objc_getClass";
+    fn selector(name: std.ffi.CStr) -> Obj = "sel_registerName";
+    fn new_class(parent: Obj, name: std.ffi.CStr, extra: std.ffi.CSize) -> Option<Obj> = "objc_allocateClassPair";
+    fn done_class(c: Obj) = "objc_registerClassPair";
+    fn protocol(name: std.ffi.CStr) -> Option<Obj> = "objc_getProtocol";
+    fn conform(c: Obj, p: Obj) -> bool = "class_addProtocol";
+    fn method(c: Obj, sel: Obj, how: u64, types: std.ffi.CStr) -> bool = "class_addMethod";
+    fn keep(on: Obj, key: std.ffi.CStr, value: u64, how: u64) = "objc_setAssociatedObject";
+    fn kept(on: Obj, key: std.ffi.CStr) -> u64 = "objc_getAssociatedObject";
+
+    // Foundation
+    @objc_class("NSObject") fn c_object() -> Obj;
+    @objc_class("NSString") fn c_string() -> Obj;
+    @objc_class("NSNumber") fn c_number() -> Obj;
+    @objc_class("NSMutableDictionary") fn c_dict() -> Obj;
+    @objc_class("NSMutableArray") fn c_array() -> Obj;
+    @objc_class("NSBundle") fn c_bundle() -> Obj;
+    @objc_class("NSLocale") fn c_locale() -> Obj;
+    @objc_class("NSProcessInfo") fn c_process() -> Obj;
+    @objc_class("NSURL") fn c_url() -> Obj;
+    @objc("new") fn new(c: Obj) -> Obj;
+    @objc("alloc") fn alloc(c: Obj) -> Obj;
+    @objc("init") fn init(o: Obj) -> Obj;
+    @objc("stringWithUTF8String:") fn string(c: Obj, s: std.ffi.CStr) -> Option<Obj>;
+    @objc("UTF8String") fn utf8(s: Obj) -> Option<std.ffi.CStr>;
+    @objc("length") fn length(s: Obj) -> u64;
+    @objc("description") fn describe(o: Obj) -> Obj;
+    @objc("localizedDescription") fn error_text(o: Obj) -> Obj;
+    @objc("isKindOfClass:") fn is_a(o: Obj, c: Obj) -> bool;
+    @objc("string") fn plain(o: Obj) -> Obj;
+    @objc("numberWithInteger:") fn int(c: Obj, n: i64) -> Obj;
+    @objc("numberWithDouble:") fn real(c: Obj, n: f64) -> Obj;
+    @objc("numberWithBool:") fn truth(c: Obj, n: bool) -> Obj;
+    @objc("integerValue") fn to_int(n: Obj) -> i64;
+    @objc("setObject:forKey:") fn put(d: Obj, v: Obj, k: Obj);
+    @objc("objectForKey:") fn get(d: Obj, k: Obj) -> Option<Obj>;
+    @objc("addObject:") fn push(a: Obj, v: Obj);
+    @objc("count") fn count(a: Obj) -> u64;
+    @objc("objectAtIndex:") fn at(a: Obj, i: u64) -> Obj;
+    @objc("mainBundle") fn bundle(c: Obj) -> Obj;
+    @objc("resourcePath") fn resources(b: Obj) -> Option<Obj>;
+    @objc("bundleIdentifier") fn bundle_id(b: Obj) -> Option<Obj>;
+    @objc("currentLocale") fn locale(c: Obj) -> Obj;
+    @objc("countryCode") fn country(l: Obj) -> Option<Obj>;
+    @objc("processInfo") fn process(c: Obj) -> Obj;
+    @objc("operatingSystemVersionString") fn os_version(p: Obj) -> Obj;
+    @objc("beginActivityWithOptions:reason:") fn stay_awake(p: Obj, options: u64, why: Obj) -> Obj;
+    @objc("URLWithString:") fn url(c: Obj, s: Obj) -> Option<Obj>;
+    @objc("fileURLWithPath:") fn file_url(c: Obj, s: Obj) -> Obj;
+    @objc("absoluteString") fn url_text(u: Obj) -> Obj;
+    @objc("path") fn url_path(u: Obj) -> Option<Obj>;
+
+    // Metal
+    fn gpu() -> Option<Obj> = "MTLCreateSystemDefaultDevice";
+    @objc_class("MTLRenderPipelineDescriptor") fn c_pipeline() -> Obj;
+    @objc_class("MTLRenderPassDescriptor") fn c_pass() -> Obj;
+    @objc_class("MTLTextureDescriptor") fn c_texture() -> Obj;
+    @objc_class("CAMetalLayer") fn c_layer() -> Obj;
+    @objc_class("CATransaction") fn c_transaction() -> Obj;
+    @objc("newCommandQueue") fn queue(d: Obj) -> Option<Obj>;
+    @objc("newLibraryWithSource:options:error:") fn library(d: Obj, src: Obj, options: Option<Obj>, mut err: Out) -> Option<Obj>;
+    @objc("newFunctionWithName:") fn function(l: Obj, name: Obj) -> Option<Obj>;
+    @objc("setVertexFunction:") fn set_vertex(p: Obj, f: Obj);
+    @objc("setFragmentFunction:") fn set_fragment(p: Obj, f: Obj);
+    @objc("colorAttachments") fn attachments(p: Obj) -> Obj;
+    @objc("objectAtIndexedSubscript:") fn slot(a: Obj, i: u64) -> Obj;
+    @objc("setPixelFormat:") fn set_format(a: Obj, f: u64);
+    @objc("setBlendingEnabled:") fn set_blend(a: Obj, on: bool);
+    @objc("setSourceRGBBlendFactor:") fn set_src_rgb(a: Obj, f: u64);
+    @objc("setSourceAlphaBlendFactor:") fn set_src_alpha(a: Obj, f: u64);
+    @objc("setDestinationRGBBlendFactor:") fn set_dst_rgb(a: Obj, f: u64);
+    @objc("setDestinationAlphaBlendFactor:") fn set_dst_alpha(a: Obj, f: u64);
+    @objc("newRenderPipelineStateWithDescriptor:error:") fn pipeline(d: Obj, p: Obj, mut err: Out) -> Option<Obj>;
+    @objc("renderPassDescriptor") fn pass(c: Obj) -> Obj;
+    @objc("setTexture:") fn set_target(a: Obj, t: Obj);
+    @objc("setLoadAction:") fn set_load(a: Obj, x: u64);
+    @objc("setStoreAction:") fn set_store(a: Obj, x: u64);
+    @objc("setClearColor:") fn set_clear(a: Obj, move c: Clear);
+    @objc("commandBuffer") fn commands(q: Obj) -> Option<Obj>;
+    @objc("renderCommandEncoderWithDescriptor:") fn encoder(c: Obj, p: Obj) -> Option<Obj>;
+    @objc("setRenderPipelineState:") fn use_pipeline(e: Obj, p: Obj);
+    @objc("setVertexBuffer:offset:atIndex:") fn vertex_buffer(e: Obj, b: Obj, offset: u64, i: u64);
+    @objc("setVertexBytes:length:atIndex:") fn vertex_bytes(e: Obj, @ptr b: [u8], n: u64, i: u64);
+    @objc("setFragmentBuffer:offset:atIndex:") fn fragment_buffer(e: Obj, b: Obj, offset: u64, i: u64);
+    @objc("setFragmentBytes:length:atIndex:") fn fragment_bytes(e: Obj, @ptr b: [u8], n: u64, i: u64);
+    @objc("setFragmentTexture:atIndex:") fn use_texture(e: Obj, t: Option<Obj>, i: u64);
+    @objc("drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:") fn draw(e: Obj, kind: u64, from: u64, n: u64, copies: u64, base: u64);
+    @objc("endEncoding") fn end_encoding(e: Obj);
+    @objc("presentDrawable:") fn present(c: Obj, d: Obj);
+    @objc("commit") fn commit(c: Obj);
+    @objc("waitUntilCompleted") fn wait_done(c: Obj);
+    @objc("waitUntilScheduled") fn wait_scheduled(c: Obj);
+    @objc("present") fn present_now(d: Obj);
+    @objc("newBufferWithBytes:length:options:") fn buffer(d: Obj, @ptr b: [u8], n: u64, options: u64) -> Option<Obj>;
+    @objc("texture2DDescriptorWithPixelFormat:width:height:mipmapped:") fn describe_texture(c: Obj, format: u64, w: u64, h: u64, mips: bool) -> Obj;
+    @objc("setUsage:") fn set_usage(d: Obj, u: u64);
+    @objc("setStorageMode:") fn set_storage(d: Obj, m: u64);
+    @objc("newTextureWithDescriptor:") fn texture(d: Obj, t: Obj) -> Option<Obj>;
+    @objc("replaceRegion:mipmapLevel:withBytes:bytesPerRow:") fn fill(t: Obj, move r: Region, level: u64, @ptr bytes: [u8], row: u64);
+    @objc("getBytes:bytesPerRow:fromRegion:mipmapLevel:") fn read(t: Obj, @ptr mut bytes: [u8], row: u64, move r: Region, level: u64);
+    @objc("setDevice:") fn set_device(l: Obj, d: Obj);
+    @objc("setMaximumDrawableCount:") fn set_buffers(l: Obj, n: u64);
+    @objc("setFramebufferOnly:") fn set_sealed(l: Obj, on: bool);
+    @objc("setOpaque:") fn set_opaque(l: Obj, on: bool);
+    @objc("setDrawableSize:") fn set_drawable(l: Obj, move s: Pair);
+    @objc("setContentsScale:") fn set_scale(l: Obj, s: f64);
+    @objc("setPresentsWithTransaction:") fn set_in_step(l: Obj, on: bool);
+    @objc("setDisplaySyncEnabled:") fn set_sync(l: Obj, on: bool);
+    @objc("setMaximumDrawableCount:") fn set_drawables(l: Obj, n: u64);
+    @objc("setAllowsNextDrawableTimeout:") fn set_patient(l: Obj, on: bool);
+    @objc("setContentsGravity:") fn set_gravity(l: Obj, g: Obj);
+    @objc("setColorspace:") fn set_space(l: Obj, s: Obj);
+    @objc("nextDrawable") fn next_drawable(l: Obj) -> Option<Obj>;
+    @objc("texture") fn target(d: Obj) -> Obj;
+
+    // Letters
+    fn space_named(name: Obj) -> Obj = "CGColorSpaceCreateWithName";
+    fn grey() -> Obj = "CGColorSpaceCreateDeviceGray";
+    fn bitmap(data: Option<std.ffi.MutPtr<u8>>, w: std.ffi.CSize, h: std.ffi.CSize, bits: std.ffi.CSize, row: std.ffi.CSize, space: Option<Obj>, info: u32) -> Option<Obj> = "CGBitmapContextCreate";
+    fn pixels(c: Obj) -> std.ffi.MutPtr<u8> = "CGBitmapContextGetData";
+    fn clear(c: Obj, move r: Rect) = "CGContextClearRect";
+    fn set_grey(c: Obj, v: f64, a: f64) = "CGContextSetGrayFillColor";
+    fn set_smoothing(c: Obj, on: bool) = "CGContextSetShouldSmoothFonts";
+    fn text_at(c: Obj, x: f64, y: f64) = "CGContextSetTextPosition";
+    fn font(name: Obj, size: f64, matrix: Slant) -> Obj = "CTFontCreateWithName";
+    fn font_for(f: Obj, s: Obj, move r: Span) -> Obj = "CTFontCreateForString";
+    fn font_ascent(f: Obj) -> f64 = "CTFontGetAscent";
+    fn glyphs(f: Obj, @ptr chars: [u16], @ptr mut out: [u16], n: i64) -> bool = "CTFontGetGlyphsForCharacters";
+    fn advances(f: Obj, orientation: u32, @ptr glyphs: [u16], @ptr mut out: [Pair], n: i64) -> f64 = "CTFontGetAdvancesForGlyphs";
+    fn draw_glyphs(f: Obj, @ptr glyphs: [u16], @ptr at: [Pair], n: std.ffi.CSize, c: Obj) = "CTFontDrawGlyphs";
+    fn line(text: Obj) -> Obj = "CTLineCreateWithAttributedString";
+    fn line_width(l: Obj, ascent: u64, descent: u64, leading: u64) -> f64 = "CTLineGetTypographicBounds";
+    fn draw_line(l: Obj, c: Obj) = "CTLineDraw";
+    @objc_class("NSAttributedString") fn c_attributed() -> Obj;
+    @objc("initWithString:attributes:") fn attributed(o: Obj, s: Obj, a: Obj) -> Obj;
+}
+
+pub fn text(s: str) -> Obj needs { Sys } {
+    provide { std.mem.Arena } {
+        // Text with a zero byte in it cannot be passed on; nothing the app shows has one.
+        let c = std.ffi.CStr.from_str(s) catch { _ => c"" }
+        match Sys.string(Sys.c_string(), c) { .Some(o) => o, .None => Sys.new(Sys.c_string()) }
+    }
+}
+pub fn read_text(o: Obj) -> str needs { Sys } { match Sys.utf8(o) { .Some(c) => c.to_str() ?? "", .None => "" } }
+pub fn size(n: u64) -> std.ffi.CSize { std.ffi.CSize.from_u64(n) }
+
+/// Runs `f` and lets go of everything macOS lent out while it ran.
+@inline
+pub fn pooled<R>(f: () -> R from { f }) -> R needs { Sys } {
+    let pool = Sys.pool_push()
+    defer Sys.pool_pop(pool)
+    f()
+}
+
+// ---- Windows, menus and input ----
+
+pub shareable extern service Kit {
+    @objc_class("NSApplication") fn c_app() -> Obj;
+    @objc_class("NSWindow") fn c_window() -> Obj;
+    @objc_class("NSView") fn c_view() -> Obj;
+    @objc_class("NSMenu") fn c_menu() -> Obj;
+    @objc_class("NSMenuItem") fn c_item() -> Obj;
+    @objc_class("NSToolbar") fn c_toolbar() -> Obj;
+    @objc_class("NSCursor") fn c_cursor() -> Obj;
+    @objc_class("NSPasteboard") fn c_board() -> Obj;
+    @objc_class("NSWorkspace") fn c_workspace() -> Obj;
+    @objc_class("NSOpenPanel") fn c_open() -> Obj;
+    @objc_class("NSSavePanel") fn c_save() -> Obj;
+    @objc_class("NSTrackingArea") fn c_tracking() -> Obj;
+    @objc_class("NSScreen") fn c_screen() -> Obj;
+    @objc_class("NSImage") fn c_image() -> Obj;
+    @objc_class("NSBitmapImageRep") fn c_bitmap() -> Obj;
+    @objc_class("NSUserNotificationCenter") fn c_notices() -> Option<Obj>;
+
+    @objc("sharedApplication") fn app(c: Obj) -> Obj;
+    @objc("setActivationPolicy:") fn set_policy(a: Obj, p: i64) -> bool;
+    @objc("setDelegate:") fn set_delegate(a: Obj, d: Obj);
+    @objc("run") fn run(a: Obj);
+    @objc("terminate:") fn terminate(a: Obj, from: Option<Obj>);
+    @objc("replyToApplicationShouldTerminate:") fn may_quit(a: Obj, yes: bool);
+    @objc("activateIgnoringOtherApps:") fn activate(a: Obj, on: bool);
+    @objc("setMainMenu:") fn set_main_menu(a: Obj, m: Obj);
+    @objc("setWindowsMenu:") fn set_windows_menu(a: Obj, m: Obj);
+    @objc("setServicesMenu:") fn set_services_menu(a: Obj, m: Obj);
+    @objc("dockTile") fn dock(a: Obj) -> Obj;
+    @objc("setBadgeLabel:") fn set_badge(d: Obj, s: Obj);
+    @objc("requestUserAttention:") fn attention(a: Obj, kind: u64) -> i64;
+
+    @objc("initWithContentRect:styleMask:backing:defer:") fn init_window(w: Obj, move r: Rect, style: u64, backing: u64, later: bool) -> Obj;
+    @objc("setTitle:") fn set_title(w: Obj, s: Obj);
+    @objc("setTitleVisibility:") fn set_title_shown(w: Obj, v: i64);
+    @objc("setTitlebarAppearsTransparent:") fn set_clear_bar(w: Obj, on: bool);
+    @objc("setTitlebarSeparatorStyle:") fn set_separator(w: Obj, s: i64);
+    @objc("setToolbar:") fn set_toolbar(w: Obj, t: Obj);
+    @objc("setToolbarStyle:") fn set_toolbar_style(w: Obj, s: i64);
+    @objc("setShowsBaselineSeparator:") fn set_baseline(t: Obj, on: bool);
+    @objc("initWithIdentifier:") fn init_named(t: Obj, name: Obj) -> Obj;
+    @objc("setReleasedWhenClosed:") fn set_disposable(w: Obj, on: bool);
+    @objc("setContentView:") fn set_content(w: Obj, v: Obj);
+    @objc("contentView") fn content(w: Obj) -> Obj;
+    @objc("setMinSize:") fn set_least(w: Obj, move s: Pair);
+    @objc("setAppearance:") fn set_look(w: Obj, a: Option<Obj>);
+    @objc("setAcceptsMouseMovedEvents:") fn set_moves(w: Obj, on: bool);
+    @objc("setMovableByWindowBackground:") fn set_loose(w: Obj, on: bool);
+    @objc("setTabbingMode:") fn set_tabbing(w: Obj, m: i64);
+    @objc("setCollectionBehavior:") fn set_spaces(w: Obj, b: u64);
+    @objc("setFrameAutosaveName:") fn remember(w: Obj, name: Obj) -> bool;
+    @objc("setBackgroundColor:") fn set_background(w: Obj, c: Obj);
+    @objc("setSharingType:") fn set_sharing(w: Obj, t: u64);
+    @objc("center") fn center(w: Obj);
+    @objc("makeKeyAndOrderFront:") fn front(w: Obj, from: Option<Obj>);
+    @objc("orderFront:") fn show(w: Obj, from: Option<Obj>);
+    @objc("makeFirstResponder:") fn respond(w: Obj, v: Obj) -> bool;
+    @objc("close") fn close(w: Obj);
+    @objc("isVisible") fn visible(w: Obj) -> bool;
+    @objc("isKeyWindow") fn is_key(w: Obj) -> bool;
+    @objc("miniaturize:") fn shrink(w: Obj, from: Option<Obj>);
+    @objc("toggleFullScreen:") fn full(w: Obj, from: Option<Obj>);
+    @objc("performWindowDragWithEvent:") fn drag(w: Obj, e: Obj);
+    @objc("windowNumber") fn number(w: Obj) -> i64;
+    @objc("backingScaleFactor") fn scale(w: Obj) -> f64;
+    @objc("frame") fn frame(w: Obj) -> Rect;
+    @objc("setFrame:display:") fn set_frame(w: Obj, move r: Rect, now: bool);
+    @objc("convertRectToScreen:") fn to_screen(w: Obj, move r: Rect) -> Rect;
+    @objc("addChildWindow:ordered:") fn adopt(w: Obj, child: Obj, order: i64);
+
+    @objc("initWithFrame:") fn init_view(v: Obj, move r: Rect) -> Obj;
+    @objc("setWantsLayer:") fn set_wants_layer(v: Obj, on: bool);
+    @objc("setLayer:") fn set_layer(v: Obj, l: Obj);
+    @objc("layer") fn layer(v: Obj) -> Option<Obj>;
+    @objc("setLayerContentsRedrawPolicy:") fn set_redraw(v: Obj, p: i64);
+    @objc("window") fn window(v: Obj) -> Option<Obj>;
+    @objc("bounds") fn bounds(v: Obj) -> Rect;
+    @objc("interpretKeyEvents:") fn interpret(v: Obj, events: Obj);
+    @objc("inputContext") fn input_context(v: Obj) -> Option<Obj>;
+    @objc("handleEvent:") fn handle(c: Obj, e: Obj) -> bool;
+    @objc("discardMarkedText") fn discard_mark(c: Obj);
+    @objc("initWithRect:options:owner:userInfo:") fn init_tracking(t: Obj, move r: Rect, options: u64, owner: Obj, info: Option<Obj>) -> Obj;
+    @objc("addTrackingArea:") fn add_tracking(v: Obj, t: Obj);
+    @objc("registerForDraggedTypes:") fn accept(v: Obj, types: Obj);
+    @objc("draggingPasteboard") fn dragged(i: Obj) -> Obj;
+
+    @objc("type") fn kind(e: Obj) -> u64;
+    @objc("locationInWindow") fn spot(e: Obj) -> Pair;
+    @objc("modifierFlags") fn mods(e: Obj) -> u64;
+    @objc("keyCode") fn code(e: Obj) -> u16;
+    @objc("charactersIgnoringModifiers") fn chars(e: Obj) -> Option<Obj>;
+    @objc("isARepeat") fn again(e: Obj) -> bool;
+    @objc("clickCount") fn clicks(e: Obj) -> i64;
+    @objc("scrollingDeltaY") fn wheel(e: Obj) -> f64;
+    @objc("hasPreciseScrollingDeltas") fn precise(e: Obj) -> bool;
+
+    @objc("initWithTitle:") fn init_menu(m: Obj, s: Obj) -> Obj;
+    @objc("setAutoenablesItems:") fn set_auto(m: Obj, on: bool);
+    @objc("addItem:") fn add_item(m: Obj, i: Obj);
+    @objc("removeAllItems") fn empty(m: Obj);
+    @objc("separatorItem") fn separator(c: Obj) -> Obj;
+    @objc("initWithTitle:action:keyEquivalent:") fn init_item(i: Obj, title: Obj, action: Option<Obj>, key: Obj) -> Obj;
+    @objc("setKeyEquivalentModifierMask:") fn set_key_mods(i: Obj, m: u64);
+    @objc("setTarget:") fn set_target(i: Obj, t: Option<Obj>);
+    @objc("setTag:") fn set_tag(i: Obj, n: i64);
+    @objc("tag") fn tag(i: Obj) -> i64;
+    @objc("setEnabled:") fn set_enabled(i: Obj, on: bool);
+    @objc("setState:") fn set_state(i: Obj, s: i64);
+    @objc("setSubmenu:") fn set_submenu(i: Obj, m: Obj);
+
+    @objc("arrowCursor") fn arrow(c: Obj) -> Obj;
+    @objc("IBeamCursor") fn beam(c: Obj) -> Obj;
+    @objc("pointingHandCursor") fn hand(c: Obj) -> Obj;
+    @objc("resizeLeftRightCursor") fn across(c: Obj) -> Obj;
+    @objc("resizeUpDownCursor") fn up_down(c: Obj) -> Obj;
+    @objc("set") fn use_cursor(c: Obj);
+
+    @objc("generalPasteboard") fn board(c: Obj) -> Obj;
+    @objc("clearContents") fn wipe(b: Obj) -> i64;
+    @objc("setString:forType:") fn put_text(b: Obj, s: Obj, kind: Obj) -> bool;
+    @objc("stringForType:") fn get_text(b: Obj, kind: Obj) -> Option<Obj>;
+    @objc("propertyListForType:") fn get_list(b: Obj, kind: Obj) -> Option<Obj>;
+    @objc("sharedWorkspace") fn workspace(c: Obj) -> Obj;
+    @objc("openURL:") fn open_url(w: Obj, u: Obj) -> bool;
+    @objc("openPanel") fn open_panel(c: Obj) -> Obj;
+    @objc("savePanel") fn save_panel(c: Obj) -> Obj;
+    @objc("setNameFieldStringValue:") fn set_name(p: Obj, s: Obj);
+    @objc("setAllowsMultipleSelection:") fn set_many(p: Obj, on: bool);
+    @objc("runModal") fn ask(p: Obj) -> i64;
+    @objc("URL") fn chosen(p: Obj) -> Option<Obj>;
+
+    @objc("initWithContentsOfFile:") fn load_image(i: Obj, path: Obj) -> Option<Obj>;
+    @objc("initWithData:") fn image_from(i: Obj, d: Obj) -> Option<Obj>;
+
+}
+
+pub shareable extern service Low {
+    @c_symbol("_dispatch_main_q") fn main_queue() -> std.ffi.Ptr<u8>;
+    fn later(q: std.ffi.Ptr<u8>, ctx: u64, f: std.ffi.CFn<fn(u64) -> ()>) = "dispatch_async_f";
+    fn semaphore(n: i64) -> Obj = "dispatch_semaphore_create";
+    fn signal(s: Obj) -> i64 = "dispatch_semaphore_signal";
+    fn wait(s: Obj, until: u64) -> i64 = "dispatch_semaphore_wait";
+    fn soon(base: u64, ns: i64) -> u64 = "dispatch_time";
+    fn queue(name: std.ffi.CStr, attr: u64) -> Obj = "dispatch_queue_create";
+    fn on_main() -> i32 = "pthread_main_np";
+    fn tap(place: u32, where: u32, options: u32, mask: u64, f: std.ffi.CFn<fn(u64, u32, Obj, u64) -> Obj>, ctx: u64) -> Option<Obj> = "CGEventTapCreate";
+    fn tap_on(port: Obj, on: bool) = "CGEventTapEnable";
+    fn port_source(alloc: u64, port: Obj, order: i64) -> Obj = "CFMachPortCreateRunLoopSource";
+    fn main_loop() -> Obj = "CFRunLoopGetMain";
+    fn add_source(l: Obj, s: Obj, mode: Obj) = "CFRunLoopAddSource";
+    fn may_listen() -> bool = "CGPreflightListenEventAccess";
+    fn ask_listen() -> bool = "CGRequestListenEventAccess";
+    fn event_int(e: Obj, field: u32) -> i64 = "CGEventGetIntegerValueField";
+    fn event_flags(e: Obj) -> u64 = "CGEventGetFlags";
+}

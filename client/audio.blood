@@ -1,0 +1,602 @@
+/// The microphone and the speakers. macOS calls on its own real-time threads, which only touch a ring of numbers;
+/// everything else happens on one thread here: gating, encoding, putting voices together, sounds and recording.
+namespace audio
+
+priv const MS: u64 = 1000000
+
+pub enum Order {
+    /// Someone's voice from the network.
+    Packet { conn: u32, data: std.bytes.Bytes, at: u64 }
+    Setup { capture: uplink.Capture, playback: uplink.Playback }
+    /// The server to talk on, and whether its channel is for music.
+    Target { conn: Option<u32>, music: bool }
+    Gate { muted: bool, held: bool, deaf: bool }
+    Loud { conn: u32, who: u16, db: f32, muted: bool }
+    Gone { conn: u32, who: Option<u16> }
+    Play { name: str }
+    /// A shared screen's own sound, two channels.
+    Pcm { samples: Vec<f32> }
+    Share { conn: Option<u32> }
+    Record { path: str }
+    StopRecord
+    Test { on: bool }
+    Loss { percent: u64 }
+    Ring { on: bool }
+    /// Print what a test has heard.
+    Report
+    Quit
+}
+pub enum News {
+    Me { talking: bool }
+    Level { db: f32 }
+    Speaks { conn: u32, who: u16, on: bool }
+    Devices { list: Vec<(str, str, bool)> }
+    /// What is wrong with the microphone or, without `mic`, with the speakers. Empty is that all is well again.
+    Problem { mic: bool, why: str }
+}
+
+// ---- Rings ----
+
+/// Numbers passed from one thread to another without either ever waiting.
+pub struct Ring { head: std.sync.Atomic<u64>, tail: std.sync.Atomic<u64>, last: std.sync.Atomic<u64>, asked: std.sync.Atomic<u64>, on: std.sync.Atomic<u64>, data: Vec<std.sync.Atomic<u32>> }
+priv const SIZE: u64 = 32768
+pub fn Ring.new() -> Ring { Ring { head: std.sync.Atomic.new(0u64), tail: std.sync.Atomic.new(0u64), last: std.sync.Atomic.new(0u64), asked: std.sync.Atomic.new(0u64), on: std.sync.Atomic.new(0u64), data: std.Vec.zeroed_atomic_u32(SIZE) } }
+/// How far ahead of the speakers sound is kept, beside what they take at once, and how much is put together at a time.
+priv const AHEAD: u64 = 192
+priv const PIECE: u64 = 240
+/// Whether the speakers' ring needs filling. Nobody is woken for silence: `asked` is nought then.
+fn Ring.low(r: Ring) -> bool { r.asked.load(.Relaxed) != 0 && r.count() / 2 < r.last.load(.Relaxed) + AHEAD }
+fn Ring.count(r: Ring) -> u64 { r.head.load(.Acquire) - r.tail.load(.Acquire) }
+fn Ring.push(r: Ring, x: [f32]) {
+    let h = r.head.load(.Relaxed)
+    if h + x.len() - r.tail.load(.Acquire) > SIZE { return }
+    let d = r.data.view_of()
+    for i in 0..x.len() { d[(h + i) % SIZE].store(x[i].to_bits(), .Relaxed) }
+    r.head.store(h + x.len(), .Release)
+}
+fn Ring.pull(r: Ring, mut x: [f32]) -> bool {
+    let t = r.tail.load(.Relaxed)
+    if r.head.load(.Acquire) - t < x.len() { return false }
+    let d = r.data.view_of()
+    for i in 0..x.len() { x[i] = std.f32.from_bits(d[(t + i) % SIZE].load(.Relaxed)) }
+    r.tail.store(t + x.len(), .Release)
+    true
+}
+
+// ---- Core Audio ----
+
+@repr(C) @derive(Copy) pub struct What { pub kind: u32, pub sub: u32, pub maker: u32, pub flags: u32, pub mask: u32 }
+@repr(C) @derive(Copy) pub struct Format { pub rate: f64, pub id: u32, pub flags: u32, pub packet: u32, pub per: u32, pub frame: u32, pub channels: u32, pub bits: u32, pub pad: u32 }
+@repr(C) @derive(Copy) pub struct Call { pub f: u64, pub ctx: u64 }
+@repr(C) @derive(Copy) pub struct Word { pub v: u32 }
+@repr(C) @derive(Copy) pub struct Duck { pub advanced: u32, pub level: u32 }
+@repr(C) @derive(Copy) pub struct Address { pub sel: u32, pub scope: u32, pub el: u32 }
+
+pub shareable extern service Core {
+    fn find(after: u64, w: What) -> Option<mac.Obj> = "AudioComponentFindNext";
+    fn make(c: mac.Obj, mut out: mac.Out) -> i32 = "AudioComponentInstanceNew";
+    fn drop(u: mac.Obj) -> i32 = "AudioComponentInstanceDispose";
+    fn set_word(u: mac.Obj, prop: u32, scope: u32, el: u32, v: Word, n: u32) -> i32 = "AudioUnitSetProperty";
+    fn set_format(u: mac.Obj, prop: u32, scope: u32, el: u32, v: Format, n: u32) -> i32 = "AudioUnitSetProperty";
+    fn set_call(u: mac.Obj, prop: u32, scope: u32, el: u32, v: Call, n: u32) -> i32 = "AudioUnitSetProperty";
+    fn set_duck(u: mac.Obj, prop: u32, scope: u32, el: u32, v: Duck, n: u32) -> i32 = "AudioUnitSetProperty";
+    fn ready(u: mac.Obj) -> i32 = "AudioUnitInitialize";
+    fn undo(u: mac.Obj) -> i32 = "AudioUnitUninitialize";
+    fn start(u: mac.Obj) -> i32 = "AudioOutputUnitStart";
+    fn stop(u: mac.Obj) -> i32 = "AudioOutputUnitStop";
+    fn render(u: u64, flags: u64, time: u64, bus: u32, n: u32, into: u64) -> i32 = "AudioUnitRender";
+    fn size_of(o: u32, a: Address, qn: u32, q: u64, mut n: Word) -> i32 = "AudioObjectGetPropertyDataSize";
+    fn get_words(o: u32, a: Address, qn: u32, q: u64, mut n: Word, @ptr mut out: [u32]) -> i32 = "AudioObjectGetPropertyData";
+    fn get_obj(o: u32, a: Address, qn: u32, q: u64, mut n: Word, mut out: mac.Out) -> i32 = "AudioObjectGetPropertyData";
+    fn put_word(o: u32, a: Address, qn: u32, q: u64, n: u32, v: Word) -> i32 = "AudioObjectSetPropertyData";
+    fn space(n: std.ffi.CSize, each: std.ffi.CSize) -> std.ffi.MutPtr<u8> = "calloc";
+    fn hurry(class: u32, rel: i32) -> i32 = "pthread_set_qos_class_self_np";
+    @c_symbol("uplink_heard") fn f_heard() -> std.ffi.CFn<fn(u64, u64, u64, u32, u32, u64) -> i32>;
+    @c_symbol("uplink_play") fn f_play() -> std.ffi.CFn<fn(u64, u64, u64, u32, u32, u64) -> i32>;
+}
+priv fn four(s: str) -> u32 { s.byte(0).to_u32() << 24 | s.byte(1).to_u32() << 16 | s.byte(2).to_u32() << 8 | s.byte(3).to_u32() }
+
+/// What the microphone's callback needs: the unit, a list with one buffer, and where to put what it hears.
+priv struct Hears { unit: u64, list: std.ffi.MutPtr<u64>, room: std.ffi.MutPtr<f32>, ring: std.sync.Shared<Ring>, bell: mac.Obj, work: Vec<f32> }
+priv struct Says { ring: std.sync.Shared<Ring>, bell: mac.Obj, work: Vec<f32> }
+
+@c_fn("uplink_heard")
+pub fn on_heard(ctx: u64, flags: u64, time: u64, bus: u32, n: u32, none: u64) -> i32 {
+    provide { Core, mac.Low, std.Unsafe } {
+        let _ = std.hot.try_with_box_mut<Hears, ()>(ctx, { mut h =>
+            if n <= 4096 {
+                // One buffer, one channel: its size goes in the second half of the second word.
+                h.list.write_at(1, (n * 4).to_u64() << 32 | 1)
+                if Core.render(h.unit, flags, time, 1, n, h.list.raw()) == 0 {
+                    for i in 0..n.to_u64() { h.work[i] = h.room.read_at(i) }
+                    push_ring(h.ring, h.work.view_of()[0..n.to_u64()])
+                    if h.ring.with({ q => q.count() >= voice.FRAME }) { let _ = mac.Low.signal(h.bell) }
+                }
+            }
+        })
+    }
+    0
+}
+@c_fn("uplink_play")
+pub fn on_play(ctx: u64, flags: u64, time: u64, bus: u32, n: u32, list: u64) -> i32 {
+    provide { mac.Low, std.Unsafe } {
+        let out = std.ffi.MutPtr.from_raw<f32>(std.ffi.Ptr.from_raw<u64>(list + 16).read())
+        let count = n.to_u64() * 2
+        let done = std.hot.try_with_box_mut<Says, bool>(ctx, { mut s =>
+            if count > s.work.len() { false } else {
+                let ok = pull_ring(s.ring, mut s.work, count, n.to_u64())
+                if ok { for i in 0..count { out.write_at(i, s.work[i]) } }
+                if s.ring.with({ q => q.low() }) { let _ = mac.Low.signal(s.bell) }
+                ok
+            }
+        }) ?? false
+        if !done { for i in 0..count { out.write_at(i, 0.0f32) } }
+    }
+    0
+}
+fn push_ring(r: std.sync.Shared<Ring>, x: [f32]) { r.with({ q => q.push(x) }) }
+fn pull_ring(r: std.sync.Shared<Ring>, mut x: Vec<f32>, n: u64, frames: u64) -> bool {
+    let d = x.slice_mut(0, n)
+    r.with({ q => q.last.store(frames, .Relaxed); q.pull(mut d) })
+}
+
+fn address(sel: str, scope: str) -> Address { Address { sel: four(sel), scope: four(scope), el: 0 } }
+priv fn word(o: u32, a: Address) -> u32 needs { Core } { let n = Word { v: 4 }; let out: [u32; 1] = [0]; let _ = Core.get_words(o, a, 0, 0, mut n, mut out); out[0] }
+priv fn name_of(o: u32, sel: str) -> str needs { Core, mac.Sys } { let n = Word { v: 8 }; let out = mac.Out { raw: 0 }; if Core.get_obj(o, address(sel, "glob"), 0, 0, mut n, mut out) != 0 || out.raw == 0 { return "" }; let s = mac.read_text(mac.from_id(out.raw)); mac.Sys.release(mac.from_id(out.raw)); s }
+/// Every device: its lasting name, its shown name, and whether it hears.
+pub fn devices() -> Vec<(str, str, bool)> needs { Core, mac.Sys } {
+    let all = address("dev#", "glob")
+    let n = Word { v: 0 }
+    if Core.size_of(1, all, 0, 0, mut n) != 0 { return [] }
+    let ids: Vec<u32> = Vec.filled((n.v / 4).to_u64(), 0u32)
+    if ids.is_empty() || Core.get_words(1, all, 0, 0, mut n, mut ids) != 0 { return [] }
+    let out: Vec<(str, str, bool)> = []
+    for id in ids {
+        let (uid, name) = (name_of(id, "uid "), name_of(id, "lnam"))
+        // What voice processing makes for itself is not for choosing.
+        if uid.is_empty() || name.starts_with("CADefaultDevice") || name.starts_with("VPAU") { continue }
+        for (scope, hears) in [("inpt", true), ("outp", false)] { let k = Word { v: 0 }; if Core.size_of(id, address("stm#", scope), 0, 0, mut k) == 0 && k.v > 0 { out.push((uid.clone(), name.clone(), hears)) } }
+    }
+    out
+}
+priv fn device_id(uid: str, hears: bool) -> u32 needs { Core, mac.Sys } {
+    if !uid.is_empty() {
+        let all = address("dev#", "glob")
+        let n = Word { v: 0 }
+        let _ = Core.size_of(1, all, 0, 0, mut n)
+        let ids: Vec<u32> = Vec.filled((n.v / 4).to_u64(), 0u32)
+        if !ids.is_empty() && Core.get_words(1, all, 0, 0, mut n, mut ids) == 0 { for id in ids { if name_of(id, "uid ") == uid { return id } } }
+    }
+    word(1, address(if hears { "dIn " } else { "dOut" }, "glob"))
+}
+
+/// The open devices.
+priv struct Gear { units: Vec<mac.Obj>, boxes: Vec<u64>, hear: u32, say: u32, voice: bool }
+
+priv fn shut(mut g: Gear) needs { Core } {
+    for u in g.units { let _ = Core.stop(u); let _ = Core.undo(u); let _ = Core.drop(u) }
+    for b in g.boxes {
+        if std.hot.try_box_take<Hears>(b) is .Some(h) { let Hears { ring, .. } = move h; std.sync.Shared.release(move ring) }
+        else if std.hot.try_box_take<Says>(b) is .Some(s) { let Says { ring, .. } = move s; std.sync.Shared.release(move ring) }
+    }
+    g.units.clear()
+    g.boxes.clear()
+}
+
+priv fn unit(sub: str) -> Option<mac.Obj> needs { Core } {
+    let .Some(c) = Core.find(0, What { kind: four("auou"), sub: four(sub), maker: four("appl"), flags: 0, mask: 0 }) else { return .None }
+    let out = mac.Out { raw: 0 }
+    if Core.make(c, mut out) != 0 || out.raw == 0 { .None } else { .Some(mac.from_id(out.raw)) }
+}
+
+/// Opens what is needed: with voice processing one unit does both, otherwise each device has its own.
+priv fn open(want_mic: bool, cap: uplink.Capture, play: uplink.Playback, mic: std.sync.Shared<Ring>, ears: std.sync.Shared<Ring>, bell: mac.Obj) -> Result<Gear, str> needs { Core, mac.Sys, std.Unsafe } {
+    let g = Gear { units: [], boxes: [], hear: device_id(cap.device, true), say: device_id(play.device, false), voice: want_mic && cap.echo }
+    let one = Word { v: 1 }
+    let none = Word { v: 0 }
+    let mono = Format { rate: 48000.0, id: four("lpcm"), flags: 9, packet: 4, per: 1, frame: 4, channels: 1, bits: 32, pad: 0 }
+    let both = Format { rate: 48000.0, id: four("lpcm"), flags: 9, packet: 8, per: 1, frame: 8, channels: 2, bits: 32, pad: 0 }
+    let made: Vec<(mac.Obj, bool, bool)> = []
+    if g.voice {
+        let .Some(u) = unit("vpio") else { return .Err("voice processing is not available") }
+        made.push((u, true, true))
+    } else {
+        if want_mic { let .Some(u) = unit("ahal") else { return .Err("no microphone") }; made.push((u, true, false)) }
+        let .Some(u) = unit("ahal") else { shut(mut g); return .Err("no sound output") }
+        made.push((u, false, true))
+    }
+    for (u, hears, says) in made {
+        g.units.push(u)
+        let _ = Core.set_word(u, 2003, 1, 1, if hears { one } else { none }, 4)
+        let _ = Core.set_word(u, 2003, 2, 0, if says { one } else { none }, 4)
+        if g.voice {
+            let _ = Core.set_word(u, 2000, 0, 1, Word { v: g.hear }, 4)
+            let _ = Core.set_word(u, 2000, 0, 0, Word { v: g.say }, 4)
+            let _ = Core.set_word(u, 2101, 0, 1, if cap.gain { one } else { none }, 4)
+            // Music and games keep their volume while people talk.
+            let _ = Core.set_duck(u, 2108, 0, 0, Duck { advanced: 0, level: 10 }, 8)
+        } else {
+            let id = if hears { g.hear } else { g.say }
+            let _ = Core.set_word(u, 2000, 0, 0, Word { v: id }, 4)
+            // Small pieces: under three milliseconds each way.
+            let _ = Core.put_word(id, address("fsiz", "glob"), 0, 0, 4, Word { v: 128 })
+        }
+        if hears {
+            let _ = Core.set_format(u, 8, 2, 1, mono, 40)
+            let list = Core.space(mac.size(1), mac.size(64))
+            let room = Core.space(mac.size(4096), mac.size(4))
+            let l = std.ffi.MutPtr.from_raw<u64>(list.raw())
+            // AudioBufferList: one buffer, then its channels, its size and its address.
+            l.write_at(0, 1)
+            l.write_at(1, 1)
+            l.write_at(2, room.raw())
+            match std.hot.try_box_new_shared<Hears>(Hears { unit: u.id(), list: l, room: std.ffi.MutPtr.from_raw<f32>(room.raw()), ring: mic.share(), bell, work: Vec.filled(4096, 0.0f32) }) {
+                .Ok(id) => { g.boxes.push(id); let _ = Core.set_call(u, 2005, 0, 0, Call { f: Core.f_heard().raw(), ctx: id }, 16) }
+                .Err(b) => { let Hears { ring, .. } = move b; std.sync.Shared.release(move ring) }
+            }
+        }
+        if says {
+            let _ = Core.set_format(u, 8, 1, 0, both, 40)
+            match std.hot.try_box_new_shared<Says>(Says { ring: ears.share(), bell, work: Vec.filled(8192, 0.0f32) }) {
+                .Ok(id) => { g.boxes.push(id); let _ = Core.set_call(u, 23, 1, 0, Call { f: Core.f_play().raw(), ctx: id }, 16) }
+                .Err(b) => { let Says { ring, .. } = move b; std.sync.Shared.release(move ring) }
+            }
+        }
+        if Core.ready(u) != 0 || Core.start(u) != 0 { shut(mut g); return .Err(if hears { "the microphone could not be opened" } else { "the speakers could not be opened" }) }
+    }
+    .Ok(move g)
+}
+
+// ---- Sounds ----
+
+priv struct Clip { name: str, at: u64 }
+
+// ---- The thread ----
+
+pub struct Lines { pub orders: std.sync.Receiver<Order>, pub net: std.sync.Sink<net.Order>, pub bell: mac.Obj, pub waker: net.Bell }
+
+priv fn db(x: f32) -> f32 { 20.0 * std.f32.log10(std.f32.max(x, 0.00001)) }
+priv fn factor(d: f32) -> f32 { std.f32.pow(10.0, d / 20.0) }
+
+priv struct Tape { path: str, frames: u64, held: std.bytes.Bytes }
+
+/// Runs until told to quit.
+pub fn run(l: Lines, mic: std.sync.Shared<Ring>, ears: std.sync.Shared<Ring>, sounds_at: str, fake: bool) needs { Core, voice.Opus, mac.Sys, mac.Low, net.Wake, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.Unsafe } {
+    let _ = Core.hurry(0x21, 0)
+    let gear = Gear { units: [], boxes: [], hear: 0, say: 0, voice: false }
+    let (cap, play) = (uplink.Capture {}, uplink.Playback {})
+    let speakers: Vec<voice.Speaker> = []
+    let past = voice.Past.open()
+    let packed = std.sys.Fs.read(sounds_at) catch { _ => [] }
+    let sounds: Map<str, Vec<f32>> = Map.new()
+    let clips: Vec<Clip> = []
+    let target: Option<u32> = .None
+    let (music, rough) = (false, false)
+    let (muted, held, deaf) = (false, false, false)
+    let reported: u64 = 0
+    let muted_at: u64 = 0
+    let enc: Option<voice.Encoder> = .None
+    let share_enc: Option<voice.Encoder> = .None
+    let share: Option<u32> = .None
+    let share_pcm: Vec<f32> = []
+    let (seq, share_seq): (u16, u16) = (0, 0)
+    let loud: Vec<(u32, u16, f32, bool)> = []
+    let pre: Vec<Vec<f32>> = []
+    let open_until: u64 = 0
+    let talking = false
+    let owed: u64 = 0
+    let warned: u64 = 0
+    let testing = false
+    let level_at: u64 = 0
+    let peak: f32 = 0.0
+    let tape: Option<Tape> = .None
+    let mine: Vec<f32> = []
+    let (state, again, retry): (u64, bool, u64) = (0, true, 0)
+    let looked: u64 = 0
+    let ringing = false
+    let ring_at: u64 = 0
+    let frame: Vec<f32> = Vec.filled(voice.FRAME, 0.0f32)
+    let mix: Vec<f32> = Vec.filled(PIECE * 2, 0.0f32)
+    let sounding = false
+    let wake: u64 = 0
+    let on: Vec<(u32, u16)> = []
+    let idle_from: u64 = 0
+    let quit = false
+    while !quit {
+        // The bell rings for orders and when a device needs something; `wake` is for what only time brings.
+        let from = std.sys.Clock.now()
+        let _ = mac.Low.wait(l.bell, mac.Low.soon(0, std.num.max(wire.since(wake, from), 1).to_i64()))
+        let now = std.sys.Clock.now()
+        loop {
+            let o = match l.orders.try_recv() { .Ok(x) => x, .Err(_) => break }
+            match move o {
+                .Packet { conn, data, at } => {
+                    let .Some(h) = wire.get_voice(data) else { continue }
+                    let stream = h.flags & wire.V_STREAM != 0
+                    let stereo = h.flags & wire.V_STEREO != 0
+                    let i = speakers.find_index({ s => s.conn == conn && s.who == h.who && s.stream == stream })
+                    if i is .Some(k) { if speakers[k].stereo != stereo { if speakers.try_remove(k) is .Some(s) { s.close() }; i = .None } }
+                    if i.is_none() {
+                        if voice.Speaker.open(conn, h.who, stream, stereo) is .Some(s) {
+                            let n = move s
+                            for x in loud { if x.0 == conn && x.1 == h.who { n.gain = if x.3 { 0.0 } else { factor(x.2) } } }
+                            speakers.push(move n)
+                            i = .Some(speakers.len() - 1)
+                        }
+                    }
+                    if i is .Some(k) { let b = std.bytes.Bytes.new(); b.push_bytes(data.view_range(wire.VOICE_HEAD, data.len())); speakers[k].take(h.seq, h.flags & wire.V_LAST != 0, move b, at) }
+                }
+                .Setup { capture, playback } => { again = again || capture.device != cap.device || playback.device != play.device || capture.echo != cap.echo || capture.gain != cap.gain; cap = capture; play = playback; retry = 0 }
+                .Target { conn, music: m } => {
+                    if talking && conn != target { send_last(l, target, mut enc, mut seq); owed = 2; talking = false; stage.tell(.Sound { news: .Me { talking: false } }) }
+                    if m != music { if std.mem.replace(mut enc, .None) is .Some(e) { e.close() } }
+                    target = conn
+                    music = m
+                }
+                .Gate { muted: b, held: c, deaf: d } => { if b && !muted { muted_at = now }; muted = b; held = c; deaf = d }
+                .Loud { conn, who, db: d, muted: m } => { loud.retain { x => !(x.0 == conn && x.1 == who) }; loud.push((conn, who, d, m)); for s in mut speakers { if s.conn == conn && s.who == who { s.gain = if m { 0.0 } else { factor(d) } } } }
+                .Gone { conn, who } => {
+                    let k: u64 = 0
+                    while k < speakers.len() { if speakers[k].conn == conn && (who.is_none() || who == .Some(speakers[k].who)) { if speakers.try_remove(k) is .Some(s) { s.close() } } else { k += 1 } }
+                    loud.retain { x => !(x.0 == conn && (who.is_none() || who == .Some(x.1))) }
+                }
+                .Play { name } => {
+                    if !sounds.contains(name) {
+                        // The last few stay unpacked.
+                        if sounds.len() >= 8 && clips.is_empty() { sounds = Map.new() }
+                        if voice.sound(packed, name) is .Some(w) { sounds.insert(name.clone(), w) }
+                    }
+                    // Announcements queue behind one another; clicks play at once.
+                    let wait: u64 = 0
+                    if sounds.get_view(name) is .Some(w) { if w.len() > 28800 { for c in clips { if sounds.get_view(c.name) is .Some(q) { if q.len() > 28800 && (c.at > std.u64.MAX / 2 || c.at < q.len() / 2) { wait = std.num.max(wait, (q.len() / 2).wrapping_sub(c.at)) } } } } }
+                    if clips.len() < 8 && wait < 48000 * 6 { clips.push(Clip { name, at: std.u64.MAX - wait }) }
+                }
+                .Pcm { samples } => if share.is_some() { share_pcm.append_copy(samples); if share_pcm.len() > 96000 { share_pcm.clear() } }
+                .Share { conn } => { share = conn; share_pcm.clear(); if conn.is_some() { if share_enc.is_none() { share_enc = voice.Encoder.open(true, false, 192000) } } }
+                .Record { path } => tape = start_tape(path)
+                .StopRecord => if std.mem.replace(mut tape, .None) is .Some(t) { stop_tape(move t) }
+                .Test { on } => testing = on
+                .Loss { percent } => {
+                    // Another kind of encoder for another kind of line, changed between words.
+                    if !talking && rough != (percent >= (if rough { 1 } else { 2 })) { rough = !rough; if std.mem.replace(mut enc, .None) is .Some(e) { e.close() } }
+                    if enc is .Some(e) { e.loss(percent) }
+                }
+                .Ring { on } => { ringing = on; ring_at = 0 }
+                .Report => { ears.with({ r => { r.on.store(r.on.load(.Relaxed) + 16, .Release) } }); report(speakers); std.sys.Stdio.eprintln("  device: state $state, ${gear.units.len()} units, takes ${ears.with({ r => r.last.load(.Relaxed) })} frames at once, ${ears.with({ r => r.tail.load(.Relaxed) }) / 96} ms played") }
+                .Quit => quit = true
+            }
+        }
+        // What should be open now. Nothing at all when there is nobody to hear and nothing to play.
+        let live = target.is_some() || testing
+        let busy = live || !clips.is_empty() || !speakers.is_empty() || ringing
+        if busy { idle_from = now }
+        // Muted for a while, the microphone itself is let go of. Not at once: opening it again takes a moment.
+        let resting = muted && !testing && wire.since(now, muted_at) >= 16000 * MS
+        let want: u64 = if live && !resting { 2 } else if busy || wire.since(now, idle_from) < 2000 * MS { 1 } else { 0 }
+        if wire.since(now, looked) > 1000 * MS {
+            looked = now
+            // A headset plugged in or taken away, when the system's choice is followed.
+            if !fake && state > 0 && (gear.say != device_id(play.device, false) || (state == 2 && gear.hear != device_id(cap.device, true))) { again = true }
+        }
+        if (want != state || again) && now >= retry {
+            shut(mut gear)
+            state = 0
+            again = false
+            if fake { state = want; ears.with({ r => r.on.store(r.on.load(.Relaxed) / 16 * 16 + want, .Release) }) } else if want > 0 {
+                match open(want == 2, cap, play, mic, ears, l.bell) {
+                    .Ok(g) => { gear = g; state = want; if reported & want != 0 { reported &= ~want; stage.tell(.Sound { news: .Problem { mic: want == 2, why: "" } }) } }
+                    .Err(why) => {
+                        if reported & want == 0 { reported |= want; stage.tell(.Sound { news: .Problem { mic: want == 2, why } }) }
+                        // Without a microphone people can still be heard.
+                        if want == 2 { if open(false, cap, play, mic, ears, l.bell) is .Ok(g) { gear = g; state = 1 } }
+                        retry = now + 3000 * MS
+                    }
+                }
+            }
+        }
+        // The microphone.
+        loop {
+            if !mic.with({ r => r.pull(mut frame) }) { break }
+            let sum: f32 = 0.0
+            for x in frame { sum += x * x }
+            let rms = std.f32.sqrt(sum / voice.FRAME.to_f32())
+            peak = std.f32.max(peak, rms)
+            let d = db(rms)
+            let speech = d > cap.level
+            if speech || (talking && d > cap.level - 6.0) { open_until = now + cap.delay.to_u64() * MS }
+            if held { open_until = now + (if cap.talk == .Push { cap.delay.to_u64() * MS / 2 } else { 0 }) }
+            let may = !muted && target.is_some()
+            let send = may && match cap.talk { .Push => held || (talking && now < open_until), .Voice => now < open_until, .Always => true }
+            if muted && speech && target.is_some() && cap.talk != .Push && wire.since(now, warned) > 30000 * MS { warned = now; clips.push(Clip { name: "stop_talking", at: std.u64.MAX }) }
+            if enc.is_none() && may { enc = voice.Encoder.open(music, rough, wire.bitrate(music)) }
+            if send {
+                if !talking {
+                    talking = true
+                    stage.tell(.Sound { news: .Me { talking: true } })
+                    // The first sound of a word is often too quiet to open the gate, so what came just before goes too.
+                    seq = seq.wrapping_sub(pre.len().to_u16())
+                    for p in pre { voice_out(l, target, mut enc, mut seq, p, false) }
+                    pre.clear()
+                }
+                voice_out(l, target, mut enc, mut seq, frame, false)
+            } else {
+                if talking { send_last(l, target, mut enc, mut seq); owed = 2; talking = false; stage.tell(.Sound { news: .Me { talking: false } }) }
+                // The numbers are a clock: they go on through silence. The end of a sentence took two of them in advance.
+                if owed > 0 { owed -= 1 } else { seq = seq.wrapping_add(1); pre.push(frame.clone()); if pre.len() > 3 { pre.drop_front(1) } }
+            }
+            if tape.is_some() && send { mine.append_copy(frame) }
+            if testing && !send { mine.clear() }
+        }
+        if state < 2 && talking { send_last(l, target, mut enc, mut seq); owed = 2; talking = false; stage.tell(.Sound { news: .Me { talking: false } }) }
+        // The shared screen's sound.
+        while share_pcm.len() >= 960 {
+            if share is .Some(c) { if share_enc is .Some(_) { let part = share_pcm.slice(0, 960); share_out(l, c, mut share_enc, mut share_seq, part) } }
+            share_pcm.drop_front(960)
+        }
+        if wire.since(now, level_at) > 50 * MS { level_at = now; if testing { stage.tell(.Sound { news: .Level { db: db(peak) } }) }; peak *= 0.6 }
+        // The ears: always a little ahead of what the device takes at once. Silence is left to the device.
+        let quiet = clips.is_empty() && !ringing && tape.is_none() && !speakers.view_of().any({ s => !s.still() })
+        if sounding == quiet { sounding = !quiet; ears.with({ r => r.asked.store(if sounding { 1 } else { 0 }, .Release) }) }
+        if state > 0 && sounding {
+            let need = ears.with({ r => r.last.load(.Relaxed) }) + AHEAD
+            while ears.with({ r => r.count() }) / 2 < need {
+                for x in mut mix { x = 0.0 }
+                let k: u64 = 0
+                while k < speakers.len() {
+                    let was = on.contains((speakers[k].conn, speakers[k].who))
+                    let now_on = speakers[k].play(past, mut mix, PIECE, now)
+                    if speakers[k].stream { k += 1; continue }
+                    if now_on != was {
+                        if now_on { on.push((speakers[k].conn, speakers[k].who)) } else { let w = (speakers[k].conn, speakers[k].who); on.retain { x => x != w } }
+                        stage.tell(.Sound { news: .Speaks { conn: speakers[k].conn, who: speakers[k].who, on: now_on } })
+                    }
+                    k += 1
+                }
+                let v = if deaf { 0.0 } else { factor(play.voice) }
+                for x in mut mix { x *= v }
+                if ringing && now >= ring_at { ring_at = now + 3000 * MS; clips.push(Clip { name: "~ring", at: 0 }) }
+                play_clips(mut clips, sounds, mut mix, factor(play.sounds))
+                if tape.is_some() { let w = std.bytes.Bytes.with_capacity(PIECE * 4); for i in 0..PIECE * 2 { let m: f32 = if i / 2 < mine.len() { mine[i / 2] } else { 0.0 }; w.push_u16_le((std.f32.clamp(mix[i] + m, -1.0, 1.0) * 32767.0).to_i16().to_u16()) }; let q = std.mem.replace(mut tape, .None); if move q is .Some(y) { let z = move y; tape_add(mut z, w, false); tape = .Some(move z) }; mine.drop_front(std.num.min(PIECE, mine.len())) }
+                // Gently round off anything too loud, rather than cutting it.
+                for x in mut mix { if x > 0.9 || x < -0.9 { let a = std.f32.abs(x); let y = 0.9 + 0.1 * std.f32.tanh((a - 0.9) * 10.0); x = if x < 0.0 { -y } else { y } } }
+                ears.with({ r => r.push(mix) })
+            }
+        }
+        // What needs doing next though nothing happens: a word that waits for the ones behind it, a ring, a closing device.
+        wake = now + 3600000 * MS
+        if state > 0 && !fake || again || (want != state) { wake = std.num.min(wake, std.num.max(looked + 1000 * MS, now + 8 * MS)) }
+        if sounding && state > 0 { wake = std.num.min(wake, now + 16 * MS) }
+        if state == 1 && !busy { wake = std.num.min(wake, idle_from + 2000 * MS) }
+        if !speakers.is_empty() { wake = std.num.min(wake, now + 1000 * MS) }
+        if muted && !resting && state == 2 { wake = std.num.min(wake, muted_at + 16000 * MS) }
+        if retry > now { wake = std.num.min(wake, retry) }
+        // Someone quiet for a minute costs nothing.
+        let k: u64 = 0
+        while k < speakers.len() { if speakers[k].total > 0 && !speakers[k].playing && speakers[k].idle(now) { if speakers.try_remove(k) is .Some(s) { s.close() } } else { k += 1 } }
+    }
+    ears.with({ r => r.on.store(9, .Release) })
+    shut(mut gear)
+    for s in move speakers { s.close() }
+    if move enc is .Some(e) { e.close() }
+    if move share_enc is .Some(e) { e.close() }
+    if move tape is .Some(t) { stop_tape(move t) }
+}
+
+priv fn play_clips(mut clips: Vec<Clip>, sounds: Map<str, Vec<f32>>, mut mix: Vec<f32>, gain: f32) {
+    for c in mut clips {
+        if c.name == "~ring" {
+            // The telephone bell: two tones beating against each other, twice.
+            for i in 0..PIECE {
+                let t = (c.at + i).to_f64() / 48000.0
+                let burst = t < 0.4 || (t >= 0.6 && t < 1.0)
+                if burst { let e = std.f64.min(std.f64.min((t % 0.6) * 60.0, (0.4 - t % 0.6) * 60.0), 1.0); let y = ((std.f64.sin(t * 6.283185307 * 440.0) + std.f64.sin(t * 6.283185307 * 480.0)) * 0.12 * e).to_f32() * gain; mix[i * 2] += y; mix[i * 2 + 1] += y }
+            }
+            c.at += PIECE
+            continue
+        }
+        // Counting up to its turn, past the end of the numbers and round to nought.
+        if c.at > std.u64.MAX / 2 { c.at = c.at.wrapping_add(PIECE); if c.at > std.u64.MAX / 2 { continue } }
+        if sounds.get_view(c.name) is .Some(w) { for i in 0..PIECE { if (c.at + i) * 2 < w.len() { mix[i * 2] += w[(c.at + i) * 2] * gain; mix[i * 2 + 1] += w[(c.at + i) * 2 + 1] * gain } } }
+        c.at += PIECE
+    }
+    clips.retain { c => if c.name == "~ring" { c.at < 48000 } else { c.at > std.u64.MAX / 2 || (sounds.get_view(c.name) is .Some(w) && c.at < w.len() / 2) } }
+}
+
+priv fn put(l: Lines, conn: u32, head: wire.VoiceHead, pcm: [f32], mut enc: voice.Encoder) needs { voice.Opus, net.Wake } {
+    let body = std.bytes.Bytes.with_capacity(400)
+    let at = wire.begin_media(mut body, wire.F_VOICE)
+    wire.put_voice(mut body, head)
+    if !enc.encode(pcm, mut body) { return }
+    wire.end_media(mut body, at)
+    let _ = l.net.try_send(.Media { conn, body })
+    net.ring(l.waker)
+}
+priv fn voice_out(l: Lines, to: Option<u32>, mut enc: Option<voice.Encoder>, mut seq: u16, pcm: [f32], last: bool) needs { voice.Opus, net.Wake } {
+    let .Some(conn) = to else { return }
+    let e = std.mem.replace(mut enc, .None)
+    let .Some(x) = move e else { return }
+    let en = move x
+    let flags = (if last { wire.V_LAST } else { 0 }) | (if en.channels == 2 { wire.V_STEREO } else { 0 })
+    if en.channels == 2 { let two: Vec<f32> = Vec.with_capacity(960); for s in pcm { two.push(s); two.push(s) }; put(l, conn, wire.VoiceHead { who: 0, seq, flags }, two, mut en) } else { put(l, conn, wire.VoiceHead { who: 0, seq, flags }, pcm, mut en) }
+    seq = seq.wrapping_add(1)
+    enc = .Some(move en)
+}
+priv fn send_last(l: Lines, to: Option<u32>, mut enc: Option<voice.Encoder>, mut seq: u16) needs { voice.Opus, net.Wake } {
+    let quiet: Vec<f32> = Vec.filled(voice.FRAME, 0.0f32)
+    // Twice, because the end of a sentence must not be missed.
+    voice_out(l, to, mut enc, mut seq, quiet, false)
+    voice_out(l, to, mut enc, mut seq, quiet, true)
+}
+priv fn share_out(l: Lines, conn: u32, mut enc: Option<voice.Encoder>, mut seq: u16, pcm: Vec<f32>) needs { voice.Opus, net.Wake } {
+    let e = std.mem.replace(mut enc, .None)
+    let .Some(x) = move e else { return }
+    let en = move x
+    put(l, conn, wire.VoiceHead { who: 0, seq, flags: wire.V_STREAM | wire.V_STEREO }, pcm, mut en)
+    seq = seq.wrapping_add(1)
+    enc = .Some(move en)
+}
+
+// ---- Recording ----
+
+priv fn wav_head(frames: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    let n = std.num.min(frames * 4, 0xffffff00).to_u32()
+    b.push_str("RIFF"); b.push_u32_le(n + 36); b.push_str("WAVEfmt "); b.push_u32_le(16); b.push_u16_le(1); b.push_u16_le(2); b.push_u32_le(48000); b.push_u32_le(192000); b.push_u16_le(4); b.push_u16_le(16); b.push_str("data"); b.push_u32_le(n)
+    b
+}
+priv fn start_tape(path: str) -> Option<Tape> needs { std.sys.Fs } {
+    let ok = try { std.sys.Fs.write(path, wav_head(0).into_vec())?; true } catch { _ => false }
+    if ok { .Some(Tape { path: path.clone(), frames: 0, held: std.bytes.Bytes.new() }) } else { .None }
+}
+/// Adds to the recording, going to the disk about twice a second.
+priv fn tape_add(mut t: Tape, w: [u8], now: bool) needs { std.sys.Fs } {
+    t.held.push_bytes(w)
+    t.frames += w.len() / 4
+    if t.held.len() < 96000 && !now { return }
+    let fd = std.sys.Fs.open(t.path, .Append) catch { _ => return }
+    let _ = try std.sys.Fs.write_all(fd, t.held)
+    std.sys.Fs.close_quiet(move fd)
+    t.held.clear()
+}
+priv fn stop_tape(move t: Tape) needs { std.sys.Fs } {
+    let x = move t
+    tape_add(mut x, "", true)
+    let fd = std.sys.Fs.open(x.path, .ReadWrite) catch { _ => return }
+    let _ = try std.sys.Fs.write_at(fd, 0, wav_head(x.frames))
+    std.sys.Fs.close_quiet(move fd)
+}
+
+pub fn Lines.close(move l: Lines) { let Lines { orders, net: n, waker, .. } = move l; std.sync.Receiver.release(move orders); std.sync.Sink.release(move n); net.drop_bell(move waker) }
+/// Plays the devices' part in a test, 128 frames at a time as they would, on a thread of its own.
+pub fn pretend(mic: std.sync.Shared<Ring>, ears: std.sync.Shared<Ring>, bell: mac.Obj) needs { Core, mac.Low, std.sys.Clock, std.sys.Stdio } {
+    let _ = Core.hurry(0x21, 0)
+    let ear = trial.Ear.new()
+    let tone: Vec<f32> = []
+    for i in 0..300u64 { tone.push(trial.voice(i)) }
+    let asked: u64 = 0
+    let x: Vec<f32> = Vec.filled(256, 0.0f32)
+    let stood = std.sys.Clock.now() / 1000 * 48 / 1000 / 128
+    loop {
+        stood += 1
+        let at = stood * 128 * 1000 / 48 * 1000
+        let state = ears.with({ r => r.on.load(.Acquire) })
+        if state == 9 { return }
+        std.sys.Clock.sleep(std.time.nanos(std.num.max(wire.since(at + (if state % 16 == 0 { 50 * MS } else { 0 }), std.sys.Clock.now()), 1)))
+        if state % 16 == 0 { stood = std.sys.Clock.now() / 1000 * 48 / 1000 / 128 }
+        let now = std.sys.Clock.now()
+        if state % 16 == 2 {
+            let m: Vec<f32> = Vec.with_capacity(128)
+            for i in 0..128u64 { m.push(if trial.speaks(at) { tone[(stood * 128 + i) % 300] } else { 0.0 }) }
+            push_ring(mic, m)
+            if mic.with({ q => q.count() >= voice.FRAME }) { let _ = mac.Low.signal(bell) }
+        }
+        if state % 16 > 0 {
+            let on = ears.with({ q => q.asked.load(.Relaxed) != 0 })
+            if pull_ring(ears, mut x, 256, 128) { ear.hear(x, now) } else { ear.hush(on) }
+            if ears.with({ q => q.low() }) { let _ = mac.Low.signal(bell) }
+        }
+        let n = state / 16
+        if n != asked { asked = n; std.sys.Stdio.eprintln("sound: mouth to ear ${trial.middle(ear.times) / 1000} ms (95%: ${trial.worst(ear.times) / 1000} ms) over ${ear.times.len()} words, ${ear.missed} of ${ear.total} pieces not ready") }
+    }
+}
+priv fn report(speakers: Vec<voice.Speaker>) needs { std.sys.Stdio } { for s in speakers { std.sys.Stdio.eprintln("  speaker ${s.who}: waits ${s.wait.to_u64()} ms, ${s.hidden} of ${s.total} pieces made up") } }

@@ -1,0 +1,568 @@
+/// The thread the app lives on: it takes in everything that happens, keeps the state, and draws the windows.
+namespace uplink
+
+priv const MS: u64 = 1000000
+
+pub struct Lines {
+    pub events: std.sync.Receiver<stage.Ev>
+    pub desk: stage.Desk
+    pub net: std.sync.Sink<net.Order>
+    pub look: std.sync.Sink<net.Order>
+    pub audio: std.sync.Sink<audio.Order>
+    pub audio_bell: mac.Obj
+    pub video: std.sync.Sink<video.Order>
+    pub video_bell: mac.Obj
+    pub waker: net.Bell
+    pub res: str
+    pub home: str
+    pub open: str
+    pub user: str
+}
+
+/// A window on screen.
+priv struct Win { key: u32, kind: Kind, sheet: u32, window: Option<mac.Obj>, layer: Option<mac.Obj>, number: i64, w: f32, h: f32, scale: f32, mem: kit.Mem, dirty: bool, wake: u64, last: u64, seen: bool, sized: (f32, f32, f32), shown: bool, cursor: kit.Cursor }
+/// Pictures the GPU may still be reading.
+priv struct Held { image: mac.Obj, luma: mac.Obj, chroma: mac.Obj, until: u64 }
+
+priv fn home_dir() -> str needs { std.sys.Env } { std.sys.Env.var("UPLINK_HOME") ?? "${std.sys.Env.var("HOME") ?? "."}/Library/Application Support/Uplink" }
+pub fn load_settings(dir: str, user: str) -> Settings needs { std.sys.Fs, std.sys.Random } {
+    if (try std.sys.Fs.read_text("$dir/settings.json")).ok() is .Some(t) { if read_settings(t) is .Some(s) { return s } }
+    // Settings that cannot be read are kept beside the new ones; they hold the old identity.
+    let _ = try std.sys.Fs.rename("$dir/settings.json", "$dir/settings.old.json")
+    let raw = std.sys.Random.bytes(32) catch { _ => [] }
+    Settings.new(user, wire.hex(raw))
+}
+pub fn save_settings(dir: str, s: Settings) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    let text = std.json.encode(s)
+    let pretty = std.json.format_pretty(text) catch { _ => text }
+    let ok = try { std.sys.Fs.write("$dir/settings.json.new", std.bytes.of_str(pretty))?; std.sys.Fs.rename("$dir/settings.json.new", "$dir/settings.json")?; true } catch { _ => false }
+}
+
+pub fn ui(l: Lines) needs { mac.Sys, mac.Kit, mac.Low, stage.Notes, video.Cap, photo.Img, audio.Core, net.Wake, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.Unsafe } {
+    let _ = audio.Core.hurry(0x21, 0)
+    let gpu = match (try gfx.Gpu.open()) { .Ok(g) => g, .Err(_) => return }
+    let icons = std.sys.Fs.read("${l.res}/art.z") catch { _ => [] }
+    let letters = match (try gfx.Letters.open(gpu.device, 2.0, icons)) { .Ok(x) => x, .Err(_) => return }
+    icons = []
+    let k = kit.Kit.new(move letters)
+    let a = App.new(load_settings(l.home, l.user))
+    a.dir = l.home.clone()
+    a.country = if mac.Sys.country(mac.Sys.locale(mac.Sys.c_locale())) is .Some(c) { mac.read_text(c) } else { "" }
+    a.zone = std.sys.Clock.zone_offset(std.sys.Clock.wall()) catch { _ => 0 }
+    a.wants_devices = true
+    a.setup()
+    a.save = false
+    a.sound("startup")
+    let wins: Vec<Win> = []
+    let next_key: u32 = 0
+    open_window(l, mut wins, mut next_key, .Main, "Uplink", (a.set.width, a.set.height))
+    let held: Vec<Held> = []
+    let rows: Vec<stage.Row> = []
+    let tags: Vec<act.Cmd> = []
+    let saved: u64 = 0
+    let paste_to: i64 = 0
+    let minute: u64 = 0
+    let alarm: u64 = 0
+    // The menu bar is made anew only after something that could change it.
+    let menus_due = true
+    let over = false
+    if !a.set.hotkeys.is_empty() { a.jobs.push(.Listen) }
+    if l.open.is_empty() && a.set.rejoin && !a.set.last.is_empty() { for m in a.set.marks.clone() { if m.address == a.set.last { a.connect(m, "") } } }
+    if !l.open.is_empty() { a.act(.OpenUrl { url: l.open.clone() }) }
+    while !over {
+        let now = std.sys.Clock.now()
+        // Asleep until something happens, or until the next thing that comes with time.
+        let until = now + 3600000 * MS
+        for w in wins { if w.dirty && w.seen { until = now }; if w.wake != 0 && w.wake < until && w.seen { until = w.wake } }
+        if alarm != 0 { until = std.num.min(until, alarm) }
+        if a.save { until = std.num.min(until, saved + 1000 * MS) }
+        for h in held { if h.until != 0 { until = std.num.min(until, h.until + MS) } }
+        let first = l.events.recv_timeout(if until > now { until - now } else { 1 })
+        let pool = mac.Sys.pool_push()
+        a.now = std.sys.Clock.now()
+        a.unix = (std.sys.Clock.wall().ns / 1000000000).to_u64()
+        let queue: Vec<stage.Ev> = []
+        if move first is .Ok(e) { queue.push(move e) }
+        // Everything already waiting, but only so much before drawing.
+        while queue.len() < 512 { match l.events.try_recv() { .Ok(e) => queue.push(move e), .Err(_) => break } }
+        for e in queue { if !(e is .Mouse { .. } || e is .Video { .. } || e is .Sound { .. } || e is .Size { .. }) { menus_due = true } }
+        for e in move queue {
+            match move e {
+                .Opened { key, window, layer, number, w, h, scale } => {
+                    for x in mut wins { if x.key == key { x.window = .Some(window); x.layer = .Some(layer); x.number = number; x.w = w; x.h = h; x.scale = scale; x.dirty = true; x.seen = true; mac.Sys.set_device(layer, gpu.device); if x.kind != .Theatre { mac.Sys.set_buffers(layer, 2) } } }
+                    // A dialog closed before macOS had made it.
+                    if !wins.view_of().any({ x => x.key == key }) { l.desk.ask(.Close { window }) }
+                }
+                .Closed { .. } => {}
+                .Size { window, w, h, scale } => for x in mut wins { if x.number == window { x.w = w; x.h = h; x.scale = scale; x.dirty = true; x.shown = false; if x.kind == .Main { a.set.width = w; a.set.height = h; a.save = true } } }
+                .Active { window, on } => { for x in mut wins { if x.number == window { x.mem.input.active = on; x.dirty = true; if !on { x.mem.popup = .None; x.mem.grip = 0; x.mem.input.held = false } } }; a.front = wins.view_of().any({ x => x.mem.input.active && x.number != 0 }); if on { a.wants_devices = true; a.missed = 0; a.jobs.push(.Badge { text: "" }) } }
+                .Seen { window, on } => for x in mut wins { if x.number == window { x.seen = on; if on { x.dirty = true } } }
+                .Mouse { window, kind, x, y, clicks, wheel, mods } => {
+                    if kind == 100 { closed(mut a, wins, window); continue }
+                    let n = wins.find_index({ q => q.number == window })
+                    if n is .Some(i) {
+                        wins[i].mem.input.x = if kind == 9 { -1.0 } else { x }
+                        wins[i].mem.input.y = if kind == 9 { -1.0 } else { y }
+                        wins[i].mem.input.mods = mods
+                        wins[i].dirty = true
+                        match kind {
+                            1 => { wins[i].mem.input.press = true; wins[i].mem.input.held = true; wins[i].mem.input.twice = clicks == 2 }
+                            2 => { wins[i].mem.input.release = true; wins[i].mem.input.held = false }
+                            3 => wins[i].mem.input.right = true
+                            22 => wins[i].mem.input.wheel += wheel
+                            _ => {}
+                        }
+                        // Pressing and letting go each need a look at the controls of their own.
+                        if kind <= 3 { pass(l, mut k, mut a, mut wins, i, tags) }
+                    }
+                }
+                .Key { window, key } => {
+                    if a.catching { continue }
+                    if key.mods.main() && key.text == "v" { paste_to = window; l.desk.ask(.Read); continue }
+                    if wins.find_index({ q => q.number == window }) is .Some(i) { wins[i].mem.input.mods = key.mods; wins[i].mem.input.keys.push(key); pass(l, mut k, mut a, mut wins, i, tags) }
+                }
+                .Text { window, text } => if !a.catching { if wins.find_index({ q => q.number == window }) is .Some(i) { wins[i].mem.input.typed.push(text); pass(l, mut k, mut a, mut wins, i, tags) } }
+                .Marked { window, text } => for x in mut wins { if x.number == window { x.mem.input.marked = text.clone(); x.dirty = true } }
+                .Clip { text } => { k.clip = text; if wins.find_index({ q => q.number == paste_to }) is .Some(i) { wins[i].mem.input.keys.push(kit.Key { code: 9, text: "v", mods: kit.Mods { cmd: true }, again: false }); pass(l, mut k, mut a, mut wins, i, tags) } }
+                .Menu { tag } => {
+                    if tag == -1 { for x in wins { if x.kind == .Main { if x.window is .Some(w) { l.desk.ask(.Front { window: w }) } } } }
+                    else if tag >= 100000 {
+                        // The Edit menu types its keys into whatever has the focus.
+                        let c = ["x", "c", "v", "a", "z"][(tag - 100000).to_u64()].clone()
+                        for x in wins { if x.mem.input.active { paste_to = x.number } }
+                        if c == "v" { l.desk.ask(.Read) } else if wins.find_index({ q => q.number == paste_to }) is .Some(i) { wins[i].mem.input.keys.push(kit.Key { code: 0, text: c, mods: kit.Mods { cmd: true }, again: false }); pass(l, mut k, mut a, mut wins, i, tags) }
+                    } else if tag >= 0 && tag.to_u64() < tags.len() { a.act(tags[tag.to_u64()]); all_dirty(mut wins) }
+                }
+                .Global { code, mods, down } => { global_key(mut a, code, mods, down); all_dirty(mut wins) }
+                .Url { url } => { a.act(.OpenUrl { url }); all_dirty(mut wins) }
+                .File { id, path } => { picked(mut a, id, path); all_dirty(mut wins) }
+                .Dropped { path } => { drop_file(mut a, path); all_dirty(mut wins) }
+                .Quit => a.quit = true
+                .Script { line } => { play(l, gpu, mut k, mut a, mut wins, tags, line); all_dirty(mut wins) }
+                .Net { conn, news } => {
+                    let was = standing_of(a)
+                    let small = news is .Pulse { .. } || news is .Sent { .. }
+                    a.net_news(conn, move news)
+                    if !small || was != standing_of(a) { all_dirty(mut wins) }
+                }
+                .Sound { news } => {
+                    let level = news is .Level { .. }
+                    a.sound_news(news)
+                    for x in mut wins { if (!level && x.kind == .Main) || (level && x.kind == .Settings) { x.dirty = true } }
+                }
+                .Video { news } => { if l.desk.hidden { if news is .Picture { image, .. } { a.ages.push(trial.age(image, std.sys.Clock.now())) } }; film_news(gpu, mut a, mut wins, mut held, move news) }
+            }
+        }
+        alarm = a.tick()
+        work(l, mut a, gpu)
+        // Dialogs come and go with their sheets.
+        for i in 0..a.sheets.len() {
+            // One without a number has no window yet.
+            if a.sheets[i].mark == 0 && !a.sheets[i].done { let room = room_for(a.sheets[i].kind); open_sheet(l, mut wins, mut next_key, mut a.sheets[i], (room.0, room.1)) }
+        }
+        a.sheets.retain { s => !(s.mark == 0 && s.done) }
+        for w in 0..wins.len() {
+            if wins[w].sheet == 0 { continue }
+            let mark = wins[w].sheet
+            let gone = !a.sheets.view_of().any({ s => s.mark == mark && !s.done })
+            if gone {
+                if a.sheets.find_index({ s => s.mark == mark }) is .Some(i) { let _ = a.sheets.try_remove(i) }
+                if wins[w].window is .Some(o) { l.desk.ask(.Close { window: o }) }
+                wins[w].key = std.u32.MAX
+            }
+        }
+        wins.retain { w => w.key != std.u32.MAX }
+        let theatre = wins.find_index({ w => w.kind == .Theatre })
+        if a.apart && theatre.is_none() { open_window(l, mut wins, mut next_key, .Theatre, "Uplink", (1280.0, 780.0)) }
+        if !a.apart { if theatre is .Some(t) { if wins[t].window is .Some(o) { l.desk.ask(.Close { window: o }) }; let _ = wins.try_remove(t); all_dirty(mut wins) } }
+        // Durations on show count up: by the second while they show seconds, and by the minute after.
+        let unit: u64 = if a.counts() { 1 } else { 60 }
+        if a.unix / unit != minute { minute = a.unix / unit; for w in mut wins { if w.kind == .Main { w.dirty = true } } }
+        if a.front && a.live() { alarm = sooner(alarm, a.now + (unit - a.unix % unit) * 1000 * MS) }
+        if menus_due { menus_due = false; let fresh = menu_rows(a, mut tags); if fresh != rows { rows = fresh.clone(); l.desk.ask(.Menu { rows: fresh }) } }
+        for i in 0..wins.len() {
+            if wins[i].window.is_none() || !wins[i].seen { continue }
+            if wins[i].wake != 0 && a.now >= wins[i].wake { wins[i].dirty = true }
+            if !wins[i].dirty { continue }
+            pass(l, mut k, mut a, mut wins, i, tags)
+            show(l, gpu, k, mut wins[i])
+        }
+        if a.ask_health() { alarm = sooner(alarm, a.now + 4096 * MS) }
+        work(l, mut a, gpu)
+        let old = a.now
+        let n: u64 = 0
+        while n < held.len() { if held[n].until != 0 && held[n].until < old { if held.try_remove(n) is .Some(h) { mac.Sys.release(h.luma); mac.Sys.release(h.chroma); video.Cap.release_image(h.image) } } else { n += 1 } }
+        if a.save && wire.since(a.now, saved) > 1000 * MS { a.save = false; saved = a.now; save_settings(a.dir, a.set) }
+        if a.quit {
+            for c in a.conns { let _ = l.net.try_send(.Close { conn: c.id, reason: "leaving" }) }
+            net.ring(l.waker)
+            save_settings(a.dir, a.set)
+            let _ = l.video.try_send(.Quit)
+            let _ = mac.Low.signal(l.video_bell)
+            let _ = l.audio.try_send(.Quit)
+            let _ = mac.Low.signal(l.audio_bell)
+            // Long enough for the goodbye to leave.
+            std.sys.Clock.sleep(std.time.millis(64))
+            stage.verdict(true)
+            over = true
+        }
+        mac.Sys.pool_pop(pool)
+    }
+}
+
+/// What of the numbers that come by themselves is on show, to tell when it changed.
+priv fn standing_of(a: App) -> (u32, u64) { if a.conns.is_empty() { (0, 0) } else { let n: u64 = 0; for j in a.conns[a.at].jobs { if !j.over && j.size > 0 { n += j.done * 100 / j.size + 1 } }; (a.conns[a.at].ping, n) } }
+priv fn all_dirty(mut wins: Vec<Win>) { for w in mut wins { w.dirty = true } }
+priv fn new_win(key: u32, kind: Kind, sheet: u32) -> Win { Win { key, kind, sheet, window: .None, layer: .None, number: 0, w: 0.0, h: 0.0, scale: 2.0, mem: kit.Mem.new(), dirty: false, wake: 0, last: 0, seen: false, sized: (0.0, 0.0, 0.0), shown: false, cursor: .Arrow } }
+priv fn open_window(l: Lines, mut wins: Vec<Win>, mut next: u32, kind: Kind, title: str, size: (f32, f32)) needs { mac.Sys, mac.Low, stage.Notes } {
+    let key = next
+    next += 1
+    wins.push(new_win(key, kind, 0))
+    let r = room_for(kind)
+    l.desk.ask(.Open { key, title: title.clone(), w: size.0, h: size.1, least: if kind == .Main { (610.0, 640.0) } else { (480.0, 300.0) }, size: r.2, over: 0 })
+}
+priv fn open_sheet(l: Lines, mut wins: Vec<Win>, mut next: u32, mut s: Sheet, size: (f32, f32)) needs { mac.Sys, mac.Low, stage.Notes } {
+    let key = next
+    next += 1
+    s.mark = key
+    wins.push(new_win(key, s.kind, key))
+    l.desk.ask(.Open { key, title: s.title.clone(), w: size.0, h: size.1, least: size, size: room_for(s.kind).2, over: 0 })
+}
+priv fn closed(mut a: App, wins: Vec<Win>, window: i64) {
+    for w in wins {
+        if w.number != window { continue }
+        if w.kind == .Main { if w.window is .Some(o) { a.jobs.push(.Hide { window: o }) } } else if w.kind == .Theatre { a.apart = false } else { for s in mut a.sheets { if s.mark == w.sheet { if s.kind == .Ring { a.orders.push(.Say { conn: s.n[1].to_u32(), up: .Answer { client: s.n[0].to_u16(), yes: false } }) }; if s.kind == .Settings { a.catching = false; a.sounds.push(.Test { on: false }) }; s.done = true } } }
+    }
+}
+
+/// One look over a window: everything draws itself and answers to what was pressed.
+priv fn pass(l: Lines, mut k: kit.Kit, mut a: App, mut wins: Vec<Win>, i: u64, tags: Vec<act.Cmd>) needs { mac.Sys, mac.Low, stage.Notes, std.sys.Clock } {
+    if wins[i].w < 1.0 { return }
+    let now = std.sys.Clock.now()
+    a.now = now
+    std.mem.swap(mut k.m, mut wins[i].mem)
+    k.now = wins[i].last
+    wins[i].last = now
+    let busy = k.m.input.press || k.m.input.release || k.m.input.right || !k.m.input.keys.is_empty() || !k.m.input.typed.is_empty()
+    k.begin(wins[i].w, wins[i].h, wins[i].scale, now)
+    if wins[i].kind == .Main {
+        main_window(mut k, mut a)
+    } else if wins[i].kind == .Theatre { let s = sheet(.Theatre, ""); dialog(mut k, mut a, mut s) }
+    else {
+        let mark = wins[i].sheet
+        if a.sheets.find_index({ s => s.mark == mark }) is .Some(n) {
+            // Taken out while it runs, since what it does may open others.
+            let s = std.mem.replace(mut a.sheets[n], sheet(.About, ""))
+            a.sheets[n].mark = mark
+            dialog(mut k, mut a, mut s)
+            if a.sheets.find_index({ q => q.mark == mark }) is .Some(m) { a.sheets[m] = move s }
+        }
+    }
+    k.finish()
+    for u in std.mem.replace(mut a.ask, []) { a.up(u.clone()) }
+    let chosen = std.mem.replace(mut k.chosen, .None)
+    if chosen is .Some(c) { a.act(c) }
+    if std.mem.replace(mut k.copied, .None) is .Some(t) { a.jobs.push(.Copy { text: t.clone() }); k.clip = t }
+    // Keys nobody used are shortcuts.
+    let keys = std.mem.replace(mut k.m.input.keys, [])
+    for key in keys { shortcut(mut a, key) }
+    if k.cursor != wins[i].cursor && k.m.input.active { wins[i].cursor = k.cursor; a.jobs.push(.Cursor { which: k.cursor }) }
+    if !k.m.input.marked.is_empty() { a.jobs.push(.Caret { x: k.caret_at.x, y: k.caret_at.y, h: k.caret_at.h }) }
+    k.m.input.clear()
+    wins[i].wake = k.again
+    std.mem.swap(mut k.m, mut wins[i].mem)
+    wins[i].dirty = false
+    if busy || chosen.is_some() { for w in mut wins { w.dirty = true } }
+}
+
+priv fn show(l: Lines, gpu: gfx.Gpu, k: kit.Kit, mut w: Win) needs { mac.Sys, mac.Low } {
+    // A hidden test draws only when it plays at being in front, into layers no window shows.
+    if l.desk.hidden && !w.mem.input.active { return }
+    let .Some(layer) = w.layer else { return }
+    if w.sized != (w.w, w.h, w.scale) { w.sized = (w.w, w.h, w.scale); mac.Sys.set_drawable(layer, mac.Pair { x: (w.w * w.scale).to_f64(), y: (w.h * w.scale).to_f64() }) }
+    let .Some(d) = mac.Sys.next_drawable(layer) else { return }
+    if gpu.encode(k.c, k.l, mac.Sys.target(d), false) is .Some(cmd) {
+        mac.Sys.present(cmd, d)
+        mac.Sys.commit(cmd)
+        // macOS is waiting to show a new window, or to move the edge of one.
+        if !w.shown { w.shown = true; mac.Sys.wait_scheduled(cmd); let _ = mac.Low.signal(l.desk.frame) }
+    }
+}
+
+// ---- Handing work on ----
+
+priv fn work(l: Lines, mut a: App, gpu: gfx.Gpu) needs { mac.Sys, mac.Kit, mac.Low, stage.Notes, net.Wake, photo.Img, audio.Core, std.sys.Fs, std.sys.Random } {
+    if a.wants_devices { a.wants_devices = false; let now = audio.devices(); if now != a.devices { a.devices = now } }
+    let sent = !a.orders.is_empty()
+    for o in std.mem.replace(mut a.orders, []) { if o is .Open { .. } { let _ = l.look.try_send(o.clone()) } else { let _ = l.net.try_send(o.clone()) } }
+    if sent { net.ring(l.waker) }
+    if !a.sounds.is_empty() { for o in std.mem.replace(mut a.sounds, []) { let _ = l.audio.try_send(o.clone()) }; let _ = mac.Low.signal(l.audio_bell) }
+    if !a.shows.is_empty() { for o in std.mem.replace(mut a.shows, []) { let _ = l.video.try_send(o.clone()) }; let _ = mac.Low.signal(l.video_bell) }
+    for j in std.mem.replace(mut a.jobs, []) { l.desk.ask(j.clone()) }
+    for p in std.mem.replace(mut a.pictures, []) { if photo.texture(gpu.device, p.1) is .Some(t) { for f in a.faces { if f.uid == p.0 { if f.art is .Some(o) { mac.Sys.release(o) } } }; a.faces.retain { f => f.uid != p.0 }; a.faces.push(Face { uid: p.0.clone(), stamp: 0, art: .Some(t) }) } }
+    for w in std.mem.replace(mut a.writes, []) {
+        let part = "${w.0}.part"
+        let ok = try { let fd = std.sys.Fs.open(part, .Append)?; defer std.sys.Fs.close_quiet(move fd); std.sys.Fs.write_all(fd, w.1)?; true } catch { _ => false }
+        if w.2 && ok { let _ = try std.sys.Fs.rename(part, w.0) }
+    }
+}
+
+/// What a file panel came back with.
+priv fn picked(mut a: App, id: u32, path: str) needs { std.sys.Fs, mac.Sys, mac.Kit, photo.Img } {
+    match id {
+        1 => { let b = std.sys.Fs.read(path) catch { _ => return }; if photo.shrink(b) is .Some(png) { a.up(.Avatar { png }) } }
+        2 => { a.recording = true; a.sounds.push(.Record { path: path.clone() }); a.tell_status() }
+        3 => {
+            let f = a.want_file.clone()
+            if a.conn(f.0) is .Some(i) {
+                let job = a.next
+                a.next += 1
+                let _ = try std.sys.Fs.remove("$path.part")
+                a.conns[i].jobs.push(Job { id: job, name: base_name(f.2), path: path.clone(), up: false, size: f.3, done: 0, over: false, why: "" })
+                a.orders.push(.Say { conn: f.0, up: .Fetch { job, channel: f.1, path: f.2 } })
+                
+            }
+        }
+        4 => { let _ = send_file(mut a, a.want_file.0, a.want_file.1, a.want_file.2.clone(), path) }
+        _ => {}
+    }
+}
+fn base_name(p: str) -> str { let i = p.rfind("/") catch { _ => return p.clone() }; p[i + 1..p.len()].clone() }
+priv fn send_file(mut a: App, conn: u32, channel: u32, folder: str, path: str) -> Option<u32> needs { std.sys.Fs } {
+    let .Some(i) = a.conn(conn) else { return .None }
+    let st = std.sys.Fs.stat(path) catch { _ => return .None }
+    if st.kind is .Dir { return .None }
+    let job = a.next
+    a.next += 1
+    let name = base_name(path)
+    a.conns[i].jobs.push(Job { id: job, name: name.clone(), path: path.clone(), up: true, size: st.len, done: 0, over: false, why: "" })
+    a.orders.push(.Bulk { conn, up: .Store { job, channel, path: "$folder/$name", size: st.len } })
+    a.orders.push(.File { conn, job, path: path.clone(), size: st.len })
+    .Some(job)
+}
+/// A file dropped on the window goes to the channel, and everyone there is told.
+priv fn drop_file(mut a: App, path: str) needs { std.sys.Fs } {
+    if !a.live() { return }
+    let here = a.conns[a.at].here()
+    if send_file(mut a, a.conns[a.at].id, here, "", path) is .Some(job) { a.sharing.push((job, here, base_name(path), (std.sys.Fs.stat(path) catch { _ => return }).len)) }
+}
+
+priv fn film_news(gpu: gfx.Gpu, mut a: App, mut wins: Vec<Win>, mut held: Vec<Held>, move n: video.News) needs { mac.Sys, video.Cap } {
+    match n {
+        .Picked => {}
+        .Started { kind, w, h, fps } => {
+            if !a.showing.contains(kind) { a.showing.push(kind) }
+            let sound = kind == .Screen && a.set.stream_sound
+            a.up(.Show { showing: wire.Showing { kind, w, h, fps, sound }, on: true })
+            if sound && a.live() { a.sounds.push(.Share { conn: .Some(a.conns[a.at].id) }) }
+        }
+        .Stopped { kind, why } => { if !why.is_empty() && a.conns.len() > 0 { a.write(a.at, "wrong", rich.quote(why), WRONG) }; if a.showing.contains(kind) { a.stop_showing(kind) } else { a.shows.push(.Uncast { kind }) } }
+        .Rate { .. } => {}
+        .Picture { conn, who, kind, image, w, h } => {
+            let me = if a.conn(conn) is .Some(i) { a.conns[i].you } else { 0 }
+            let id = if who == 0 { me } else { who }
+            let want = a.conn(conn) is .Some(i) && a.conns[i].watching.contains((id, kind))
+            let made: Option<(mac.Obj, mac.Obj)> = .None
+            if want { if video.Cap.surface(image) is .Some(s) {
+                let l = video.Cap.film_texture(gpu.device, mac.Sys.describe_texture(mac.Sys.c_texture(), 10, w.to_u64(), h.to_u64(), false), s, 0)
+                let c = video.Cap.film_texture(gpu.device, mac.Sys.describe_texture(mac.Sys.c_texture(), 30, w.to_u64() / 2, h.to_u64() / 2, false), s, 1)
+                if l is .Some(x) { if c is .Some(y) { made = .Some((x, y)) } else { mac.Sys.release(x) } }
+            } }
+            let .Some(t) = made else { video.Cap.release_image(image); return }
+            // The picture before stays until the GPU is surely done with it.
+            for f in a.films { if f.0 == conn && f.1 == id && f.2 == kind { for x in mut held { if x.luma == f.3.luma { x.until = a.now + 100 * MS } } } }
+            a.films.retain { f => !(f.0 == conn && f.1 == id && f.2 == kind) }
+            a.films.push((conn, id, kind, gfx.Film { luma: t.0, chroma: t.1 }, w, h, a.now))
+            held.push(Held { image, luma: t.0, chroma: t.1, until: 0 })
+            for x in mut held { if x.until == 0 && !a.films.view_of().any({ f => f.3.luma == x.luma }) { x.until = a.now + 100 * MS } }
+            for x in mut wins { if (a.apart && x.kind == .Theatre) || (!a.apart && x.kind == .Main) { x.dirty = true } }
+        }
+    }
+}
+
+// ---- Keys ----
+
+/// The menus' keys, with Control as on Windows or Command as here.
+pub fn shortcut(mut a: App, key: kit.Key) {
+    let m = key.mods
+    if key.again { return }
+    if m.alt && !m.main() && key.code == 35 { a.act(.Settings { page: 0 }); return }
+    if !m.main() || m.alt { return }
+    let c: act.Cmd = if m.shift {
+        match key.code { 46 => .MicMute, 2 => .SoundMute, 1 => .Screen, 15 => .Record, _ => return }
+    } else {
+        match key.code { 1 => .Connect, 2 => .Disconnect, 12 => .Quit, 13 => .CloseTab, 3 => .Find, 43 => .Settings { page: 0 }, 120 => .People, _ => return }
+    }
+    a.act(c)
+}
+
+pub fn key_name(code: u16, m: u32) -> str {
+    let s = ""
+    if m & 2 != 0 { s.push("⌃") }
+    if m & 4 != 0 { s.push("⌥") }
+    if m & 1 != 0 { s.push("⇧") }
+    if m & 8 != 0 { s.push("⌘") }
+    if code >= 1000 { return "${s}Mouse ${code - 999}" }
+    const_name(mut s, code)
+    s
+}
+fn const_name(mut s: str, code: u16) {
+    let letters = ["A", "S", "D", "F", "H", "G", "Z", "X", "C", "V", "§", "B", "Q", "W", "E", "R", "Y", "T", "1", "2", "3", "4", "6", "5", "=", "9", "7", "-", "8", "0", "]", "O", "U", "[", "I", "P", "Return", "L", "J", "'", "K", ";", "\\", ",", "/", "N", "M", ".", "Tab", "Space", "`"]
+    let c = code.to_u64()
+    if c < letters.len() { s.push(letters[c]); return }
+    s.push(match code { 51 => "Backspace", 53 => "Escape", 54 => "Right ⌘", 55 => "Left ⌘", 56 => "Left ⇧", 57 => "Caps Lock", 58 => "Left ⌥", 59 => "Left ⌃", 60 => "Right ⇧", 61 => "Right ⌥", 62 => "Right ⌃", 63 => "fn", 122 => "F1", 120 => "F2", 99 => "F3", 118 => "F4", 96 => "F5", 97 => "F6", 98 => "F7", 100 => "F8", 101 => "F9", 109 => "F10", 103 => "F11", 111 => "F12", 105 => "F13", 107 => "F14", 113 => "F15", 123 => "Left", 124 => "Right", 125 => "Down", 126 => "Up", _ => "Key $code" })
+}
+fn is_modifier(code: u16) -> bool { code >= 54 && code <= 63 }
+fn bits_of(m: kit.Mods) -> u32 { (if m.shift { 1 } else { 0 }) | (if m.ctrl { 2 } else { 0 }) | (if m.alt { 4 } else { 0 }) | (if m.cmd { 8 } else { 0 }) }
+
+fn global_key(mut a: App, code: u16, mods: kit.Mods, down: bool) {
+    if a.catching {
+        // A modifier counts when it is let go of with nothing else pressed; anything else, at once.
+        if code == kit.ESCAPE { return }
+        if is_modifier(code) { if !down { a.caught = .Some((code, 0, key_name(code, 0))) } } else if down { let m = bits_of(mods); a.caught = .Some((code, m, key_name(code, m))) }
+        return
+    }
+    for h in a.set.hotkeys.clone() {
+        if h.code != code { continue }
+        let holds = h.deed == .PushToTalk || h.deed == .PushToMute
+        // Letting go counts whatever else is held by then.
+        if down && !is_modifier(code) && !holds && h.mods != bits_of(mods) { continue }
+        if down && holds && h.mods & ~bits_of(mods) != 0 { continue }
+        if holds {
+            let had = a.held.contains(h.deed)
+            if down && !had { a.held.push(h.deed) } else if !down && had { a.held.retain { d => d != h.deed } } else { continue }
+            if h.deed == .PushToTalk { a.sound(if down { "mic_click_on" } else { "mic_click_off" }) }
+            a.gate()
+            a.aim_voice()
+        } else if down {
+            match h.deed {
+                .MuteMic => a.act(.MicMute), .MuteSound => a.act(.SoundMute), .Away => a.act(.Away), .HangUp => a.act(.HangUp)
+                .Volume | .VolumeDown => { a.set.ears.voice = std.f32.clamp(a.set.ears.voice + (if h.deed == .Volume { 2.0 } else { -2.0 }), -40.0, 6.0); a.setup() }
+                _ => {}
+            }
+        }
+    }
+}
+
+// ---- The menu bar ----
+
+priv fn add_rows(items: Vec<kit.Item>, depth: u32, mut rows: Vec<stage.Row>, mut tags: Vec<act.Cmd>) {
+    for it in items {
+        if it.label == "-" { rows.push(plain_row(depth, "-", "", 0, 0)); continue }
+        let (key, mods) = native_key(it.key)
+        rows.push(stage.Row { depth, title: it.label.clone(), key, mods, tag: tags.len().to_i64(), on: it.on, tick: it.tick ?? false, sub: !it.sub.is_empty() })
+        tags.push(it.cmd.clone())
+        if !it.sub.is_empty() { add_rows(it.sub, depth + 1, mut rows, mut tags) }
+    }
+}
+fn plain_row(depth: u32, title: str, key: str, mods: u64, tag: i64) -> stage.Row { stage.Row { depth, title: title.clone(), key: key.clone(), mods, tag, on: true, tick: false, sub: false } }
+fn sub_row(title: str) -> stage.Row { stage.Row { depth: 0, title: title.clone(), key: "", mods: 0, tag: 0, on: true, tick: false, sub: true } }
+/// "Ctrl+Shift+O" as the menu bar wants it: Command in Control's place.
+fn native_key(k: str) -> (str, u64) {
+    if k.is_empty() { return ("", 0) }
+    let mods: u64 = 0
+    let last = ""
+    for p in k.split("+") { match p { "Ctrl" => mods |= 0x100000, "Shift" => mods |= 0x20000, "Alt" => mods |= 0x80000, _ => last = p.clone() } }
+    // Function keys are letters from a private part of Unicode.
+    if last.len() == 2 && last.starts_with("F") { let s = ""; s.push_scalar(0xf703 + (last.byte(1) - '0').to_u32()); return (s, mods) }
+    (last.lower(), mods)
+}
+fn menu_rows(a: App, mut tags: Vec<act.Cmd>) -> Vec<stage.Row> {
+    tags.clear()
+    let rows: Vec<stage.Row> = [sub_row("Uplink")]
+    add_rows([kit.item("About Uplink", "", "", .About), kit.rule()], 1, mut rows, mut tags)
+    rows.push(plain_row(1, "Settings…", ",", 0x100000, tags.len().to_i64()))
+    tags.push(.Settings { page: 0 })
+    for r in [("-", "", 0u64, 0i64), ("Hide Uplink", "h", 0x100000, -10), ("Hide Others", "h", 0x180000, -11), ("Show All", "", 0, -12), ("-", "", 0, 0), ("Quit Uplink", "q", 0x100000, -13)] { rows.push(plain_row(1, r.0, r.1, r.2, r.3)) }
+    for n in 0..menus.NAMES.len() {
+        // Edit goes where Mac users look for it.
+        if n == 1 { rows.push(sub_row("Edit")); for r in [("Undo", "z", 100004i64), ("-", "", 0), ("Cut", "x", 100000), ("Copy", "c", 100001), ("Paste", "v", 100002), ("Select All", "a", 100003)] { rows.push(plain_row(1, r.0, r.1, 0x100000, r.2)) } }
+        rows.push(sub_row(menus.NAMES[n]))
+        if n == 2 { for r in [("Minimize", "m", 0x100000u64, -14i64), ("Zoom", "", 0, -15), ("Enter Full Screen", "f", 0x140000, -17)] { rows.push(plain_row(1, r.0, r.1, r.2, r.3)) } }
+        let items = menus.build(a, n)
+        // The Mac has its own places for these.
+        items.retain { i => !(i.cmd is .About) && (i.on || !(i.cmd is .None) || i.label == "-") }
+        if n == 2 && !items.is_empty() { rows.push(plain_row(1, "-", "", 0, 0)) }
+        while items.len() > 0 && items[items.len() - 1].label == "-" { let _ = items.try_pop() }
+        add_rows(items, 1, mut rows, mut tags)
+        if n == 2 { rows.push(plain_row(1, "-", "", 0, 0)); rows.push(plain_row(1, "Bring All to Front", "", 0, -16)) }
+    }
+    rows
+}
+
+pub fn Lines.close(move l: Lines) { let Lines { events, desk, net: a, look, audio: b, video: c, waker, .. } = move l; std.sync.Receiver.release(move events); desk.close(); std.sync.Sink.release(move a); std.sync.Sink.release(move look); std.sync.Sink.release(move b); std.sync.Sink.release(move c); net.drop_bell(move waker) }
+
+/// Does one line of a test's script.
+priv fn play(l: Lines, gpu: gfx.Gpu, mut k: kit.Kit, mut a: App, mut wins: Vec<Win>, tags: Vec<act.Cmd>, line: str) needs { photo.Img, mac.Kit, mac.Sys, mac.Low, stage.Notes, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let w: Vec<str> = []
+    for p in line.split(" ") { w.push(p.clone()) }
+    let rest = if w.len() > 1 { line[w[0].len() + 1..line.len()].clone() } else { "" }
+    let top = wins.len() - 1
+    match w[0] {
+        "connect" => a.act(.OpenUrl { url: rest })
+        "quiet" => a.set.sounds = 0
+        "say" => a.up(.Say { scope: .Channel, text: rest })
+        "click" | "right" | "twice" => {
+            let (x, y) = ((std.num.parse_f64(w[1]) ?? 0.0).to_f32(), (std.num.parse_f64(w[2]) ?? 0.0).to_f32())
+            let i = if w.len() > 3 { 0 } else { top }
+            wins[i].mem.input.x = x
+            wins[i].mem.input.y = y
+            wins[i].mem.input.active = true
+            if w[0] == "right" { wins[i].mem.input.right = true } else { wins[i].mem.input.press = true; wins[i].mem.input.held = true; wins[i].mem.input.twice = w[0] == "twice" }
+            pass(l, mut k, mut a, mut wins, i, tags)
+            wins[i].mem.input.release = true
+            wins[i].mem.input.held = false
+            pass(l, mut k, mut a, mut wins, i, tags)
+        }
+        "type" => { wins[top].mem.input.typed.push(rest); pass(l, mut k, mut a, mut wins, top, tags) }
+        "key" => { let m = if w.len() > 2 { w[2].clone() } else { "" }; wins[top].mem.input.keys.push(kit.Key { code: (std.num.parse_u64(w[1]) ?? 0).to_u16(), text: "", mods: kit.Mods { ctrl: m.contains("c"), shift: m.contains("s"), alt: m.contains("a"), cmd: m.contains("m") }, again: false }); pass(l, mut k, mut a, mut wins, top, tags) }
+        "share" => { let o = video.Options { kind: .Screen, fps: (std.num.parse_u64(w[2]) ?? 60).to_u32(), height: (std.num.parse_u64(w[1]) ?? 1080).to_u32(), mbps: (std.num.parse_u64(w[3]) ?? 20).to_u32(), sound: false }; if a.live() { a.shows.push(.Cast { conn: a.conns[a.at].id, options: o }); a.set.stream_sound = false; stage.tell(.Video { news: .Started { kind: .Screen, w: o.height * 16 / 9, h: o.height, fps: o.fps } }) } }
+        "watch" => if a.live() { for p in a.conns[a.at].clients.clone() { if p.nick == rest { a.act(.Watch { client: p.id, kind: .Screen }) } } }
+        "pick" => if a.live() { for p in a.conns[a.at].clients.clone() { if p.nick == rest { a.conns[a.at].pick = .Client { id: p.id } } } }
+        "call" => if a.live() { for p in a.conns[a.at].clients.clone() { if p.nick == rest { a.act(.Call { client: p.id }) } } }
+        "answer" => if a.live() { for r in a.conns[a.at].rung.clone() { a.up(.Answer { client: r.0, yes: true }) } }
+        "open" => { let c: act.Cmd = match w[1] { "settings" => .Settings { page: if w.len() > 2 { std.num.parse_u64(w[2]) ?? 0 } else { 0 } }, "connect" => .Connect, "room" => .NewRoom, "editroom" => .EditRoom { channel: 1 }, "share" => .Screen, "files" => .Files { channel: 1 }, "people" => .People, "server" => .EditServer, "invite" => .Invite, "about" => .About, "guide" => .Guide, "nick" => .Nick, "code" => .NewCode, "find" => .Find, _ => .None }; a.act(c) }
+        "close" => for s in mut a.sheets { s.done = true }
+        "tab" => if a.live() { a.conns[a.at].tab = std.num.parse_u64(w[1]) ?? 0; a.conns[a.at].tabs[a.conns[a.at].tab].unread = 0 }
+        "room" => if a.live() { a.conns[a.at].pick = .Channel { id: (std.num.parse_u64(w[1]) ?? 1).to_u32() } }
+        "host" => if a.live() { a.conns[a.at].pick = .Server }
+        "up" => a.up(match w[1] { "music" => .MakeRoom { room: wire.Room { name: "Music", music: true } }, "office" => .MakeRoom { room: wire.Room { name: "Office", who: .Admin } }, _ => .People })
+        "page" => for s in mut a.sheets { if !s.n.is_empty() { s.n[0] = std.num.parse_u64(w[1]) ?? 0 } }
+        "size" => { wins[0].w = (std.num.parse_f64(w[1]) ?? 698.0).to_f32(); wins[0].h = (std.num.parse_f64(w[2]) ?? 865.0).to_f32() }
+        "sounds" => a.sounds.push(.Report)
+        "video" => { let v = a.ages.clone(); std.sys.Stdio.eprintln("pictures: ${v.len()} seen, ${trial.middle(v) / 1000} ms old (95%: ${trial.worst(v) / 1000} ms)"); a.ages.clear(); a.shows.push(.Report) }
+        "state" => { std.sys.Stdio.eprintln("state: ${a.conns.len()} connections"); for c in a.conns { std.sys.Stdio.eprintln("  ${c.server.name}: ${match c.stage { .On => "on", .Trying => "trying", .Lost => "lost" }}, ${c.clients.len()} people, ${c.channels.len()} channels, ping ${c.ping} ms"); for t in c.tabs { for q in t.lines { let s = ""; for r in q.runs { s.push(r.text) }; std.sys.Stdio.eprintln("    [${t.title}] ${q.clock} $s") } } } }
+        // Draws a window, the front one or the main one, and keeps the picture.
+        "shot" | "main" => {
+            let i = if w[0] == "main" { 0 } else { top }
+            for _ in 0..3u64 { pass(l, mut k, mut a, mut wins, i, tags); std.sys.Clock.sleep(std.time.millis(64)) }
+            pass(l, mut k, mut a, mut wins, i, tags)
+            if (try gpu.shoot(k.c, k.l)).ok() is .Some(px) { let _ = try std.sys.Fs.write("${w[1]}.${(wins[i].w * 2.0).to_u32()}x${(wins[i].h * 2.0).to_u32()}", px) }
+        }
+        "time" => {
+            let from = std.sys.Clock.now()
+            for _ in 0..256u64 { pass(l, mut k, mut a, mut wins, 0, tags) }
+            std.sys.Stdio.eprintln("a look at the main window takes ${(std.sys.Clock.now() - from) / 256000} us")
+        }
+        // Real events, by way of AppKit.
+        "real" => a.jobs.push(.Poke { kind: w[1].clone(), x: if w.len() > 2 { std.num.parse_f64(w[2]) ?? 0.0 } else { 0.0 }, y: if w.len() > 3 { std.num.parse_f64(w[3]) ?? 0.0 } else { 0.0 }, code: if w.len() > 4 { (std.num.parse_u64(w[4]) ?? 0).to_u16() } else { 0 }, text: if w.len() > 5 { w[5].clone() } else { "" }, mods: if w.len() > 6 { std.num.parse_u64(w[6]) ?? 0 } else { 0 } })
+        "windows" => for x in wins { std.sys.Stdio.eprintln("window ${x.key}: ${x.w.to_i64()} x ${x.h.to_i64()} at ${x.scale}, focus ${if x.mem.focus == kit.id("say") { "chat" } else if x.mem.focus == 0 { "none" } else { "other" }}, draft '${if a.live() { a.conns[a.at].tabs[a.conns[a.at].tab].draft.clone() } else { "" }}', menu ${x.mem.popup.is_some()}, sheets ${a.sheets.len()}") }
+        "front" => { wins[0].mem.input.active = true; a.front = true }
+        "drop" => drop_file(mut a, rest)
+        "join" => a.act(.Join { channel: (std.num.parse_u64(w[1]) ?? 0).to_u32() })
+        "tell" => if a.live() { for t in a.conns[a.at].tabs.clone() { if t.room == .Private { a.up(.Say { scope: .Person { uid: t.uid.clone() }, text: rest.clone() }) } } }
+        "picked" => picked(mut a, (std.num.parse_u64(w[1]) ?? 0).to_u32(), w[2])
+        "link" => if a.live() { for c in a.conns[a.at].tabs.clone() { for q in c.lines { for r in q.runs { if r.url.starts_with("uplink-file:") { a.act(.OpenUrl { url: r.url.clone() }); a.jobs.clear() } } } } }
+        "person" => if a.live() { for p in a.conns[a.at].clients.clone() { if p.nick == w[1] { a.act(match w[2] { "poke" => .Poke { client: p.id }, "chat" => .Chat { client: p.id }, "call" => .Call { client: p.id }, "kick" => .Kick { client: p.id }, "ban" => .Ban { uid: p.uid.clone(), nick: p.nick.clone() }, "role" => .SetRole { uid: p.uid.clone(), role: .Admin }, _ => .None }) } } }
+        "quit" => a.quit = true
+        // The way out through macOS, as the menu does it.
+        "leave" => a.act(.Quit)
+        "deafmute" => a.act(.MicMute)
+        "mute" => a.act(.MicMute)
+        "hangup" => a.act(.HangUp)
+        "deaf" => a.act(.SoundMute)
+        "away" => a.act(.Away)
+        _ => std.sys.Stdio.eprintln("unknown: $line")
+    }
+}

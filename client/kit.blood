@@ -1,0 +1,739 @@
+/// Controls that look like Windows 7's and behave like a Mac's. A window is described anew for every frame:
+/// each control draws itself, looks at what the pointer and keys did, and says whether it was used.
+namespace kit
+
+pub const TEXT: gfx.Ink = gfx.Ink { r: 0.02, g: 0.02, b: 0.03 }
+pub const FACE: gfx.Ink = gfx.Ink { r: 0.9373, g: 0.9373, b: 0.9373 }
+pub const WHITE: gfx.Ink = gfx.Ink { r: 1.0, g: 1.0, b: 1.0 }
+pub const LINE: gfx.Ink = gfx.Ink { r: 0.51, g: 0.545, b: 0.608 }
+pub const BASE: gfx.Type = gfx.Type { face: .Plain, size: 15.0 }
+pub const BOLD: gfx.Type = gfx.Type { face: .Bold, size: 15.0 }
+pub const SMALL: gfx.Type = gfx.Type { face: .Plain, size: 13.0 }
+
+@derive(Copy, Eq) pub struct Mods { pub shift: bool = false, pub ctrl: bool = false, pub alt: bool = false, pub cmd: bool = false }
+/// Control or Command: the app takes both, one for old habits and one for the Mac's.
+pub fn Mods.main(m: Mods) -> bool { m.ctrl || m.cmd }
+/// A key press: the key's own number and what it types without modifiers.
+@derive(Eq) pub struct Key { pub code: u16, pub text: str, pub mods: Mods, pub again: bool }
+pub const RETURN: u16 = 36
+pub const TAB: u16 = 48
+pub const SPACE: u16 = 49
+pub const BACK: u16 = 51
+pub const ESCAPE: u16 = 53
+pub const ENTER: u16 = 76
+pub const HOME: u16 = 115
+pub const PAGE_UP: u16 = 116
+pub const DEL: u16 = 117
+pub const END: u16 = 119
+pub const PAGE_DOWN: u16 = 121
+pub const LEFT: u16 = 123
+pub const RIGHT: u16 = 124
+pub const DOWN: u16 = 125
+pub const UP: u16 = 126
+
+@derive(Copy, Eq) pub enum Cursor { Arrow, Beam, Hand, Across, UpDown }
+
+/// What happened since the last frame.
+pub struct Input {
+    pub x: f32
+    pub y: f32
+    pub press: bool
+    pub release: bool
+    pub held: bool
+    pub right: bool
+    pub twice: bool
+    pub wheel: f32
+    pub mods: Mods
+    pub keys: Vec<Key>
+    pub typed: Vec<str>
+    /// Text an input method has not finished with.
+    pub marked: str
+    pub active: bool
+}
+pub fn Input.new() -> Input { Input { x: -1.0, y: -1.0, press: false, release: false, held: false, right: false, twice: false, wheel: 0.0, mods: Mods {}, keys: [], typed: [], marked: "", active: true } }
+pub fn Input.clear(mut i: Input) { i.press = false; i.release = false; i.right = false; i.twice = false; i.wheel = 0.0; i.keys.clear(); i.typed.clear() }
+
+/// Where the caret is in a field, and how far it is scrolled.
+@derive(Copy) pub struct Edit { pub caret: u64 = 0, pub from: u64 = 0, pub scroll: f32 = 0.0, pub blink: u64 = 0 }
+
+/// A row of a menu.
+pub struct Item { pub label: str, pub key: str, pub icon: str, pub cmd: act.Cmd, pub on: bool, pub tick: Option<bool>, pub sub: Vec<Item> }
+pub fn item(label: str, key: str, icon: str, cmd: act.Cmd) -> Item { Item { label: label.clone(), key: key.clone(), icon: icon.clone(), cmd: cmd.clone(), on: true, tick: .None, sub: [] } }
+pub fn Item.when(move i: Item, on: bool) -> Item { i.on = on; i }
+pub fn Item.ticked(move i: Item, on: bool) -> Item { i.tick = .Some(on); i }
+pub fn more(label: str, icon: str, move sub: Vec<Item>) -> Item { let on = !sub.is_empty(); Item { label: label.clone(), key: "", icon: icon.clone(), cmd: .None, on, tick: .None, sub } }
+pub fn rule() -> Item { Item { label: "-", key: "", icon: "", cmd: .None, on: false, tick: .None, sub: [] } }
+
+/// An open menu, or the list of a drop-down.
+pub struct Popup { pub owner: u64, pub at: gfx.Box, pub items: Vec<Item>, pub path: Vec<u64>, boxes: Vec<gfx.Box>, pub fresh: bool, pub list: bool }
+
+/// What one window remembers between frames.
+pub struct Mem {
+    pub input: Input
+    pub focus: u64
+    /// The control the pointer pressed and has not let go of.
+    pub grip: u64
+    pub grip_at: (f32, f32)
+    pub edits: Map<u64, Edit>
+    pub undo: Map<u64, Vec<(str, u64)>>
+    pub scrolls: Map<u64, f32>
+    pub popup: Option<Popup>
+    pub fields: Vec<u64>
+    pub glows: Map<u64, f32>
+    tip: (u64, u64, str)
+}
+pub fn Mem.new() -> Mem { Mem { input: Input.new(), focus: 0, grip: 0, grip_at: (0.0, 0.0), edits: Map.new(), undo: Map.new(), scrolls: Map.new(), popup: .None, fields: [], glows: Map.new(), tip: (0, 0, "") } }
+
+pub struct Kit {
+    pub c: gfx.Canvas
+    pub l: gfx.Letters
+    pub m: Mem
+    pub now: u64
+    last: u64
+    /// When to draw again even if nothing happens; 0 is never.
+    pub again: u64
+    pub cursor: Cursor
+    pub chosen: Option<act.Cmd>
+    /// Something for the clipboard.
+    pub copied: Option<str>
+    pub clip: str
+    blocked: bool
+    /// What a group's title is written on: the window's face, or a tab's.
+    page: gfx.Ink
+    pub caret_at: gfx.Box
+}
+pub fn Kit.new(move l: gfx.Letters) -> Kit { Kit { c: gfx.Canvas.new(), l, m: Mem.new(), now: 0, last: 0, again: 0, cursor: .Arrow, chosen: .None, copied: .None, clip: "", blocked: false, page: FACE, caret_at: gfx.box(0.0, 0.0, 0.0, 0.0) } }
+
+pub fn id(name: str) -> u64 { let h: u64 = 14695981039346656037; for b in std.bytes.of_str(name) { h = (h ^ b.to_u64()).wrapping_mul(1099511628211) }; h | 1 }
+pub fn sub_id(a: u64, b: u64) -> u64 { ((a ^ b).wrapping_mul(1099511628211) ^ (b << 7)) | 1 }
+
+pub fn Kit.begin(mut k: Kit, w: f32, h: f32, scale: f32, now: u64) {
+    k.c.begin(w, h, scale)
+    k.last = if k.now == 0 { now } else { k.now }
+    k.now = now
+    k.again = 0
+    k.cursor = .Arrow
+    k.chosen = .None
+    k.m.fields.clear()
+    k.blocked = false
+    k.page = FACE
+    if k.m.popup is .Some(p) {
+        let (x, y) = (k.m.input.x, k.m.input.y)
+        for b in p.boxes { if b.has(x, y) { k.blocked = true } }
+        // A click anywhere else puts the menu away and does nothing more.
+        if !k.blocked && !p.fresh && (k.m.input.press || k.m.input.right) && !p.at.has(x, y) { k.m.popup = .None; k.m.input.press = false; k.m.input.right = false }
+    }
+    if k.m.popup.is_none() {
+        for key in k.m.input.keys { if key.code == TAB && !key.mods.main() { k.m.grip = 0 } }
+    }
+}
+/// When this window was looked at before.
+pub fn Kit.before(k: Kit) -> u64 { k.last }
+pub fn Kit.wake(mut k: Kit, at: u64) { if k.again == 0 || at < k.again { k.again = at } }
+pub fn Kit.over(k: Kit, b: gfx.Box) -> bool { !k.blocked && b.has(k.m.input.x, k.m.input.y) && k.c.clipped().has(k.m.input.x, k.m.input.y) }
+pub fn Kit.pressed(mut k: Kit, b: gfx.Box) -> bool { k.over(b) && k.m.input.press }
+pub fn Kit.right_pressed(mut k: Kit, b: gfx.Box) -> bool { k.over(b) && k.m.input.right }
+
+/// Moves 0 to 1 while `on`, and back, in `ms`. Interrupted, it turns round where it is.
+pub fn Kit.glow(mut k: Kit, id: u64, on: bool, ms: f32) -> f32 {
+    let was = k.m.glows.lookup(id) ?? (if on { 1.0 } else { 0.0 })
+    let to: f32 = if on { 1.0 } else { 0.0 }
+    if was == to { if !k.m.glows.contains(id) { k.m.glows.insert(id, was) }; return was }
+    let step = (wire.since(k.now, k.last)).to_f32() / 1000000.0 / ms
+    let next = if to > was { std.f32.min(was + step, 1.0) } else { std.f32.max(was - step, 0.0) }
+    k.m.glows.insert(id, next)
+    k.wake(k.now + 1)
+    next
+}
+
+pub fn Kit.text(mut k: Kit, s: str, x: f32, y: f32, t: gfx.Type, i: gfx.Ink) -> f32 needs { mac.Sys } { k.c.write(mut k.l, s, x, y, t, i) }
+/// Text whose middle is at height `y`.
+pub fn Kit.mid(mut k: Kit, s: str, x: f32, y: f32, t: gfx.Type, i: gfx.Ink) -> f32 needs { mac.Sys } { k.c.write(mut k.l, s, x, y + t.size * 0.36, t, i) }
+pub fn Kit.icon(mut k: Kit, name: str, x: f32, y: f32, alpha: f32) {
+    let a = art.find(name)
+    k.c.art(gfx.box(x, y, a.2.to_f32() / 2.0, a.3.to_f32() / 2.0), a, alpha, .None)
+}
+pub fn Kit.icon_in(mut k: Kit, name: str, b: gfx.Box, alpha: f32) {
+    let a = art.find(name)
+    if a.2 > 0 { k.c.art(b, a, alpha, .None) }
+}
+
+/// Shows `text` beside the pointer once it has rested on `b`.
+pub fn Kit.tip(mut k: Kit, id: u64, b: gfx.Box, text: str) {
+    if text.is_empty() { return }
+    if k.over(b) && !k.m.input.held {
+        if k.m.tip.0 != id { k.m.tip = (id, k.now, text.clone()) } else { k.m.tip.2 = text.clone() }
+        k.wake(k.m.tip.1 + 600000000)
+    } else if k.m.tip.0 == id { k.m.tip = (0, 0, "") }
+}
+
+// ---- Boxes ----
+
+/// A sunken white area with the double edge the reference window has.
+pub fn Kit.well(mut k: Kit, b: gfx.Box) { k.c.panel(b, WHITE, WHITE, 0.0, LINE, 1.0) }
+
+pub fn Kit.group(mut k: Kit, b: gfx.Box, title: str) needs { mac.Sys } {
+    k.c.frame(gfx.box(b.x, b.y + 8.0, b.w, b.h - 8.0), gfx.ink(0xd5dfe5), 4.0)
+    if !title.is_empty() {
+        let w = k.l.width(title, BASE)
+        k.c.fill(gfx.box(b.x + 8.0, b.y, w + 8.0, 16.0), k.page)
+        let _ = k.mid(title, b.x + 12.0, b.y + 8.0, BASE, gfx.ink(0x003399))
+    }
+}
+
+/// The face of a push button.
+pub fn Kit.plate(mut k: Kit, id: u64, b: gfx.Box, hot: bool, down: bool, on: bool, chief: bool) {
+    let g = k.glow(id, hot && on, 160.0)
+    if !on { k.c.panel(b, gfx.ink(0xf4f4f4), gfx.ink(0xf4f4f4), 3.0, gfx.ink(0xadb2b5), 1.0); return }
+    if down { k.c.glass(b, gfx.ink(0xe5f4fc), gfx.ink(0x98d1ef), gfx.ink(0x68b3db), 3.0, gfx.ink(0x2c628b)); return }
+    k.c.glass(b, gfx.ink(0xf2f2f2).mix(gfx.ink(0xeaf6fd), g), gfx.ink(0xdddddd).mix(gfx.ink(0xbee6fd), g), gfx.ink(0xcfcfcf).mix(gfx.ink(0xa7d9f5), g), 3.0, gfx.ink(if chief { 0x3c7fb1 } else { 0x707070 }).mix(gfx.ink(0x3c7fb1), g))
+    k.c.frame(b.shrink(1.0), WHITE.fade(0.75), 2.0)
+}
+
+/// Whether something with this place was clicked: pressed and let go of on it.
+pub fn Kit.click(mut k: Kit, id: u64, b: gfx.Box) -> bool {
+    if k.pressed(b) { k.m.grip = id; k.m.grip_at = (k.m.input.x, k.m.input.y); k.m.focus = 0 }
+    if k.m.grip == id && k.m.input.release { k.m.grip = 0; return b.has(k.m.input.x, k.m.input.y) }
+    false
+}
+pub fn Kit.button(mut k: Kit, name: str, b: gfx.Box, label: str, on: bool) -> bool needs { mac.Sys } { k.push(name, b, label, on, false) }
+/// `chief` is the button Return presses.
+pub fn Kit.push(mut k: Kit, name: str, b: gfx.Box, label: str, on: bool, chief: bool) -> bool needs { mac.Sys } {
+    let i = id(name)
+    let hot = k.over(b)
+    let used = on && k.click(i, b)
+    k.plate(i, b, hot, k.m.grip == i && hot, on, chief)
+    let w = k.l.width(label, BASE)
+    let _ = k.mid(label, b.x + (b.w - w) / 2.0, b.y + b.h / 2.0, BASE, if on { TEXT } else { gfx.ink(0x838383) })
+    used || (on && chief && k.m.popup.is_none() && k.take_key(RETURN))
+}
+/// Uses up a key press, so that nothing else acts on it.
+pub fn Kit.take_key(mut k: Kit, code: u16) -> bool {
+    for i in 0..k.m.input.keys.len() { let key = k.m.input.keys[i].clone(); if (key.code == code || (code == RETURN && key.code == ENTER)) && !key.mods.main() { let _ = try k.m.input.keys.remove(i); return true } }
+    false
+}
+
+pub fn Kit.check(mut k: Kit, name: str, x: f32, y: f32, label: str, mut value: bool, on: bool) -> bool needs { mac.Sys } {
+    let i = id(name)
+    let w = k.l.width(label, BASE)
+    let b = gfx.box(x, y, 22.0 + w, 18.0)
+    let g = k.glow(i, k.over(b) && on, 160.0)
+    let q = gfx.box(x, y + 2.0, 14.0, 14.0)
+    k.c.panel(q, if on { WHITE } else { gfx.ink(0xf4f4f4) }, if on { WHITE } else { gfx.ink(0xf4f4f4) }, 0.0, gfx.ink(0x8e8f8f).mix(gfx.ink(0x3c7fb1), g), 1.0)
+    k.c.panel(q.shrink(2.0), gfx.ink(0xcbcfd5).mix(gfx.ink(0xb0d8f0), g), gfx.ink(0xf6f6f6), 0.0, gfx.ink(0xaeb3b9).mix(gfx.ink(0x79c6f9), g), 1.0)
+    let t = k.glow(sub_id(i, 9), value, 90.0)
+    if t > 0.0 { k.icon("tick", x - 0.5, y + 1.0, t * (if on { 1.0 } else { 0.4 })) }
+    let _ = k.mid(label, x + 20.0, y + 9.0, BASE, if on { TEXT } else { gfx.ink(0x838383) })
+    if on && k.click(i, b) { value = !value; return true }
+    false
+}
+pub fn Kit.radio(mut k: Kit, name: str, x: f32, y: f32, label: str, value: bool, on: bool) -> bool needs { mac.Sys } {
+    let i = id(name)
+    let b = gfx.box(x, y, 22.0 + k.l.width(label, BASE), 18.0)
+    let g = k.glow(i, k.over(b) && on, 160.0)
+    k.c.panel(gfx.box(x, y + 2.0, 14.0, 14.0), WHITE, WHITE, 7.0, gfx.ink(0x8e8f8f).mix(gfx.ink(0x3c7fb1), g), 1.0)
+    k.c.panel(gfx.box(x + 2.0, y + 4.0, 10.0, 10.0), gfx.ink(0xcbcfd5).mix(gfx.ink(0xb0d8f0), g), gfx.ink(0xf6f6f6), 5.0, gfx.ink(0xaeb3b9).mix(gfx.ink(0x79c6f9), g), 1.0)
+    let t = k.glow(sub_id(i, 9), value, 90.0)
+    if t > 0.0 { k.c.panel(gfx.box(x + 4.0, y + 6.0, 6.0, 6.0), gfx.ink(0x5fb1dd).fade(t), gfx.ink(0x12466b).fade(t), 3.0, gfx.NONE, 0.0) }
+    let _ = k.mid(label, x + 20.0, y + 9.0, BASE, if on { TEXT } else { gfx.ink(0x838383) })
+    on && k.click(i, b) && !value
+}
+pub fn Kit.slider(mut k: Kit, name: str, b: gfx.Box, mut value: f32, low: f32, high: f32, step: f32) -> bool {
+    let i = id(name)
+    let mid = b.y + b.h / 2.0
+    k.c.panel(gfx.box(b.x, mid - 2.0, b.w, 4.0), gfx.ink(0xe7eaea), gfx.ink(0xf4f6f6), 1.0, gfx.ink(0xb0b0b0), 1.0)
+    let was = value
+    if k.pressed(gfx.box(b.x - 6.0, b.y, b.w + 12.0, b.h)) { k.m.grip = i; k.m.focus = 0 }
+    if k.m.grip == i {
+        let t = std.f32.clamp((k.m.input.x - b.x) / b.w, 0.0, 1.0)
+        value = std.f32.clamp(low + std.f32.round(t * (high - low) / step) * step, low, high)
+        if k.m.input.release { k.m.grip = 0 }
+    }
+    let x = b.x + (value - low) / (high - low) * b.w
+    let q = gfx.box(x - 5.5, mid - 10.0, 11.0, 20.0)
+    k.plate(i, q, k.over(q) || k.m.grip == i, false, true, false)
+    value != was
+}
+
+// ---- Scrolling ----
+
+/// A Windows scroll bar for `total` points of content in `b`'s height. Returns how far down it is.
+pub fn Kit.scrollbar(mut k: Kit, i: u64, b: gfx.Box, area: gfx.Box, total: f32) -> f32 {
+    let most = std.f32.max(total - area.h, 0.0)
+    let at = std.f32.clamp(k.m.scrolls.lookup(i) ?? 0.0, 0.0, most)
+    k.c.across(b, gfx.ink(0xe6e6e6), gfx.ink(0xf4f4f4))
+    let (up, down) = (gfx.box(b.x, b.y, b.w, 18.0), gfx.box(b.x, b.bottom() - 18.0, b.w, 18.0))
+    if k.over(area) && k.m.input.wheel != 0.0 { at = std.f32.clamp(at + k.m.input.wheel, 0.0, most); k.m.input.wheel = 0.0 }
+    let track = b.h - 36.0
+    if most > 0.0 && track > 24.0 {
+        let tall = std.f32.max(track * area.h / total, 24.0)
+        let top = b.y + 18.0 + (track - tall) * at / most
+        let thumb = gfx.box(b.x + 1.0, top, b.w - 2.0, tall)
+        for (n, end) in [(up, true), (down, false)] { if k.pressed(n) { k.m.grip = sub_id(i, if end { 2 } else { 3 }) } }
+        for (g, by) in [(sub_id(i, 2), -1.0f32), (sub_id(i, 3), 1.0)] {
+            if k.m.grip == g { at = std.f32.clamp(at + by * 0.6 * (wire.since(k.now, k.last)).to_f32() / 1000000.0, 0.0, most); if k.m.input.release { k.m.grip = 0 } else { k.wake(k.now + 1) } }
+        }
+        if k.pressed(thumb) { k.m.grip = i; k.m.grip_at = (0.0, k.m.input.y - top) }
+        else if k.pressed(b) && !up.has(k.m.input.x, k.m.input.y) && !down.has(k.m.input.x, k.m.input.y) { at = std.f32.clamp(at + (if k.m.input.y < top { -area.h } else { area.h }), 0.0, most) }
+        if k.m.grip == i { at = std.f32.clamp((k.m.input.y - k.m.grip_at.1 - b.y - 18.0) / (track - tall) * most, 0.0, most); if k.m.input.release { k.m.grip = 0 } }
+        let g = k.glow(sub_id(i, 1), k.over(thumb) || k.m.grip == i, 160.0)
+        k.c.panel(thumb, gfx.ink(0xf6f6f6).mix(gfx.ink(0xe3f4fc), g), gfx.ink(0xd2d3d3).mix(gfx.ink(0xa9dbf5), g), 2.0, gfx.ink(0x8b8b8b).mix(gfx.ink(0x3c7fb1), g), 1.0)
+        for n in 0..3u64 { k.c.fill(gfx.box(b.x + b.w / 2.0 - 4.0, top + tall / 2.0 - 4.5 + n.to_f32() * 4.0, 8.0, 1.5), gfx.ink(0x5b5b5a)) }
+    }
+    k.icon_in("scroll_up", gfx.box(b.x + b.w / 2.0 - 5.5, up.y + 3.5, 11.0, 11.0), if most > 0.0 { 1.0 } else { 0.35 })
+    k.icon_in("scroll_down", gfx.box(b.x + b.w / 2.0 - 5.5, down.y + 3.5, 11.0, 11.0), if most > 0.0 { 1.0 } else { 0.35 })
+    k.m.scrolls.insert(i, at)
+    at
+}
+
+// ---- Typing ----
+
+fn word_edge(s: str, at: u64, forward: bool) -> u64 {
+    let i = at
+    if forward { while i < s.len() && s.byte(i) == ' ' { i += 1 }; while i < s.len() && s.byte(i) != ' ' && s.byte(i) != '\n' { i = gfx.next_char(s, i) } }
+    else { while i > 0 && s.byte(i - 1) == ' ' { i -= 1 }; while i > 0 && s.byte(i - 1) != ' ' && s.byte(i - 1) != '\n' { i = gfx.prev_char(s, i) } }
+    i
+}
+fn Kit.splice(mut k: Kit, i: u64, mut s: str, mut e: Edit, with: str, most: u64) {
+    let (a, b) = (std.num.min(e.caret, e.from), std.num.max(e.caret, e.from))
+    if s.len() - (b - a) + with.len() > most { return }
+    let past = k.m.undo.lookup(i) ?? []
+    if past.len() == 0 || past[past.len() - 1].0 != s { past.push((s.clone(), e.caret)); if past.len() > 256 { past.drop_front(128) } }
+    k.m.undo.insert(i, past)
+    s = "${s[0..a]}$with${s[b..s.len()]}"
+    e.caret = a + with.len()
+    e.from = e.caret
+    e.blink = k.now
+}
+
+/// What typing in a field came to.
+@derive(Copy, Eq) pub enum Typed { No, Changed, Done }
+
+/// The keys every field understands. `lines` lets Shift-Return and pasted line breaks in.
+fn Kit.edit_keys(mut k: Kit, i: u64, mut s: str, mut e: Edit, secret: bool, lines: bool, most: u64) -> Typed {
+    let out: Typed = .No
+    let keys = std.mem.replace(mut k.m.input.keys, [])
+    let left: Vec<Key> = []
+    for key in keys {
+        let m = key.mods
+        let (a, b) = (std.num.min(e.caret, e.from), std.num.max(e.caret, e.from))
+        let go: Option<u64> = match key.code {
+            LEFT => .Some(if m.cmd { line_start(s, e.caret) } else if m.alt || m.ctrl { word_edge(s, e.caret, false) } else if a != b && !m.shift { a } else if e.caret == 0 { 0 } else { gfx.prev_char(s, e.caret) })
+            RIGHT => .Some(if m.cmd { line_end(s, e.caret) } else if m.alt || m.ctrl { word_edge(s, e.caret, true) } else if a != b && !m.shift { b } else if e.caret >= s.len() { s.len() } else { gfx.next_char(s, e.caret) })
+            HOME => .Some(if m.main() { 0 } else { line_start(s, e.caret) })
+            END => .Some(if m.main() { s.len() } else { line_end(s, e.caret) })
+            _ => .None
+        }
+        if go is .Some(to) { e.caret = to; if !m.shift { e.from = to }; e.blink = k.now; continue }
+        if key.code == BACK || key.code == DEL {
+            if a == b {
+                let to = if key.code == BACK { if m.cmd { line_start(s, a) } else if m.alt || m.ctrl { word_edge(s, a, false) } else if a == 0 { 0 } else { gfx.prev_char(s, a) } } else if a >= s.len() { a } else if m.alt || m.ctrl { word_edge(s, a, true) } else { gfx.next_char(s, a) }
+                e.from = to
+                e.caret = a
+            }
+            if e.from != e.caret { k.splice(i, mut s, mut e, "", most); out = .Changed }
+            continue
+        }
+        if m.main() && !m.alt {
+            let done = true
+            match key.text {
+                "a" => { e.from = 0; e.caret = s.len() }
+                "c" => if a != b && !secret { k.copied = .Some(s[a..b].clone()) } else { done = a != b }
+                "x" => if a != b && !secret { k.copied = .Some(s[a..b].clone()); k.splice(i, mut s, mut e, "", most); out = .Changed }
+                "v" => { let t = if lines { k.clip.clone() } else { k.clip.replace("\n", " ") }; if !t.is_empty() { k.splice(i, mut s, mut e, t, most); out = .Changed } }
+                "z" => { let past = k.m.undo.lookup(i) ?? []; if past.try_pop() is .Some(p) { s = p.0.clone(); e.caret = std.num.min(p.1, s.len()); e.from = e.caret; out = .Changed; k.m.undo.insert(i, past) } }
+                _ => done = false
+            }
+            if done { e.blink = k.now; continue }
+        }
+        if (key.code == RETURN || key.code == ENTER) && lines && (m.shift || most > 4000) && !m.main() { k.splice(i, mut s, mut e, "\n", most); out = .Changed; continue }
+        if key.code == RETURN || key.code == ENTER { out = .Done }
+        left.push(key.clone())
+    }
+    k.m.input.keys = left
+    let typed = std.mem.replace(mut k.m.input.typed, [])
+    for t in typed { k.splice(i, mut s, mut e, t, most); if out == .No { out = .Changed } }
+    out
+}
+fn line_start(s: str, at: u64) -> u64 { let i = at; while i > 0 && s.byte(i - 1) != '\n' { i -= 1 }; i }
+fn line_end(s: str, at: u64) -> u64 { let i = at; while i < s.len() && s.byte(i) != '\n' { i += 1 }; i }
+
+pub fn Kit.focus_on(mut k: Kit, name: str) { k.m.focus = id(name) }
+
+/// The white box a field sits in, blue while it is being typed in.
+fn Kit.field_box(mut k: Kit, i: u64, b: gfx.Box, focused: bool) {
+    let g = k.glow(sub_id(i, 5), focused, 140.0)
+    let h = k.glow(sub_id(i, 6), k.over(b), 140.0)
+    let top = gfx.ink(0xabadb3).mix(gfx.ink(0x5794bf), std.f32.max(h * 0.6, 0.0)).mix(gfx.ink(0x0957bc), g)
+    let low = gfx.ink(0xe3e9ef).mix(gfx.ink(0xa0d4f7), g)
+    // The edge is dark above and light below, as if the light came from there.
+    k.c.panel(b, top, gfx.ink(0xdbdfe6).mix(gfx.ink(0xa0d4f7), g), 2.0, gfx.NONE, 0.0)
+    k.c.panel(b.shrink(1.0), WHITE, WHITE, 1.0, gfx.NONE, 0.0)
+}
+
+fn veil(t: str, secret: bool) -> str {
+    if !secret { return t.clone() }
+    let o = ""
+    let n: u64 = 0
+    while n < t.len() { n = gfx.next_char(t, n); o.push("•") }
+    o
+}
+
+/// A field's box around something that is not typed in.
+pub fn Kit.field_like(mut k: Kit, b: gfx.Box) { k.field_box(1, b, false) }
+
+/// A line of text to type in. `hint` shows while it is empty.
+pub fn Kit.field(mut k: Kit, name: str, b: gfx.Box, mut s: str, hint: str, secret: bool, most: u64) -> Typed needs { mac.Sys } {
+    let i = id(name)
+    k.m.fields.push(i)
+    let focused = k.m.focus == i && k.m.input.active
+    k.field_box(i, b, focused)
+    let e = k.m.edits.lookup(i) ?? Edit { caret: s.len(), from: s.len() }
+    e.caret = std.num.min(e.caret, s.len())
+    e.from = std.num.min(e.from, s.len())
+    let inner = b.shrink(5.0)
+    if k.over(b) { k.cursor = .Beam }
+    if k.pressed(b) {
+        k.m.focus = i
+        k.m.grip = i
+        let at = if secret { s.len() } else { k.l.place(s, BASE, k.m.input.x - inner.x + e.scroll) }
+        e.caret = at
+        if !k.m.input.mods.shift { e.from = at }
+        if k.m.input.twice && !secret { e.from = word_edge(s, at, false); e.caret = word_edge(s, at, true); k.m.grip = 0 }
+        e.blink = k.now
+    } else if k.m.grip == i {
+        if k.m.input.held && !secret { e.caret = k.l.place(s, BASE, k.m.input.x - inner.x + e.scroll) }
+        if k.m.input.release { k.m.grip = 0 }
+    }
+    let out: Typed = .No
+    if k.m.focus == i { out = k.edit_keys(i, mut s, mut e, secret, false, most) }
+    let words = veil(s, secret)
+    let x_of = { let head = veil(s[0..e.caret].clone(), secret); k.l.width(head, BASE) }
+    let from_x = { let head = veil(s[0..e.from].clone(), secret); k.l.width(head, BASE) }
+    let mark = if focused { k.m.input.marked.clone() } else { "" }
+    let mark_w = k.l.width(mark, BASE)
+    if x_of + mark_w - e.scroll > inner.w { e.scroll = x_of + mark_w - inner.w }
+    if x_of < e.scroll { e.scroll = x_of }
+    k.c.push_clip(gfx.box(b.x + 2.0, b.y + 1.0, b.w - 4.0, b.h - 2.0))
+    let mid = b.y + b.h / 2.0
+    let x0 = inner.x - e.scroll
+    if s.is_empty() && mark.is_empty() && !hint.is_empty() { let _ = k.mid(hint, inner.x, mid, BASE, gfx.ink(0x8a8a8a)) }
+    if e.caret != e.from && k.m.focus == i { k.c.fill(gfx.box(x0 + std.f32.min(x_of, from_x), mid - 9.0, std.f32.abs(x_of - from_x), 18.0), if focused { gfx.ink(0xa9d3f8) } else { gfx.ink(0xd8d8d8) }) }
+    if mark.is_empty() { let _ = k.mid(words, x0, mid, BASE, TEXT) } else {
+        let x = k.mid(s[0..e.caret], x0, mid, BASE, TEXT)
+        let x2 = k.mid(mark, x, mid, BASE, TEXT)
+        k.c.fill(gfx.box(x, mid + 8.0, x2 - x, 1.0), TEXT)
+        let _ = k.mid(s[e.caret..s.len()], x2, mid, BASE, TEXT)
+    }
+    if focused { k.caret(gfx.box(std.f32.round(x0 + x_of + mark_w), mid - 9.0, 1.0, 18.0), e.blink) }
+    k.c.pop_clip()
+    k.m.edits.insert(i, e)
+    out
+}
+fn Kit.caret(mut k: Kit, b: gfx.Box, since: u64) {
+    // Left alone, it stays lit and lets the Mac sleep.
+    if wire.since(k.now, since) > 16000000000 { k.c.fill(b, TEXT); k.caret_at = b; return }
+    let t = (k.now - std.num.min(since, k.now)) % 1060000000
+    if t < 530000000 { k.c.fill(b, TEXT) }
+    k.wake(k.now + (if t < 530000000 { 530000000 - t } else { 1060000000 - t }))
+    k.caret_at = b
+}
+
+/// Several lines of text to type in.
+pub fn Kit.area(mut k: Kit, name: str, b: gfx.Box, mut s: str, most: u64) -> Typed needs { mac.Sys } {
+    let i = id(name)
+    k.m.fields.push(i)
+    let focused = k.m.focus == i && k.m.input.active
+    k.field_box(i, b, focused)
+    let inner = gfx.box(b.x + 5.0, b.y + 4.0, b.w - 28.0, b.h - 8.0)
+    let e = k.m.edits.lookup(i) ?? Edit { caret: s.len(), from: s.len() }
+    e.caret = std.num.min(e.caret, s.len())
+    e.from = std.num.min(e.from, s.len())
+    let tall: f32 = 18.0
+    let rows = k.l.wrap(s, BASE, inner.w)
+    let out: Typed = .No
+    let moved = false
+    if k.m.focus == i {
+        for n in [UP, DOWN] {
+            if !k.take_key(n) { continue }
+            let r = row_of(rows, e.caret)
+            let x = k.l.width(s[rows[r].0..e.caret], BASE)
+            let to = if n == UP { if r == 0 { 0 } else { r - 1 } } else { std.num.min(r + 1, rows.len() - 1) }
+            e.caret = rows[to].0 + k.l.place(s[rows[to].0..rows[to].1], BASE, x)
+            if !k.m.input.mods.shift { e.from = e.caret }
+            moved = true
+        }
+        let was = e.caret
+        out = k.edit_keys(i, mut s, mut e, false, true, std.num.max(most, 4001))
+        if out == .Changed { rows = k.l.wrap(s, BASE, inner.w) }
+        if e.caret != was { moved = true }
+    }
+    let sid = sub_id(i, 7)
+    if moved {
+        let y = row_of(rows, e.caret).to_f32() * tall
+        let at = k.m.scrolls.lookup(sid) ?? 0.0
+        k.m.scrolls.insert(sid, if y < at { y } else if y + tall > at + inner.h { y + tall - inner.h } else { at })
+    }
+    let at = k.scrollbar(sid, gfx.box(b.right() - 19.0, b.y + 1.0, 18.0, b.h - 2.0), gfx.box(b.x, inner.y, b.w, inner.h), rows.len().to_f32() * tall)
+    let text = gfx.box(b.x + 1.0, b.y + 1.0, b.w - 21.0, b.h - 2.0)
+    if k.over(text) { k.cursor = .Beam }
+    if k.pressed(text) || (k.m.grip == i && k.m.input.held) {
+        let r = std.num.min(std.f32.max((k.m.input.y - inner.y + at) / tall, 0.0).to_u64(), rows.len() - 1)
+        e.caret = rows[r].0 + k.l.place(s[rows[r].0..rows[r].1], BASE, k.m.input.x - inner.x)
+        if k.m.input.press { k.m.focus = i; k.m.grip = i; if !k.m.input.mods.shift { e.from = e.caret }; e.blink = k.now }
+    }
+    if k.m.grip == i && k.m.input.release { k.m.grip = 0 }
+    k.c.push_clip(text)
+    let (a, z) = (std.num.min(e.caret, e.from), std.num.max(e.caret, e.from))
+    for n in 0..rows.len() {
+        let y = inner.y + n.to_f32() * tall - at
+        if y + tall < b.y || y > b.bottom() { continue }
+        let (f, t) = rows[n]
+        if a < z && a < t + 1 && z > f { let x1 = k.l.width(s[f..std.num.clamp(a, f, t)], BASE); let x2 = k.l.width(s[f..std.num.clamp(z, f, t)], BASE); k.c.fill(gfx.box(inner.x + x1, y, std.f32.max(x2 - x1, 4.0), tall), gfx.ink(0xa9d3f8)) }
+        let _ = k.mid(s[f..t], inner.x, y + tall / 2.0, BASE, TEXT)
+    }
+    if focused { let r = row_of(rows, e.caret); let x = k.l.width(s[rows[r].0..e.caret], BASE); k.caret(gfx.box(std.f32.round(inner.x + x), inner.y + r.to_f32() * tall - at, 1.0, tall), e.blink) }
+    k.c.pop_clip()
+    k.m.edits.insert(i, e)
+    out
+}
+fn row_of(rows: Vec<(u64, u64)>, at: u64) -> u64 { let r: u64 = 0; for n in 0..rows.len() { if rows[n].0 <= at { r = n } }; r }
+
+/// Moves between fields with Tab. Call once everything is drawn.
+fn Kit.tabs_between(mut k: Kit) {
+    let back = k.m.input.mods.shift
+    if k.m.fields.is_empty() || !k.take_key(TAB) { return }
+    let n = k.m.fields.len()
+    let at = k.m.fields.find_index({ f => f == k.m.focus })
+    let to = match at { .Some(i) => if back { (i + n - 1) % n } else { (i + 1) % n }, .None => 0 }
+    k.m.focus = k.m.fields[to]
+    if k.m.edits.lookup(k.m.focus) is .Some(e) { k.m.edits.insert(k.m.focus, Edit { from: 0, caret: std.u64.MAX, ..e }) }
+    k.wake(k.now + 1)
+}
+
+// ---- Menus ----
+
+priv const ROW: f32 = 24.0
+
+/// A drop-down list. Changes `at` when another row is chosen.
+pub fn Kit.combo(mut k: Kit, name: str, b: gfx.Box, rows: Vec<str>, mut at: u64, on: bool) -> bool needs { mac.Sys } {
+    let i = id(name)
+    let open = k.m.popup is .Some(p) && p.owner == i
+    let hot = k.over(b)
+    k.plate(i, b, hot || open, open, on, false)
+    k.icon_in("drop", gfx.box(b.right() - 19.0, b.y + b.h / 2.0 - 5.0, 10.0, 10.0), if on { 0.85 } else { 0.35 })
+    if at < rows.len() { let s = k.l.fit(rows[at], BASE, b.w - 34.0); let _ = k.mid(s, b.x + 8.0, b.y + b.h / 2.0, BASE, if on { TEXT } else { gfx.ink(0x838383) }) }
+    if on && k.pressed(b) {
+        if open { k.m.popup = .None } else {
+            let items: Vec<Item> = []
+            for n in 0..rows.len() { items.push(Item { label: rows[n].clone(), key: "", icon: "", cmd: .Pick { row: n }, on: true, tick: .None, sub: [] }) }
+            k.m.popup = .Some(Popup { owner: i, at: b, items, path: [at], boxes: [], fresh: true, list: true })
+        }
+        k.m.input.press = false
+    }
+    if k.m.scrolls.lookup(sub_id(i, 77)) is .Some(v) {
+        let _ = k.m.scrolls.remove(sub_id(i, 77))
+        let n = v.to_u64()
+        if n < rows.len() && n != at { at = n; return true }
+    }
+    false
+}
+
+/// Opens a menu whose corner is at (`x`, `y`).
+pub fn Kit.open_menu(mut k: Kit, x: f32, y: f32, move items: Vec<Item>) {
+    if items.is_empty() { return }
+    k.m.popup = .Some(Popup { owner: 0, at: gfx.box(x, y, 0.0, 0.0), items, path: [], boxes: [], fresh: true, list: false })
+    k.m.input.press = false
+    k.wake(k.now + 1)
+}
+
+fn Kit.menu_size(mut k: Kit, items: Vec<Item>) -> (f32, f32) needs { mac.Sys } {
+    let (w, keys, h) = (0.0f32, 0.0f32, 0.0f32)
+    for it in items {
+        if it.label == "-" { h += 8.0; continue }
+        w = std.f32.max(w, k.l.width(it.label, BASE))
+        keys = std.f32.max(keys, k.l.width(it.key, BASE))
+        h += ROW
+    }
+    (w + 34.0 + 30.0 + (if keys > 0.0 { keys + 28.0 } else { 0.0 }), h + 6.0)
+}
+
+/// Draws one panel of a menu and everything open from it.
+fn Kit.menu_panel(mut k: Kit, items: Vec<Item>, at: gfx.Box, depth: u64, mut path: Vec<u64>, mut boxes: Vec<gfx.Box>) -> Option<act.Cmd> needs { mac.Sys } {
+    let chosen: Option<act.Cmd> = .None
+    let (w, h) = k.menu_size(items)
+    let x = std.f32.max(std.f32.min(if depth > 0 && at.right() + w > k.c.w { at.x - w + 4.0 } else { at.right() }, k.c.w - w - 4.0), 2.0)
+    let y = std.f32.max(std.f32.min(at.y, k.c.h - h - 4.0), 2.0)
+    let b = gfx.box(x, y, w, h)
+    boxes.push(b)
+    k.c.shadow(gfx.box(b.x + 2.0, b.y + 3.0, b.w, b.h), gfx.Ink { r: 0.0, g: 0.0, b: 0.0, a: 0.55 }, 1.0, 5.0)
+    k.c.panel(b, gfx.ink(0xf1f1f1), gfx.ink(0xf1f1f1), 0.0, gfx.ink(0x979797), 1.0)
+    k.c.fill(gfx.box(b.x + 30.0, b.y + 3.0, 1.0, b.h - 6.0), gfx.ink(0xe2e3e3))
+    k.c.fill(gfx.box(b.x + 31.0, b.y + 3.0, 1.0, b.h - 6.0), WHITE)
+    let row = b.y + 3.0
+    for n in 0..items.len() {
+        let it = items[n].clone()
+        if it.label == "-" { k.c.fill(gfx.box(b.x + 32.0, row + 3.0, b.w - 34.0, 1.0), gfx.ink(0xe0e0e0)); k.c.fill(gfx.box(b.x + 32.0, row + 4.0, b.w - 34.0, 1.0), WHITE); row += 8.0; continue }
+        let r = gfx.box(b.x + 3.0, row, b.w - 6.0, ROW)
+        let over = r.has(k.m.input.x, k.m.input.y)
+        if over && (path.len() <= depth || path[depth] != n) { path.truncate(depth); path.push(n) }
+        let lit = path.len() > depth && path[depth] == n
+        if lit { k.c.panel(r, gfx.ink(if it.on { 0xf2f8fd } else { 0xf3f3f3 }), gfx.ink(if it.on { 0xd3e6f8 } else { 0xececec }), 3.0, gfx.ink(if it.on { 0xaed0ef } else { 0xd8d8d8 }), 1.0) }
+        let ghost: f32 = if it.on { 1.0 } else { 0.4 }
+        let ticked = it.tick is .Some(q) && q
+        if ticked { { k.c.panel(gfx.box(r.x + 2.0, r.y + 2.0, 20.0, 20.0), gfx.ink(0xe6eff4), gfx.ink(0xe6eff4), 3.0, gfx.ink(0xcde2ee), 1.0); k.icon("tick", r.x + 5.0, r.y + 5.0, ghost) } }
+        else if !it.icon.is_empty() { k.icon_in(it.icon, gfx.box(r.x + 4.0, r.y + 4.0, 17.0, 17.0), ghost) }
+        let ink = if it.on { TEXT } else { gfx.ink(0x8d8d8d) }
+        let _ = k.mid(it.label, r.x + 34.0, r.y + ROW / 2.0, BASE, ink)
+        if !it.key.is_empty() { let kw = k.l.width(it.key, BASE); let _ = k.mid(it.key, r.right() - kw - 18.0, r.y + ROW / 2.0, BASE, ink) }
+        if !it.sub.is_empty() { k.icon_in("sub_right", gfx.box(r.right() - 13.0, r.y + 7.5, 9.0, 9.0), ghost) }
+        if over && it.on && it.sub.is_empty() && k.m.input.release && k.m.popup is .Some(p) && !p.fresh { chosen = .Some(it.cmd.clone()) }
+        if lit && !it.sub.is_empty() && it.on {
+            if k.menu_panel(it.sub, gfx.box(b.x, row - 3.0, b.w - 4.0, 0.0), depth + 1, mut path, mut boxes) is .Some(c) { chosen = .Some(c) }
+        }
+        row += ROW
+    }
+    chosen
+}
+
+fn Kit.list_panel(mut k: Kit, p: Popup, mut path: Vec<u64>, mut boxes: Vec<gfx.Box>) -> Option<u64> needs { mac.Sys } {
+    let tall: f32 = 21.0
+    let h = std.f32.min(p.items.len().to_f32() * tall + 2.0, 21.0 * 14.0 + 2.0)
+    let y = if p.at.bottom() + h > k.c.h - 4.0 { p.at.y - h } else { p.at.bottom() }
+    let b = gfx.box(p.at.x, std.f32.max(y, 2.0), p.at.w, h)
+    boxes.push(b)
+    k.c.shadow(gfx.box(b.x + 2.0, b.y + 3.0, b.w, b.h), gfx.Ink { r: 0.0, g: 0.0, b: 0.0, a: 0.5 }, 0.0, 4.0)
+    k.c.panel(b, WHITE, WHITE, 0.0, gfx.ink(0x646464), 1.0)
+    let total = p.items.len().to_f32() * tall
+    let sid = sub_id(p.owner, 8)
+    if p.fresh && path.len() > 0 { k.m.scrolls.insert(sid, path[0].to_f32() * tall - h / 2.0) }
+    let was = k.blocked
+    k.blocked = false
+    let long = total > h
+    let at = if long { k.scrollbar(sid, gfx.box(b.right() - 18.0, b.y + 1.0, 17.0, b.h - 2.0), b.shrink(1.0), total) } else { 0.0 }
+    k.blocked = was
+    let chosen: Option<u64> = .None
+    k.c.push_clip(b.shrink(1.0))
+    for n in 0..p.items.len() {
+        let r = gfx.box(b.x + 1.0, b.y + 1.0 + n.to_f32() * tall - at, b.w - 2.0 - (if long { 17.0 } else { 0.0 }), tall)
+        if r.has(k.m.input.x, k.m.input.y) && b.has(k.m.input.x, k.m.input.y) { path = [n]; if k.m.input.release && !p.fresh && k.m.grip == 0 { chosen = .Some(n) } }
+        let lit = path.len() > 0 && path[0] == n
+        if lit { k.c.fill(r, gfx.ink(0x3399ff)) }
+        let s = k.l.fit(p.items[n].label, BASE, r.w - 12.0)
+        let _ = k.mid(s, r.x + 6.0, r.y + tall / 2.0, BASE, if lit { WHITE } else { TEXT })
+    }
+    k.c.pop_clip()
+    chosen
+}
+
+/// Menus and tips, over everything else. Call last.
+pub fn Kit.finish(mut k: Kit) needs { mac.Sys } {
+    if k.l.stale { k.l.stale = false; k.wake(k.now + 1) }
+    let open = std.mem.replace(mut k.m.popup, .None)
+    if move open is .Some(q) {
+        let p = move q
+        let path = p.path.clone()
+        let boxes: Vec<gfx.Box> = []
+        let shut = false
+        // Keys walk the menu.
+        let deep = if path.is_empty() { 0 } else { path.len() - 1 }
+        let level = level_of(p.items, path, deep)
+        for (code, by) in [(UP, false), (DOWN, true)] {
+            if k.take_key(code) && !level.is_empty() {
+                let n = level.len()
+                let at = if path.len() > deep { path[deep] } else if by { n - 1 } else { 0 }
+                for _ in 0..n { at = if by { (at + 1) % n } else { (at + n - 1) % n }; if level[at].label != "-" { break } }
+                path.truncate(deep)
+                path.push(at)
+            }
+        }
+        if !p.list {
+            if k.take_key(RIGHT) && path.len() > deep && !level[path[deep]].sub.is_empty() { path.push(0) }
+            if k.take_key(LEFT) && path.len() > 1 { path.truncate(path.len() - 1) }
+        }
+        if k.take_key(ESCAPE) { shut = true }
+        k.m.popup = .Some(Popup { owner: p.owner, at: p.at, items: [], path: [], boxes: [], fresh: p.fresh, list: p.list })
+        if p.list {
+            let got = k.list_panel(p, mut path, mut boxes)
+            if k.take_key(RETURN) && !path.is_empty() { got = .Some(path[0]) }
+            if got is .Some(n) { k.m.scrolls.insert(sub_id(p.owner, 77), n.to_f32()); shut = true; k.wake(k.now + 1) }
+        } else {
+            let got = k.menu_panel(p.items, gfx.box(p.at.x, p.at.bottom(), 0.0, 0.0), 0, mut path, mut boxes)
+            if k.take_key(RETURN) && path.len() > deep { let it = level_of(p.items, path, path.len() - 1); let n = path[path.len() - 1]; if n < it.len() && it[n].on && it[n].sub.is_empty() { got = .Some(it[n].cmd.clone()) } }
+            if got is .Some(c) { k.chosen = .Some(c); shut = true }
+        }
+        // The press that opened it may be let go of over a row without choosing it.
+        let fresh = p.fresh && !k.m.input.release
+        k.m.popup = if shut { .None } else { .Some(Popup { owner: p.owner, at: p.at, items: p.items.clone(), path, boxes, fresh, list: p.list }) }
+        if p.fresh { k.wake(k.now + 1) }
+    } else {
+        k.tabs_between()
+        let t = k.m.tip.clone()
+        if t.0 != 0 && wire.since(k.now, t.1) >= 600000000 {
+            let lines: Vec<str> = t.2.split("\n")
+            let w: f32 = 0.0
+            for s in lines { w = std.f32.max(w, k.l.width(s, SMALL)) }
+            let h = lines.len().to_f32() * 17.0 + 7.0
+            let x = std.f32.max(std.f32.min(k.m.input.x + 10.0, k.c.w - w - 18.0), 2.0)
+            let y = if k.m.input.y + 22.0 + h > k.c.h { k.m.input.y - h - 6.0 } else { k.m.input.y + 22.0 }
+            let g = k.glow(sub_id(t.0, t.1), true, 120.0)
+            k.c.shadow(gfx.box(x + 1.0, y + 2.0, w + 14.0, h), gfx.Ink { r: 0.0, g: 0.0, b: 0.0, a: 0.4 }, 3.0, 3.0)
+            k.c.panel(gfx.box(x, y, w + 14.0, h), WHITE, gfx.ink(0xe4e5f0), 3.0, gfx.ink(0x767676), 1.0)
+            for n in 0..lines.len() { let _ = k.mid(lines[n], x + 7.0, y + 12.0 + n.to_f32() * 17.0, SMALL, gfx.ink(0x575757)) }
+        }
+    }
+}
+fn level_of(items: Vec<Item>, path: Vec<u64>, depth: u64) -> Vec<Item> {
+    let at = items.clone()
+    for d in 0..depth { if d < path.len() && path[d] < at.len() { at = at[path[d]].sub.clone() } }
+    at
+}
+
+// ---- Lists ----
+
+/// The heads of a table's columns: a name and a width each; the last takes what is left.
+pub fn Kit.heads(mut k: Kit, b: gfx.Box, cols: [(str, f32)]) needs { mac.Sys } {
+    k.c.panel(gfx.box(b.x, b.y, b.w, 24.0), WHITE, gfx.ink(0xf4f5f7), 0.0, gfx.NONE, 0.0)
+    k.c.fill(gfx.box(b.x, b.y + 23.0, b.w, 1.0), gfx.ink(0xd5d5d5))
+    let x = b.x
+    for n in 0..cols.len() {
+        let _ = k.mid(cols[n].0, x + 7.0, b.y + 12.0, BASE, gfx.ink(0x4c607a))
+        x += cols[n].1
+        if n + 1 < cols.len() { k.c.fill(gfx.box(x, b.y + 2.0, 1.0, 20.0), gfx.ink(0xdfe3e8)) }
+    }
+}
+/// A list of `n` rows in a white box. `row` draws one; returns what was pressed: the row, and whether twice or with the right button.
+pub struct Rows { pub first: u64, pub last: u64, pub at: f32, pub inner: gfx.Box, pub tall: f32 }
+pub fn Kit.rows(mut k: Kit, name: str, b: gfx.Box, n: u64, tall: f32) -> Rows {
+    let long = n.to_f32() * tall > b.h
+    let at = if long { k.scrollbar(id(name), gfx.box(b.right() - 18.0, b.y, 18.0, b.h), b, n.to_f32() * tall) } else { 0.0 }
+    let inner = gfx.box(b.x, b.y, b.w - (if long { 18.0 } else { 0.0 }), b.h)
+    let first = std.num.min((at / tall).to_u64(), n)
+    Rows { first, last: std.num.min(first + (b.h / tall).to_u64() + 2, n), at, inner, tall }
+}
+pub fn Rows.box(r: Rows, n: u64) -> gfx.Box { gfx.box(r.inner.x, r.inner.y + n.to_f32() * r.tall - r.at, r.inner.w, r.tall) }
+/// The glow of a chosen or pointed-at row.
+pub fn Kit.row_face(mut k: Kit, b: gfx.Box, chosen: bool, hot: bool) {
+    if chosen { k.c.panel(b, gfx.ink(0xf4f9fe), gfx.ink(0xcfe6fc), 3.0, gfx.ink(0x99c9f2), 1.0) }
+    else if hot { k.c.panel(b, gfx.ink(0xfafcff), gfx.ink(0xe9f3fd), 3.0, gfx.ink(0xcfe3f6), 1.0) }
+}
+
+/// Tabs along the top of a box. Returns the box under them.
+pub fn Kit.tabs(mut k: Kit, name: str, b: gfx.Box, names: [str], mut at: u64) -> gfx.Box needs { mac.Sys } {
+    let body = gfx.box(b.x, b.y + 26.0, b.w, b.h - 26.0)
+    k.c.panel(body, gfx.ink(0xfcfcfc), gfx.ink(0xfcfcfc), 0.0, gfx.ink(0x9aa1ab), 1.0)
+    k.page = gfx.ink(0xfcfcfc)
+    let x = b.x + 2.0
+    for n in 0..names.len() {
+        let w = k.l.width(names[n], BASE) + 22.0
+        let on = n == at
+        let t = if on { gfx.box(x - 2.0, b.y, w + 4.0, 27.0) } else { gfx.box(x, b.y + 3.0, w, 23.0) }
+        let g = k.glow(sub_id(id(name), n), k.over(t) && !on, 140.0)
+        k.c.panel(t, if on { gfx.ink(0xfcfcfc) } else { gfx.ink(0xf2f2f2).mix(gfx.ink(0xeaf6fd), g) }, if on { gfx.ink(0xfcfcfc) } else { gfx.ink(0xd0d0d0).mix(gfx.ink(0xa7d9f5), g) }, 0.0, gfx.ink(0x9aa1ab), 1.0)
+        if on { k.c.fill(gfx.box(t.x + 1.0, t.bottom() - 1.0, t.w - 2.0, 2.0), gfx.ink(0xfcfcfc)) }
+        let _ = k.mid(names[n], x + 11.0, b.y + 14.0, BASE, TEXT)
+        if k.pressed(t) { at = n; k.m.focus = 0 }
+        x += w
+    }
+    body
+}

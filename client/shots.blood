@@ -1,0 +1,44 @@
+/// Pictures of the app without a screen, for comparing it with the original and with itself.
+namespace uplink
+
+/// A server with people on it.
+pub fn scene() -> App {
+    let unix: u64 = 1800000000
+    let a = App.new(Settings.new("Aiden", "00"))
+    a.unix = unix
+    let c = Conn.new(1, Mark { name: "Home", address: "home.example:9987", lan: "", key: "", code: "" }, "")
+    c.stage = .On
+    c.you = 1
+    c.ping = 12
+    c.channels = [wire.Channel { id: 1, room: wire.Room { name: "Lobby", default: true } }, wire.Channel { id: 2, room: wire.Room { name: "Away", silent: true } }]
+    for (id, nick, country) in [(1u16, "Aiden", "AU"), (2, "Magistar", "NL")] { c.clients.push(wire.Client { id, uid: "uid$id", nick: nick.clone(), channel: 1, role: .Admin, status: wire.Status {}, version: VERSION, platform: "macOS", country: country.clone(), address: "203.0.113.$id", since: unix - 1331, avatar: 0, showing: if id == 2 { [wire.Showing { kind: .Screen, w: 2560, h: 1440, fps: 60, sound: true }] } else { [] } }) }
+    c.channels = [c.channels[0].clone(), wire.Channel { id: 3, room: wire.Room { name: "Gaming" } }, wire.Channel { id: 4, room: wire.Room { name: "Music", music: true } }, c.channels[1].clone()]
+    c.talking = [2]
+    c.pick = .Client { id: 2 }
+    c.tabs.push(Tab.new(.Channel, "Lobby"))
+    a.conns.push(move c)
+    a.write(0, "down", "Connecting to [b]home.example:9987[/b]", NOTE)
+    a.write(0, "down", "Welcome to [b]Home[/b]!", WELCOME)
+    a.write(0, "down", "Connected to [b]Home[/b] at [b]home.example:9987[/b], encrypted", NOTE)
+    a.write(0, "in", "[b]Magistar[/b] connected from 203.0.113.2", NOTE)
+    a.write(0, "screen_s", "[b]Magistar[/b] is sharing their screen", NOTE)
+    a
+}
+
+/// Draws one frame of `name` and saves its raw pixels.
+pub fn shoot(name: str, path: str, w: f32, h: f32) needs { mac.Sys, std.sys.Fs, std.sys.Stdio } fails { wire.Bad } {
+    let gpu = gfx.Gpu.open()?
+    let icons = std.sys.Fs.read("client/res/art.z") catch { _ => fail wire.Bad { why: "run from the project's folder" } }
+    let k = kit.Kit.new(gfx.Letters.open(gpu.device, 2.0, icons)?)
+    let a = scene()
+    // Twice: the first frame only learns where things are.
+    for n in 0..3u64 {
+        k.begin(w, h, 2.0, 1000000000 + n * 16000000)
+        main_window(mut k, mut a)
+        k.finish()
+        k.m.input.clear()
+    }
+    let px = gpu.shoot(k.c, k.l)?
+    let ok = try { std.sys.Fs.write(path, px)?; true } catch { _ => false }
+    if !ok { fail wire.Bad { why: "cannot write $path" } }
+}

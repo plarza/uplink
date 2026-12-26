@@ -1,0 +1,464 @@
+/// Draws the window on the GPU: rounded boxes with gradients and borders, letters, icons and video, in one pass.
+/// Everything is measured in points; colours are the same numbers a paint program shows.
+namespace gfx
+
+/// A colour, 0 to 1 each.
+@derive(Copy, Eq) pub struct Ink { pub r: f32, pub g: f32, pub b: f32, pub a: f32 = 1.0 }
+pub fn ink(rgb: u32) -> Ink { Ink { r: (rgb >> 16 & 255).to_f32() / 255.0, g: (rgb >> 8 & 255).to_f32() / 255.0, b: (rgb & 255).to_f32() / 255.0 } }
+pub fn Ink.fade(i: Ink, a: f32) -> Ink { Ink { a: i.a * a, ..i } }
+pub fn Ink.mix(a: Ink, b: Ink, t: f32) -> Ink { Ink { r: a.r + (b.r - a.r) * t, g: a.g + (b.g - a.g) * t, b: a.b + (b.b - a.b) * t, a: a.a + (b.a - a.a) * t } }
+pub const NONE: Ink = Ink { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+
+@derive(Copy, Eq) pub struct Box { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+pub fn box(x: f32, y: f32, w: f32, h: f32) -> Box { Box { x, y, w, h } }
+pub fn Box.has(b: Box, x: f32, y: f32) -> bool { x >= b.x && y >= b.y && x < b.x + b.w && y < b.y + b.h }
+pub fn Box.shrink(b: Box, d: f32) -> Box { Box { x: b.x + d, y: b.y + d, w: std.f32.max(b.w - d * 2.0, 0.0), h: std.f32.max(b.h - d * 2.0, 0.0) } }
+pub fn Box.right(b: Box) -> f32 { b.x + b.w }
+pub fn Box.bottom(b: Box) -> f32 { b.y + b.h }
+pub fn Box.meet(a: Box, b: Box) -> Box {
+    let x = std.f32.max(a.x, b.x)
+    let y = std.f32.max(a.y, b.y)
+    Box { x, y, w: std.f32.max(std.f32.min(a.right(), b.right()) - x, 0.0), h: std.f32.max(std.f32.min(a.bottom(), b.bottom()) - y, 0.0) }
+}
+
+priv const SHADER: str = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct Q { float4 rect, clip, uv, top, low, edge, p; };
+struct V { float4 at [[position]]; float2 px, uv; uint i [[flat]]; };
+vertex V vs(uint v [[vertex_id]], uint n [[instance_id]], const device Q *q [[buffer(0)]], constant float4 &view [[buffer(1)]]) {
+    Q a = q[n];
+    float2 c = float2(v & 1, v >> 1);
+    float grow = a.p.z == 3 ? a.p.w * 2 : 0;
+    float2 px = a.rect.xy - grow + c * (a.rect.zw + grow * 2);
+    V o;
+    o.at = float4(px.x * view.x * 2 - 1, 1 - px.y * view.y * 2, 0, 1);
+    o.px = px; o.uv = mix(a.uv.xy, a.uv.zw, c); o.i = n;
+    return o;
+}
+static float dist(float2 p, float2 half_size, float r) {
+    float2 d = abs(p) - half_size + r;
+    return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0) - r;
+}
+fragment float4 fs(V v [[stage_in]], const device Q *q [[buffer(0)]], constant float4 &view [[buffer(1)]],
+                   texture2d<float> letters [[texture(0)]], texture2d<float> art [[texture(1)]],
+                   texture2d<float> luma [[texture(2)]], texture2d<float> chroma [[texture(3)]]) {
+    constexpr sampler near(filter::nearest), soft(filter::linear, address::clamp_to_edge);
+    Q a = q[v.i];
+    if (v.px.x < a.clip.x || v.px.y < a.clip.y || v.px.x >= a.clip.z || v.px.y >= a.clip.w) discard_fragment();
+    if (a.p.z == 1) { float c = letters.sample(near, v.uv).r * a.top.a; return float4(a.top.rgb * c, c); }
+    if (a.p.z == 2) { float4 c = art.sample(soft, v.uv); return mix(c, float4(a.top.rgb * c.a, c.a), a.p.w) * a.top.a; }
+    float2 mid = a.rect.xy + a.rect.zw * 0.5;
+    float scale = view.z;
+    if (a.p.z == 3) {
+        float d = dist(v.px - mid, a.rect.zw * 0.5, a.p.x);
+        float c = a.top.a * pow(saturate(0.5 - d / (a.p.w * 2)), 2.0);
+        return float4(a.top.rgb * c, c);
+    }
+    float d = dist(v.px - mid, a.rect.zw * 0.5, a.p.x) * scale;
+    float inside = saturate(0.5 - d);
+    if (a.p.z == 4) {
+        float y = (luma.sample(soft, v.uv).r - 16.0 / 255.0) * 255.0 / 219.0;
+        float2 c = (chroma.sample(soft, v.uv).rg - 128.0 / 255.0) * 255.0 / 224.0;
+        float3 rgb = saturate(float3(y + 1.5748 * c.y, y - 0.1873 * c.x - 0.4681 * c.y, y + 1.8556 * c.x));
+        return float4(rgb, 1) * inside * a.top.a;
+    }
+    if (a.p.z == 5) return luma.sample(soft, v.uv) * inside * a.top.a;
+    float t = a.p.w == 1 ? (v.px.x - a.rect.x) / a.rect.z : (v.px.y - a.rect.y) / a.rect.w;
+    float4 c = mix(a.top, a.low, saturate(t));
+    // A hard change of tone half way, as glass has.
+    if (a.p.w == 2) c = t < 0.5 ? mix(a.top, a.low, t * 0.5) : mix(a.uv, a.low, saturate(t * 2 - 1));
+    float edge = a.p.y > 0 ? saturate(d + a.p.y * scale + 0.5) : 0;
+    c = mix(c, float4(a.edge.rgb, max(a.edge.a, c.a * (1 - a.edge.a))), edge * a.edge.a);
+    c.a *= inside;
+    return float4(c.rgb * c.a, c.a);
+}
+"#
+
+/// One face at one size.
+@derive(Copy, Eq) pub enum Face { Plain, Bold, Slant, Serif }
+@derive(Copy, Eq) pub struct Type { pub face: Face = .Plain, pub size: f32 = 15.0 }
+
+@derive(Copy) priv struct Glyph { x: u32, y: u32, w: u32, h: u32, left: i32, top: i32, step: f32, art: bool }
+
+pub struct Letters {
+    gpu: mac.Obj
+    fonts: Vec<(Type, u32, mac.Obj, f32)>
+    seen: Map<u64, Glyph>
+    odd: Map<str, Glyph>
+    pen: mac.Obj
+    paint: mac.Obj
+    pub sheet: mac.Obj
+    /// Icons at the left, with emoji and other coloured letters added after them.
+    pub art: mac.Obj
+    x: u32
+    y: u32
+    row: u32
+    ax: u32
+    ay: u32
+    arow: u32
+    mask: Vec<u8>
+    scale: f32
+    /// A sheet was begun anew, so what is drawn already in this frame may be wrong and has to be drawn again.
+    pub stale: bool
+}
+priv const PEN: u64 = 256
+priv const SHEET: u64 = 1024
+pub const ART: u64 = 1024
+/// Icons take the art sheet's rows above this one.
+pub const ART_ICONS: u32 = 768
+
+fn face_name(f: Face) -> str { match f { .Plain | .Slant => "Tahoma", .Bold => "Tahoma-Bold", .Serif => "TimesNewRomanPS-BoldMT" } }
+
+fn new_texture(gpu: mac.Obj, format: u64, w: u64, h: u64, usage: u64) -> mac.Obj needs { mac.Sys } fails { wire.Bad } {
+    let d = mac.Sys.describe_texture(mac.Sys.c_texture(), format, w, h, false)
+    mac.Sys.set_usage(d, usage)
+    mac.Sys.set_storage(d, 0)
+    let .Some(t) = mac.Sys.texture(gpu, d) else { fail wire.Bad { why: "out of GPU memory" } }
+    t
+}
+
+pub fn Letters.open(gpu: mac.Obj, scale: f32, icons: [u8]) -> Letters needs { mac.Sys } fails { wire.Bad } {
+    let grey = mac.Sys.grey()
+    let .Some(pen) = mac.Sys.bitmap(.None, mac.size(PEN), mac.size(PEN), mac.size(8), mac.size(PEN), .Some(grey), 0) else { fail wire.Bad { why: "no drawing area" } }
+    let srgb = mac.Sys.space_named(mac.text("kCGColorSpaceSRGB"))
+    let .Some(paint) = mac.Sys.bitmap(.None, mac.size(PEN), mac.size(PEN), mac.size(8), mac.size(PEN * 4), .Some(srgb), 1) else { fail wire.Bad { why: "no drawing area" } }
+    // Without this, letters come out heavier than their outlines.
+    mac.Sys.set_smoothing(pen, false)
+    let sheet = new_texture(gpu, 10, SHEET, SHEET, 1)?
+    let art = new_texture(gpu, 70, ART, ART, 1)?
+    // The icons are kept packed; the sheet has them with their colours already multiplied by how solid they are.
+    let rows = ART_ICONS.to_u64()
+    let px: Vec<u8> = Vec.filled(ART * rows * 4, 0u8)
+    if !icons.is_empty() && mac.Sys.inflate(mut px, mac.size(ART * rows * 4), icons, mac.size(icons.len()), 0, 0x205).to_u64() == ART * rows * 4 { mac.Sys.fill(art, mac.Region { x: 0, y: 0, z: 0, w: ART, h: rows, d: 1 }, 0, px, ART * 4) }
+    Letters { gpu, fonts: [], seen: Map.new(), odd: Map.new(), pen, paint, sheet, art, x: 1, y: 1, row: 0, ax: 1, ay: ART_ICONS + 1, arow: 0, mask: Vec.filled(PEN * PEN * 4, 0u8), scale, stale: false }
+}
+
+fn Letters.font(mut l: Letters, t: Type) -> (u32, mac.Obj, f32) needs { mac.Sys } {
+    for f in l.fonts { if f.0 == t { return (f.1, f.2, f.3) } }
+    // Tahoma has no italic, so Windows leans the upright one, and so does this.
+    let lean: f64 = if t.face is .Slant { 0.2 } else { 0.0 }
+    let f = mac.Sys.font(mac.text(face_name(t.face)), (t.size * l.scale).to_f64(), mac.Slant { a: 1.0, b: 0.0, c: lean, d: 1.0, x: 0.0, y: 0.0 })
+    let n = l.fonts.len().to_u32()
+    let up = mac.Sys.font_ascent(f).to_f32() / l.scale
+    l.fonts.push((t, n, f, up))
+    (n, f, up)
+}
+/// How far above the baseline the tallest letters reach.
+pub fn Letters.ascent(mut l: Letters, t: Type) -> f32 needs { mac.Sys } { l.font(t).2 }
+
+/// The part of the pen's area that has ink: left, top, right, bottom.
+priv fn inked(px: [u8], step: u64) -> Option<(u64, u64, u64, u64)> {
+    let (a, b, c, d) = (PEN, PEN, 0u64, 0u64)
+    for y in 0..PEN {
+        for x in 0..PEN {
+            if px[(y * PEN + x) * step + step - 1] != 0 { a = std.num.min(a, x); b = std.num.min(b, y); c = std.num.max(c, x + 1); d = std.num.max(d, y + 1) }
+        }
+    }
+    if c == 0 { .None } else { .Some((a, b, c, d)) }
+}
+
+priv const AT_X: u64 = 64
+priv const AT_Y: u64 = 96
+
+fn Letters.glyph(mut l: Letters, t: Type, c: u32) -> Glyph needs { mac.Sys } {
+    let (n, font, _) = l.font(t)
+    let key = (n.to_u64() << 32) | c.to_u64()
+    if l.seen.lookup(key) is .Some(g) { return g }
+    let chars: [u16; 1] = [c.to_u16()]
+    let shape: [u16; 1] = [0]
+    let known = c < 65536 && mac.Sys.glyphs(font, chars, mut shape, 1)
+    let g = if known {
+        let step: [mac.Pair; 1] = [mac.Pair { x: 0.0, y: 0.0 }]
+        let _ = mac.Sys.advances(font, 0, shape, mut step, 1)
+        mac.Sys.clear(l.pen, mac.Rect { x: 0.0, y: 0.0, w: 256.0, h: 256.0 })
+        mac.Sys.set_grey(l.pen, 1.0, 1.0)
+        mac.Sys.draw_glyphs(font, shape, [mac.Pair { x: AT_X.to_f64(), y: AT_Y.to_f64() }], mac.size(1), l.pen)
+        let _ = mac.Sys.copy_out(mut l.mask, mac.Sys.pixels(l.pen), mac.size(PEN * PEN))
+        l.shelve(1, false, step[0].x.to_f32() / l.scale)
+    } else { let s = ""; s.push_scalar(c); l.draw_odd(t, s) }
+    l.seen.insert(key, g)
+    g
+}
+
+/// Moves what the pen drew onto a sheet.
+fn Letters.shelve(mut l: Letters, depth: u64, art: bool, step: f32) -> Glyph needs { mac.Sys } {
+    let .Some((a, b, c, d)) = inked(l.mask, depth) else { return Glyph { x: 0, y: 0, w: 0, h: 0, left: 0, top: 0, step, art } }
+    let (w, h) = ((c - a).to_u32(), (d - b).to_u32())
+    let px: Vec<u8> = Vec.with_capacity((d - b) * (c - a) * depth)
+    for y in b..d { px.push_bytes(l.mask.view_of()[(y * PEN + a) * depth..(y * PEN + c) * depth]) }
+    let (x, y) = if art {
+        if l.ax + w + 1 > ART.to_u32() { l.ax = 1; l.ay += l.arow + 1; l.arow = 0 }
+        // Full: start again. What is on screen is drawn anew the next time it is asked for.
+        if l.ay + h + 1 > ART.to_u32() { l.ay = ART_ICONS + 1; l.ax = 1; l.arow = 0; l.odd = Map.new(); l.seen = Map.new(); l.stale = true }
+        let at = (l.ax, l.ay)
+        l.ax += w + 1
+        l.arow = std.num.max(l.arow, h)
+        at
+    } else {
+        if l.x + w + 1 > SHEET.to_u32() { l.x = 1; l.y += l.row + 1; l.row = 0 }
+        if l.y + h + 1 > SHEET.to_u32() { l.y = 1; l.x = 1; l.row = 0; l.seen = Map.new(); l.stale = true }
+        let at = (l.x, l.y)
+        l.x += w + 1
+        l.row = std.num.max(l.row, h)
+        at
+    }
+    mac.Sys.fill(if art { l.art } else { l.sheet }, mac.Region { x: x.to_u64(), y: y.to_u64(), z: 0, w: w.to_u64(), h: h.to_u64(), d: 1 }, 0, px, w.to_u64() * depth)
+    // Bitmaps start at the top; the pen's baseline is AT_Y above the bottom.
+    Glyph { x, y, w, h, left: a.to_i32() - AT_X.to_i32(), top: b.to_i32() - (PEN - AT_Y).to_i32(), step, art }
+}
+
+/// Letters Tahoma does not have, and emoji: drawn whole by macOS, in colour.
+fn Letters.draw_odd(mut l: Letters, t: Type, s: str) -> Glyph needs { mac.Sys } {
+    let key = "${t.size.to_bits()} $s"
+    if l.odd.lookup(key) is .Some(g) { return g }
+    let (_, font, _) = l.font(t)
+    let words = mac.text(s)
+    let attrs = mac.Sys.new(mac.Sys.c_dict())
+    mac.Sys.put(attrs, mac.Sys.font_for(font, words, mac.Span { at: 0, len: mac.Sys.length(words) }), mac.text("NSFont"))
+    let rich = mac.Sys.attributed(mac.Sys.alloc(mac.Sys.c_attributed()), words, attrs)
+    let line = mac.Sys.line(rich)
+    mac.Sys.clear(l.paint, mac.Rect { x: 0.0, y: 0.0, w: 256.0, h: 256.0 })
+    mac.Sys.text_at(l.paint, AT_X.to_f64(), AT_Y.to_f64())
+    mac.Sys.draw_line(line, l.paint)
+    let wide = mac.Sys.line_width(line, 0, 0, 0).to_f32() / l.scale
+    let _ = mac.Sys.copy_out(mut l.mask, mac.Sys.pixels(l.paint), mac.size(PEN * PEN * 4))
+    let g = l.shelve(4, true, wide)
+    mac.Sys.release(line)
+    mac.Sys.release(rich)
+    mac.Sys.release(attrs)
+    l.odd.insert(key, g)
+    g
+}
+
+/// The end of the character starting at `at`, with everything that joins onto it.
+pub fn next_char(s: str, at: u64) -> u64 {
+    let d = std.text.decode_char(s, at)
+    let i = at + d.len
+    let last: u32 = d.c
+    while i < s.len() {
+        let e = std.text.decode_char(s, i)
+        let c: u32 = e.c
+        let joins = last == 0x200d || c == 0x200d || c == 0xfe0f || c == 0x20e3 || (c >= 0x1f3fb && c <= 0x1f3ff) || (c >= 0x300 && c <= 0x36f) || (c >= 0xe0020 && c <= 0xe007f)
+        let flag = d.c >= 0x1f1e6 && d.c <= 0x1f1ff && c >= 0x1f1e6 && c <= 0x1f1ff && i == at + d.len
+        if !joins && !flag { break }
+        last = c
+        i += e.len
+    }
+    i
+}
+pub fn prev_char(s: str, at: u64) -> u64 {
+    let i: u64 = 0
+    let last: u64 = 0
+    while i < at { last = i; i = next_char(s, i) }
+    last
+}
+fn Letters.next(mut l: Letters, t: Type, s: str, at: u64) -> (Glyph, u64) needs { mac.Sys } {
+    let b = s.byte(at)
+    if b < 128 && (at + 1 == s.len() || s.byte(at + 1) < 128) { return (l.glyph(t, b.to_u32()), at + 1) }
+    let end = next_char(s, at)
+    let d = std.text.decode_char(s, at)
+    (if at + d.len == end { l.glyph(t, d.c) } else { l.draw_odd(t, s[at..end]) }, end)
+}
+/// How wide `s` is, in points.
+pub fn Letters.width(mut l: Letters, s: str, t: Type) -> f32 needs { mac.Sys } {
+    let x: f32 = 0.0
+    let i: u64 = 0
+    while i < s.len() { let (g, n) = l.next(t, s, i); x += g.step; i = n }
+    x
+}
+/// Which gap between characters is nearest to `x` points from the start of `s`.
+pub fn Letters.place(mut l: Letters, s: str, t: Type, x: f32) -> u64 needs { mac.Sys } {
+    let at: f32 = 0.0
+    let i: u64 = 0
+    while i < s.len() { let (g, n) = l.next(t, s, i); if x < at + g.step / 2.0 { return i }; at += g.step; i = n }
+    s.len()
+}
+/// As much of `s` as fits in `w`, with dots when it is cut.
+pub fn Letters.fit(mut l: Letters, s: str, t: Type, w: f32) -> str needs { mac.Sys } {
+    if l.width(s, t) <= w { return s.clone() }
+    let room = w - l.width("...", t)
+    let at: f32 = 0.0
+    let i: u64 = 0
+    while i < s.len() { let (g, n) = l.next(t, s, i); if at + g.step > room { break }; at += g.step; i = n }
+    "${s[0..i]}..."
+}
+/// Where `s` breaks into lines of at most `w`: the start and end of each.
+pub fn Letters.wrap(mut l: Letters, s: str, t: Type, w: f32) -> Vec<(u64, u64)> needs { mac.Sys } {
+    let out: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    let space: u64 = 0
+    let x: f32 = 0.0
+    let since: f32 = 0.0
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '\n' { out.push((from, i)); from = i + 1; space = from; x = 0.0; since = 0.0; i += 1; continue }
+        let (g, n) = l.next(t, s, i)
+        if x + g.step > w && i > from && s.byte(i) != ' ' {
+            if space > from { out.push((from, space)); from = space; x = since } else { out.push((from, i)); from = i; x = 0.0; since = 0.0 }
+            space = from
+        }
+        x += g.step
+        since += g.step
+        if s.byte(i) == ' ' { space = n; since = 0.0 }
+        i = n
+    }
+    out.push((from, s.len()))
+    out
+}
+
+/// A picture that arrived over the network, on the GPU.
+@derive(Copy, Eq) pub struct Film { pub luma: mac.Obj, pub chroma: mac.Obj }
+
+/// What to draw, in order.
+pub struct Canvas {
+    quads: std.bytes.Bytes
+    n: u64
+    films: Vec<(u64, Film)>
+    clips: Vec<Box>
+    clip: Box
+    pub w: f32
+    pub h: f32
+    pub scale: f32
+}
+priv const QUAD: u64 = 112
+
+pub fn Canvas.new() -> Canvas { Canvas { quads: std.bytes.Bytes.with_capacity(65536), n: 0, films: [], clips: [], clip: box(0.0, 0.0, 0.0, 0.0), w: 0.0, h: 0.0, scale: 2.0 } }
+pub fn Canvas.begin(mut c: Canvas, w: f32, h: f32, scale: f32) { c.quads.clear(); c.n = 0; c.films.clear(); c.clips.clear(); c.clip = box(0.0, 0.0, w, h); c.w = w; c.h = h; c.scale = scale }
+pub fn Canvas.push_clip(mut c: Canvas, b: Box) { c.clips.push(c.clip); c.clip = c.clip.meet(b) }
+pub fn Canvas.pop_clip(mut c: Canvas) { if c.clips.try_pop() is .Some(b) { c.clip = b } }
+pub fn Canvas.shows(c: Canvas, b: Box) -> bool { b.bottom() > c.clip.y && b.y < c.clip.bottom() && b.right() > c.clip.x && b.x < c.clip.right() }
+pub fn Canvas.clipped(c: Canvas) -> Box { c.clip }
+
+priv fn four(mut q: std.bytes.Bytes, a: f32, b: f32, c: f32, d: f32) { q.push_u32_le(a.to_bits()); q.push_u32_le(b.to_bits()); q.push_u32_le(c.to_bits()); q.push_u32_le(d.to_bits()) }
+priv fn Canvas.quad(mut c: Canvas, r: Box, uv: (f32, f32, f32, f32), top: Ink, low: Ink, edge: Ink, p: (f32, f32, f32, f32)) {
+    if !c.shows(box(r.x - 32.0, r.y - 32.0, r.w + 64.0, r.h + 64.0)) { return }
+    four(mut c.quads, r.x, r.y, r.w, r.h)
+    four(mut c.quads, c.clip.x, c.clip.y, c.clip.right(), c.clip.bottom())
+    four(mut c.quads, uv.0, uv.1, uv.2, uv.3)
+    four(mut c.quads, top.r, top.g, top.b, top.a)
+    four(mut c.quads, low.r, low.g, low.b, low.a)
+    four(mut c.quads, edge.r, edge.g, edge.b, edge.a)
+    four(mut c.quads, p.0, p.1, p.2, p.3)
+    c.n += 1
+}
+priv const NO_UV: (f32, f32, f32, f32) = (0.0, 0.0, 0.0, 0.0)
+pub fn Canvas.fill(mut c: Canvas, b: Box, i: Ink) { c.quad(b, NO_UV, i, i, NONE, (0.0, 0.0, 0.0, 0.0)) }
+/// A box fading from `top` to `low`, with rounded corners and an edge.
+pub fn Canvas.panel(mut c: Canvas, b: Box, top: Ink, low: Ink, r: f32, edge: Ink, wide: f32) { c.quad(b, NO_UV, top, low, edge, (r, wide, 0.0, 0.0)) }
+pub fn Canvas.across(mut c: Canvas, b: Box, left: Ink, right: Ink) { c.quad(b, NO_UV, left, right, NONE, (0.0, 0.0, 0.0, 1.0)) }
+/// Glass: `top` to half way, then `mid` to `low`.
+pub fn Canvas.glass(mut c: Canvas, b: Box, top: Ink, mid: Ink, low: Ink, r: f32, edge: Ink) { c.quad(b, (mid.r, mid.g, mid.b, mid.a), top, low, edge, (r, 1.0, 0.0, 2.0)) }
+pub fn Canvas.frame(mut c: Canvas, b: Box, i: Ink, r: f32) { c.quad(b, NO_UV, i.fade(0.0), i.fade(0.0), i, (r, 1.0, 0.0, 0.0)) }
+pub fn Canvas.shadow(mut c: Canvas, b: Box, i: Ink, r: f32, blur: f32) { c.quad(b, NO_UV, i, i, NONE, (r, 0.0, 3.0, blur)) }
+pub fn Canvas.film(mut c: Canvas, b: Box, f: Film, r: f32) {
+    c.films.push((c.n, f))
+    let n = c.n
+    c.quad(b, (0.0, 0.0, 1.0, 1.0), ink(0xffffff), NONE, NONE, (r, 0.0, 4.0, 0.0))
+    if c.n == n { let _ = c.films.try_pop() }
+}
+/// A whole picture of its own, such as someone's avatar.
+pub fn Canvas.photo(mut c: Canvas, b: Box, t: mac.Obj) {
+    c.films.push((c.n, Film { luma: t, chroma: t }))
+    let n = c.n
+    c.quad(b, (0.0, 0.0, 1.0, 1.0), ink(0xffffff), NONE, NONE, (3.0, 0.0, 5.0, 0.0))
+    if c.n == n { let _ = c.films.try_pop() }
+}
+/// Part of the art sheet, in its pixels. `tint` draws its shape in that colour instead.
+pub fn Canvas.art(mut c: Canvas, b: Box, from: (u32, u32, u32, u32), alpha: f32, tint: Option<Ink>) {
+    let k = 1.0 / ART.to_f32()
+    let i = match tint { .Some(t) => Ink { a: alpha, ..t }, .None => Ink { r: 0.0, g: 0.0, b: 0.0, a: alpha } }
+    c.quad(b, (from.0.to_f32() * k, from.1.to_f32() * k, (from.0 + from.2).to_f32() * k, (from.1 + from.3).to_f32() * k), i, NONE, NONE, (0.0, 0.0, 2.0, if tint.is_some() { 1.0 } else { 0.0 }))
+}
+/// Writes `s` with its baseline at `y` and returns where it ends.
+pub fn Canvas.write(mut c: Canvas, mut l: Letters, s: str, x: f32, y: f32, t: Type, i: Ink) -> f32 needs { mac.Sys } {
+    let at = x
+    let n: u64 = 0
+    let k = 1.0 / SHEET.to_f32()
+    let base = std.f32.round(y * c.scale)
+    while n < s.len() {
+        let (g, next) = l.next(t, s, n)
+        if g.w > 0 {
+            let px = std.f32.round(at * c.scale) + g.left.to_f32()
+            let b = box(px / c.scale, (base + g.top.to_f32()) / c.scale, g.w.to_f32() / c.scale, g.h.to_f32() / c.scale)
+            if g.art { c.art(b, (g.x, g.y, g.w, g.h), i.a, .None) }
+            else { c.quad(b, (g.x.to_f32() * k, g.y.to_f32() * k, (g.x + g.w).to_f32() * k, (g.y + g.h).to_f32() * k), i, NONE, NONE, (0.0, 0.0, 1.0, 0.0)) }
+        }
+        at += g.step
+        n = next
+    }
+    at
+}
+
+pub struct Gpu { pub device: mac.Obj, queue: mac.Obj, pipe: mac.Obj }
+
+pub fn Gpu.open() -> Gpu needs { mac.Sys } fails { wire.Bad } {
+    let .Some(device) = mac.Sys.gpu() else { fail wire.Bad { why: "no GPU" } }
+    let .Some(queue) = mac.Sys.queue(device) else { fail wire.Bad { why: "no GPU queue" } }
+    let err = mac.Out { raw: 0 }
+    let .Some(lib) = mac.Sys.library(device, mac.text(SHADER), .None, mut err) else { fail wire.Bad { why: "the shaders did not compile" } }
+    let d = mac.Sys.new(mac.Sys.c_pipeline())
+    if mac.Sys.function(lib, mac.text("vs")) is .Some(f) { mac.Sys.set_vertex(d, f) }
+    if mac.Sys.function(lib, mac.text("fs")) is .Some(f) { mac.Sys.set_fragment(d, f) }
+    let a = mac.Sys.slot(mac.Sys.attachments(d), 0)
+    mac.Sys.set_format(a, 80)
+    mac.Sys.set_blend(a, true)
+    mac.Sys.set_src_rgb(a, 1); mac.Sys.set_src_alpha(a, 1)
+    mac.Sys.set_dst_rgb(a, 5); mac.Sys.set_dst_alpha(a, 5)
+    let .Some(pipe) = mac.Sys.pipeline(device, d, mut err) else { fail wire.Bad { why: "the GPU refused the shaders" } }
+    mac.Sys.release(d)
+    Gpu { device, queue, pipe }
+}
+
+/// Draws `c` into `target` and returns the commands, not yet sent.
+pub fn Gpu.encode(g: Gpu, c: Canvas, l: Letters, target: mac.Obj, clear: bool) -> Option<mac.Obj> needs { mac.Sys } {
+    let .Some(cmd) = mac.Sys.commands(g.queue) else { return .None }
+    let pass = mac.Sys.pass(mac.Sys.c_pass())
+    let a = mac.Sys.slot(mac.Sys.attachments(pass), 0)
+    mac.Sys.set_target(a, target)
+    mac.Sys.set_load(a, 2)
+    mac.Sys.set_store(a, 1)
+    mac.Sys.set_clear(a, mac.Clear { r: 0.0, g: 0.0, b: 0.0, a: if clear { 0.0 } else { 1.0 } })
+    let .Some(e) = mac.Sys.encoder(cmd, pass) else { return .None }
+    if c.n > 0 {
+        if mac.Sys.buffer(g.device, c.quads, c.n * QUAD, 0) is .Some(b) {
+            mac.Sys.use_pipeline(e, g.pipe)
+            mac.Sys.vertex_buffer(e, b, 0, 0)
+            mac.Sys.fragment_buffer(e, b, 0, 0)
+            let view = std.bytes.Bytes.new()
+            four(mut view, 1.0 / c.w, 1.0 / c.h, c.scale, 0.0)
+            mac.Sys.vertex_bytes(e, view, 16, 1)
+            mac.Sys.fragment_bytes(e, view, 16, 1)
+            mac.Sys.use_texture(e, .Some(l.sheet), 0)
+            mac.Sys.use_texture(e, .Some(l.art), 1)
+            mac.Sys.use_texture(e, .Some(l.sheet), 2)
+            mac.Sys.use_texture(e, .Some(l.sheet), 3)
+            let from: u64 = 0
+            for f in c.films {
+                if f.0 > from { mac.Sys.draw(e, 4, 0, 4, f.0 - from, from) }
+                mac.Sys.use_texture(e, .Some(f.1.luma), 2)
+                mac.Sys.use_texture(e, .Some(f.1.chroma), 3)
+                mac.Sys.draw(e, 4, 0, 4, 1, f.0)
+                from = f.0 + 1
+            }
+            if c.n > from { mac.Sys.draw(e, 4, 0, 4, c.n - from, from) }
+            mac.Sys.release(b)
+        }
+    }
+    mac.Sys.end_encoding(e)
+    .Some(cmd)
+}
+
+/// Draws `c` out of sight and returns its pixels, blue first.
+pub fn Gpu.shoot(g: Gpu, c: Canvas, l: Letters) -> Vec<u8> needs { mac.Sys } fails { wire.Bad } {
+    let (w, h) = ((c.w * c.scale).to_u64(), (c.h * c.scale).to_u64())
+    let t = new_texture(g.device, 80, w, h, 5)?
+    let px: Vec<u8> = Vec.filled(w * h * 4, 0u8)
+    if g.encode(c, l, t, true) is .Some(cmd) {
+        mac.Sys.commit(cmd)
+        mac.Sys.wait_done(cmd)
+        mac.Sys.read(t, mut px, w * 4, mac.Region { x: 0, y: 0, z: 0, w, h, d: 1 }, 0)
+    }
+    mac.Sys.release(t)
+    px
+}

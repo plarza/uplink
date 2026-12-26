@@ -1,0 +1,44 @@
+namespace wire
+
+test "messages survive the trip and rubbish does not" {
+    let m = Up.MakeRoom { room: Room { name: "Lobby", about: "é", max: 7 } }
+    let b = pack(m)
+    let back: Option<Up> = unpack(b)
+    assert back is .Some(Up.MakeRoom { room }) && room.name == "Lobby" && room.max == 7
+    let bad: Option<Up> = unpack(b.view_of()[0..b.len() - 1])
+    assert bad.is_none()
+    let none: Option<Up> = unpack("")
+    assert none.is_none()
+}
+test "each role can do what the one below it can" {
+    assert Role.Admin.is(.Member) && Role.Member.is(.Guest) && Role.Guest.is(.Guest)
+    assert !Role.Guest.is(.Member) && !Role.Member.is(.Admin)
+}
+test "holes are asked for, filled once and given up on" {
+    let r = Repair.new()
+    let t: u64 = 1000000000
+    assert r.arrived(5, t) && r.arrived(6, t) && r.arrived(9, t)
+    assert r.asks(t, 10000000, 200000000).is_empty()
+    assert r.asks(t + 3000000, 10000000, 200000000) == [7, 8]
+    assert r.asks(t + 4000000, 10000000, 200000000).is_empty()
+    assert r.arrived(8, t + 5000000)
+    assert !r.arrived(8, t + 5000000)
+    assert r.asks(t + 30000000, 10000000, 200000000) == [7]
+    assert r.asks(t + 300000000, 10000000, 200000000).is_empty() && r.lost == 1
+}
+test "media headers survive the trip" {
+    let b = std.bytes.Bytes.new()
+    let h = VideoHead { who: 3, kind: 1, packet: 77, frame: 8, index: 2, count: 9, flags: P_KEY, sent: 123456 }
+    put_video(mut b, h)
+    assert b.len() == VIDEO_HEAD && get_video(b) == .Some(h)
+}
+test "packets overtaken by the very first are still taken, once" {
+    let r = Repair.new()
+    assert r.arrived(5, 0)
+    assert r.arrived(3, 0) && !r.arrived(3, 0)
+    let q = Repair.new()
+    assert q.arrived(9, 0)
+    q.back(2, 0)
+    assert q.asks(5000000, 1000000, 100000000) == [8, 7]
+    assert q.arrived(7, 6000000) && !q.arrived(7, 6000000)
+}

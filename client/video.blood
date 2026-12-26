@@ -1,0 +1,782 @@
+/// Screens and cameras. Pictures go from the capture to the encoder and from the decoder to the window without ever
+/// being copied by the processor; in between, one thread here cuts them into packets, paces them, and mends losses.
+namespace video
+
+priv const MS: u64 = 1000000
+
+@derive(Copy, Eq) pub struct Options { pub kind: wire.Shown, pub fps: u32, pub height: u32, pub mbps: u32, pub sound: bool }
+
+pub enum Order {
+    /// A frame from the network: pictures, or what viewers say about ours.
+    Frame { conn: u32, kind: u8, data: std.bytes.Bytes, at: u64 }
+    Cast { conn: u32, options: Options }
+    Uncast { kind: wire.Shown }
+    Viewer { who: u16, kind: wire.Shown, on: bool }
+    Watch { conn: u32, who: u16, kind: wire.Shown, on: bool }
+    /// Show this person their own picture.
+    Preview { kind: wire.Shown, on: bool }
+    Rtt { conn: u32, ns: u64 }
+    /// From the capture: a picture, which the receiver lets go of.
+    Pixels { kind: wire.Shown, image: mac.Obj }
+    /// From the encoder.
+    Coded { kind: wire.Shown, sample: mac.Obj }
+    Gone { conn: u32 }
+    /// Print how things stand, for a test.
+    Report
+    Quit
+}
+pub enum News {
+    Picked
+    Started { kind: wire.Shown, w: u32, h: u32, fps: u32 }
+    Stopped { kind: wire.Shown, why: str }
+    /// A picture to show. The receiver lets go of it.
+    Picture { conn: u32, who: u16, kind: wire.Shown, image: mac.Obj, w: u32, h: u32 }
+    Rate { kind: wire.Shown, bits: u32, fps: u32 }
+}
+
+@repr(C) @derive(Copy) pub struct Time { pub value: i64, pub scale: i32, pub flags: u32, pub epoch: i64 }
+@repr(C) @derive(Copy) pub struct Hook { pub f: u64, pub ctx: u64 }
+@repr(C) @derive(Copy) pub struct Int { pub v: u64 }
+
+pub shareable extern service Cap {
+    // Pictures
+    fn image_of(s: mac.Obj) -> Option<mac.Obj> = "CMSampleBufferGetImageBuffer";
+    fn data_of(s: mac.Obj) -> Option<mac.Obj> = "CMSampleBufferGetDataBuffer";
+    fn format_of(s: mac.Obj) -> Option<mac.Obj> = "CMSampleBufferGetFormatDescription";
+    fn notes_of(s: mac.Obj, make: bool) -> Option<mac.Obj> = "CMSampleBufferGetSampleAttachmentsArray";
+    fn block_len(b: mac.Obj) -> std.ffi.CSize = "CMBlockBufferGetDataLength";
+    fn block_read(b: mac.Obj, from: std.ffi.CSize, n: std.ffi.CSize, @ptr mut out: [u8]) -> i32 = "CMBlockBufferCopyDataBytes";
+    fn block_new(alloc: u64, memory: u64, n: std.ffi.CSize, block_alloc: u64, source: u64, from: std.ffi.CSize, len: std.ffi.CSize, flags: u32, mut out: mac.Out) -> i32 = "CMBlockBufferCreateWithMemoryBlock";
+    fn block_write(@ptr bytes: [u8], b: mac.Obj, at: std.ffi.CSize, n: std.ffi.CSize) -> i32 = "CMBlockBufferReplaceDataBytes";
+    fn sample_new(alloc: u64, data: mac.Obj, format: mac.Obj, samples: i64, timings: i64, timing: Time, sizes: i64, size: Int, mut out: mac.Out) -> i32 = "CMSampleBufferCreateReady";
+    fn wide(i: mac.Obj) -> std.ffi.CSize = "CVPixelBufferGetWidth";
+    fn tall(i: mac.Obj) -> std.ffi.CSize = "CVPixelBufferGetHeight";
+    fn surface(i: mac.Obj) -> Option<mac.Obj> = "CVPixelBufferGetIOSurface";
+    fn retain_image(i: mac.Obj) -> mac.Obj = "CVBufferRetain";
+    fn release_image(i: mac.Obj) = "CVBufferRelease";
+    fn cf_retain(o: mac.Obj) -> mac.Obj = "CFRetain";
+    fn cf_release(o: mac.Obj) = "CFRelease";
+    fn new_pixels(alloc: u64, w: std.ffi.CSize, h: std.ffi.CSize, format: u32, attrs: mac.Obj, mut out: mac.Out) -> i32 = "CVPixelBufferCreate";
+    fn lock(i: mac.Obj, flags: u64) -> i32 = "CVPixelBufferLockBaseAddress";
+    fn unlock(i: mac.Obj, flags: u64) -> i32 = "CVPixelBufferUnlockBaseAddress";
+    fn plane(i: mac.Obj, n: std.ffi.CSize) -> std.ffi.MutPtr<u8> = "CVPixelBufferGetBaseAddressOfPlane";
+    fn stride(i: mac.Obj, n: std.ffi.CSize) -> std.ffi.CSize = "CVPixelBufferGetBytesPerRowOfPlane";
+    // The encoder and the decoder
+    fn encoder(alloc: u64, w: i32, h: i32, codec: u32, spec: mac.Obj, source: u64, data: u64, f: std.ffi.CFn<fn(u64, u64, i32, u32, Option<mac.Obj>) -> ()>, ctx: u64, mut out: mac.Out) -> i32 = "VTCompressionSessionCreate";
+    fn set(s: mac.Obj, key: mac.Obj, value: mac.Obj) -> i32 = "VTSessionSetProperty";
+    fn encode(s: mac.Obj, i: mac.Obj, move at: Time, move long: Time, how: Option<mac.Obj>, ctx: u64, flags: u64) -> i32 = "VTCompressionSessionEncodeFrame";
+    fn end_encoder(s: mac.Obj) = "VTCompressionSessionInvalidate";
+    fn sets(f: mac.Obj, i: std.ffi.CSize, mut at: Int, mut n: Int, mut count: Int, head: u64) -> i32 = "CMVideoFormatDescriptionGetHEVCParameterSetAtIndex";
+    fn format(alloc: u64, n: std.ffi.CSize, @ptr sets: [u64], @ptr sizes: [u64], head: i32, more: u64, mut out: mac.Out) -> i32 = "CMVideoFormatDescriptionCreateFromHEVCParameterSets";
+    fn decoder(alloc: u64, f: mac.Obj, spec: Option<mac.Obj>, out_like: mac.Obj, h: Hook, mut out: mac.Out) -> i32 = "VTDecompressionSessionCreate";
+    fn decode(s: mac.Obj, sample: mac.Obj, flags: u32, ctx: u64, info: u64) -> i32 = "VTDecompressionSessionDecodeFrame";
+    fn takes(s: mac.Obj, f: mac.Obj) -> bool = "VTDecompressionSessionCanAcceptFormatDescription";
+    fn end_decoder(s: mac.Obj) = "VTDecompressionSessionInvalidate";
+    @c_symbol("uplink_coded") fn f_coded() -> std.ffi.CFn<fn(u64, u64, i32, u32, Option<mac.Obj>) -> ()>;
+    @c_symbol("uplink_decoded") fn f_decoded() -> std.ffi.CFn<fn(u64, u64, i32, u32, Option<mac.Obj>, u64, u64) -> ()>;
+    // The screen
+    @objc_class("SCContentSharingPicker") fn c_picker() -> mac.Obj;
+    @objc_class("SCStreamConfiguration") fn c_config() -> mac.Obj;
+    @objc_class("SCStream") fn c_stream() -> mac.Obj;
+    @objc("sharedPicker") fn picker(c: mac.Obj) -> mac.Obj;
+    @objc("setActive:") fn set_active(p: mac.Obj, on: bool);
+    @objc("addObserver:") fn observe(p: mac.Obj, o: mac.Obj);
+    @objc("present") fn present(p: mac.Obj);
+    @objc("contentRect") fn content(f: mac.Obj) -> mac.Rect;
+    @objc("pointPixelScale") fn pixel_scale(f: mac.Obj) -> f32;
+    @objc("setWidth:") fn set_wide(c: mac.Obj, n: u64);
+    @objc("setHeight:") fn set_tall(c: mac.Obj, n: u64);
+    @objc("setMinimumFrameInterval:") fn set_gap(c: mac.Obj, move t: Time);
+    @objc("setPixelFormat:") fn set_kind(c: mac.Obj, f: u32);
+    @objc("setQueueDepth:") fn set_depth(c: mac.Obj, n: i64);
+    @objc("setShowsCursor:") fn set_cursor(c: mac.Obj, on: bool);
+    @objc("setCapturesAudio:") fn set_audio(c: mac.Obj, on: bool);
+    @objc("setExcludesCurrentProcessAudio:") fn set_not_us(c: mac.Obj, on: bool);
+    @objc("setSampleRate:") fn set_rate(c: mac.Obj, n: i64);
+    @objc("setChannelCount:") fn set_channels(c: mac.Obj, n: i64);
+    @objc("setColorMatrix:") fn set_matrix(c: mac.Obj, m: mac.Obj);
+    @objc("initWithFilter:configuration:delegate:") fn init_stream(s: mac.Obj, f: mac.Obj, c: mac.Obj, d: mac.Obj) -> mac.Obj;
+    @objc("addStreamOutput:type:sampleHandlerQueue:error:") fn add_output(s: mac.Obj, o: mac.Obj, kind: i64, q: mac.Obj, err: u64) -> bool;
+    @objc("startCaptureWithCompletionHandler:") fn start(s: mac.Obj, done: Option<mac.Obj>);
+    @objc("stopCaptureWithCompletionHandler:") fn stop(s: mac.Obj, done: Option<mac.Obj>);
+    // The camera
+    @objc_class("AVCaptureSession") fn c_session() -> mac.Obj;
+    @objc_class("AVCaptureDevice") fn c_camera() -> mac.Obj;
+    @objc_class("AVCaptureDeviceInput") fn c_input() -> mac.Obj;
+    @objc_class("AVCaptureVideoDataOutput") fn c_output() -> mac.Obj;
+    @objc("defaultDeviceWithMediaType:") fn camera(c: mac.Obj, kind: mac.Obj) -> Option<mac.Obj>;
+    @objc("deviceInputWithDevice:error:") fn input(c: mac.Obj, d: mac.Obj, err: u64) -> Option<mac.Obj>;
+    @objc("addInput:") fn add_input(s: mac.Obj, i: mac.Obj);
+    @objc("addOutput:") fn add_out(s: mac.Obj, o: mac.Obj);
+    @objc("setSessionPreset:") fn set_preset(s: mac.Obj, p: mac.Obj);
+    @objc("setSampleBufferDelegate:queue:") fn set_taker(o: mac.Obj, d: mac.Obj, q: mac.Obj);
+    @objc("setVideoSettings:") fn set_video(o: mac.Obj, d: mac.Obj);
+    @objc("setAlwaysDiscardsLateVideoFrames:") fn set_late(o: mac.Obj, on: bool);
+    @objc("startRunning") fn begin(s: mac.Obj);
+    @objc("stopRunning") fn finish(s: mac.Obj);
+    @objc("newTextureWithDescriptor:iosurface:plane:") fn film_texture(d: mac.Obj, t: mac.Obj, s: mac.Obj, plane: u64) -> Option<mac.Obj>;
+    @c_symbol("uplink_chosen") fn f_chosen() -> std.ffi.CFn<fn(mac.Obj, mac.Obj, mac.Obj, mac.Obj, Option<mac.Obj>) -> ()>;
+    @c_symbol("uplink_cancelled") fn f_cancelled() -> std.ffi.CFn<fn(mac.Obj, mac.Obj, mac.Obj, Option<mac.Obj>) -> ()>;
+    @c_symbol("uplink_pick_failed") fn f_pick_failed() -> std.ffi.CFn<fn(mac.Obj, mac.Obj, mac.Obj) -> ()>;
+    @c_symbol("uplink_sample") fn f_sample() -> std.ffi.CFn<fn(mac.Obj, mac.Obj, mac.Obj, mac.Obj, i64) -> ()>;
+    @c_symbol("uplink_stopped") fn f_stopped() -> std.ffi.CFn<fn(mac.Obj, mac.Obj, mac.Obj, Option<mac.Obj>) -> ()>;
+    @c_symbol("uplink_camera") fn f_camera() -> std.ffi.CFn<fn(mac.Obj, mac.Obj, mac.Obj, mac.Obj, mac.Obj) -> ()>;
+}
+
+// ---- Getting from macOS's threads to this one ----
+
+pub struct Post { sink: std.sync.Sink<Order>, audio: std.sync.Sink<audio.Order>, bell: mac.Obj, audio_bell: mac.Obj }
+priv const POST: std.ffi.CStr = c"uplink video"
+priv const OPTIONS: std.ffi.CStr = c"uplink share options"
+priv const STREAM: std.ffi.CStr = c"uplink stream"
+priv const SESSION: std.ffi.CStr = c"uplink camera session"
+priv const SCOUT: std.ffi.CStr = c"uplink scout"
+priv fn global(key: std.ffi.CStr) -> u64 needs { mac.Sys } { mac.Sys.kept(mac.Sys.c_object(), key) }
+priv fn keep(key: std.ffi.CStr, v: u64) needs { mac.Sys } { mac.Sys.keep(mac.Sys.c_object(), key, v, 0) }
+
+pub fn connect(sink: std.sync.Channel<Order>, sound: std.sync.Channel<audio.Order>, bell: mac.Obj, audio_bell: mac.Obj) needs { mac.Sys } {
+    match std.hot.try_box_new_shared<Post>(Post { sink: sink.sink(), audio: sound.sink(), bell, audio_bell }) { .Ok(id) => keep(POST, id), .Err(p) => { let Post { sink: a, audio: b, .. } = move p; std.sync.Sink.release(move a); std.sync.Sink.release(move b) } }
+}
+priv fn post(move o: Order) needs { mac.Sys, mac.Low } {
+    let left: Option<Order> = .Some(move o)
+    for _ in 0..100000u64 {
+        let done = std.hot.try_with_box_mut<Post, ()>(global(POST), { mut p => let x = std.mem.replace(mut left, .None); if move x is .Some(v) { let _ = p.sink.try_send(move v); let _ = mac.Low.signal(p.bell) } })
+        if done.is_some() { return }
+    }
+}
+priv fn post_sound(move o: audio.Order) needs { mac.Sys, mac.Low } {
+    let left: Option<audio.Order> = .Some(move o)
+    for _ in 0..100000u64 {
+        let done = std.hot.try_with_box_mut<Post, ()>(global(POST), { mut p => let x = std.mem.replace(mut left, .None); if move x is .Some(v) { let _ = p.audio.try_send(move v); let _ = mac.Low.signal(p.audio_bell) } })
+        if done.is_some() { return }
+    }
+}
+
+@c_fn("uplink_coded")
+pub fn on_coded(ctx: u64, source: u64, status: i32, flags: u32, sample: Option<mac.Obj>) {
+    provide { mac.Sys, mac.Low, Cap } { if status == 0 { if sample is .Some(s) { post(.Coded { kind: if ctx == 1 { .Camera } else { .Screen }, sample: Cap.cf_retain(s) }) } } }
+}
+/// `ctx` says whose picture it is: the connection, the person, and which of their two.
+@c_fn("uplink_decoded")
+pub fn on_decoded(ctx: u64, source: u64, status: i32, flags: u32, image: Option<mac.Obj>, at: u64, long: u64) {
+    provide { mac.Sys, Cap } {
+        if status != 0 { return }
+        let .Some(i) = image else { return }
+        stage.tell(.Video { news: .Picture { conn: (ctx >> 32).to_u32(), who: (ctx >> 8).to_u16(), kind: if ctx & 1 == 1 { .Camera } else { .Screen }, image: Cap.retain_image(i), w: Cap.wide(i).to_u64().to_u32(), h: Cap.tall(i).to_u64().to_u32() } })
+    }
+}
+@c_fn("uplink_sample")
+pub fn on_sample(this: mac.Obj, cmd: mac.Obj, stream: mac.Obj, sample: mac.Obj, kind: i64) {
+    provide { mac.Sys, mac.Low, Cap } {
+        if kind == 0 { if Cap.image_of(sample) is .Some(i) { post(.Pixels { kind: .Screen, image: Cap.retain_image(i) }) } }
+        else if kind == 1 {
+            // Two channels, one after the other, as 32-bit numbers.
+            let .Some(b) = Cap.data_of(sample) else { return }
+            let n = Cap.block_len(b).to_u64()
+            let raw: Vec<u8> = Vec.filled(n, 0u8)
+            if Cap.block_read(b, mac.size(0), mac.size(n), mut raw) != 0 { return }
+            let half = n / 8
+            let out: Vec<f32> = Vec.with_capacity(half * 2)
+            for i in 0..half { out.push(std.f32.from_bits(std.bytes.load_u32_le(raw, i * 4))); out.push(std.f32.from_bits(std.bytes.load_u32_le(raw, (half + i) * 4))) }
+            post_sound(.Pcm { samples: out })
+        }
+    }
+}
+@c_fn("uplink_camera")
+pub fn on_camera(this: mac.Obj, cmd: mac.Obj, output: mac.Obj, sample: mac.Obj, line: mac.Obj) { provide { mac.Sys, mac.Low, Cap } { if Cap.image_of(sample) is .Some(i) { post(.Pixels { kind: .Camera, image: Cap.retain_image(i) }) } } }
+@c_fn("uplink_stopped")
+pub fn on_stopped(this: mac.Obj, cmd: mac.Obj, stream: mac.Obj, error: Option<mac.Obj>) { provide { mac.Sys } { keep(STREAM, 0); stage.tell(.Video { news: .Stopped { kind: .Screen, why: "" } }) } }
+@c_fn("uplink_cancelled")
+pub fn on_cancelled(this: mac.Obj, cmd: mac.Obj, picker: mac.Obj, stream: Option<mac.Obj>) { provide { mac.Sys } { stage.tell(.Video { news: .Stopped { kind: .Screen, why: "" } }) } }
+@c_fn("uplink_pick_failed")
+pub fn on_pick_failed(this: mac.Obj, cmd: mac.Obj, error: mac.Obj) { provide { mac.Sys } { stage.tell(.Video { news: .Stopped { kind: .Screen, why: mac.read_text(mac.Sys.error_text(error)) } }) } }
+
+@c_fn("uplink_chosen")
+pub fn on_chosen(this: mac.Obj, cmd: mac.Obj, picker: mac.Obj, filter: mac.Obj, was: Option<mac.Obj>) {
+    provide { mac.Sys, mac.Low, Cap } {
+        let pool = mac.Sys.pool_push()
+        defer mac.Sys.pool_pop(pool)
+        let o = global(OPTIONS)
+        let (fps, height, sound) = ((o & 0xffff).to_u32(), o >> 16 & 0xffff, o >> 32 & 1 == 1)
+        stop_screen()
+        let r = Cap.content(filter)
+        let k = Cap.pixel_scale(filter).to_f64()
+        let (w, h) = (r.w * k, r.h * k)
+        // No larger than asked, and even in both directions, as the encoder wants.
+        let s = if height > 0 && h > height.to_f64() { height.to_f64() / h } else { 1.0 }
+        let (pw, ph) = ((w * s / 2.0).to_u64() * 2, (h * s / 2.0).to_u64() * 2)
+        if pw < 16 || ph < 16 { return }
+        let c = mac.Sys.new(Cap.c_config())
+        Cap.set_wide(c, pw)
+        Cap.set_tall(c, ph)
+        Cap.set_gap(c, Time { value: 1, scale: fps.to_i32(), flags: 1, epoch: 0 })
+        Cap.set_kind(c, 875704438)
+        Cap.set_depth(c, 5)
+        Cap.set_cursor(c, true)
+        Cap.set_audio(c, sound)
+        Cap.set_not_us(c, true)
+        Cap.set_rate(c, 48000)
+        Cap.set_channels(c, 2)
+        Cap.set_matrix(c, mac.text("ITU_R_709_2"))
+        let st = Cap.init_stream(mac.Sys.alloc(Cap.c_stream()), filter, c, this)
+        let q = mac.Low.queue(c"uplink.screen", 0)
+        let _ = Cap.add_output(st, this, 0, q, 0)
+        if sound { let _ = Cap.add_output(st, this, 1, q, 0) }
+        Cap.start(st, .None)
+        keep(STREAM, st.id())
+        stage.tell(.Video { news: .Started { kind: .Screen, w: pw.to_u32(), h: ph.to_u32(), fps } })
+    }
+}
+pub fn stop_screen() needs { mac.Sys, Cap } {
+    let s = global(STREAM)
+    if s != 0 { keep(STREAM, 0); Cap.stop(mac.from_id(s), .None); mac.Sys.release(mac.from_id(s)) }
+}
+pub fn stop_camera() needs { mac.Sys, Cap } {
+    let s = global(SESSION)
+    if s != 0 { keep(SESSION, 0); Cap.finish(mac.from_id(s)); mac.Sys.release(mac.from_id(s)) }
+}
+
+priv fn scout() -> mac.Obj needs { mac.Sys, Cap } {
+    let was = global(SCOUT)
+    if was != 0 { return mac.from_id(was) }
+    if mac.Sys.new_class(mac.Sys.c_object(), c"UplinkScout", mac.size(0)) is .Some(c) {
+        for (name, f, types) in [(c"contentSharingPicker:didUpdateWithFilter:forStream:", Cap.f_chosen().raw(), c"v@:@@@"), (c"contentSharingPicker:didCancelForStream:", Cap.f_cancelled().raw(), c"v@:@@"), (c"contentSharingPickerStartDidFailWithError:", Cap.f_pick_failed().raw(), c"v@:@"), (c"stream:didOutputSampleBuffer:ofType:", Cap.f_sample().raw(), c"v@:@^vq"), (c"stream:didStopWithError:", Cap.f_stopped().raw(), c"v@:@@"), (c"captureOutput:didOutputSampleBuffer:fromConnection:", Cap.f_camera().raw(), c"v@:@^v@")] { let _ = mac.Sys.method(c, mac.Sys.selector(name), f, types) }
+        for p in [c"SCStreamOutput", c"SCStreamDelegate", c"SCContentSharingPickerObserver", c"AVCaptureVideoDataOutputSampleBufferDelegate"] { if mac.Sys.protocol(p) is .Some(x) { let _ = mac.Sys.conform(c, x) } }
+        mac.Sys.done_class(c)
+    }
+    let o = mac.Sys.new(mac.Sys.class_named(c"UplinkScout") ?? mac.Sys.c_object())
+    keep(SCOUT, o.id())
+    o
+}
+
+/// Asks which display, window or app to share, with macOS's own picker, or turns the camera on. For the main thread.
+pub fn choose(o: Options) needs { mac.Sys, mac.Low, Cap } {
+    if o.kind == .Camera { open_camera(); return }
+    keep(OPTIONS, o.fps.to_u64() | o.height.to_u64() << 16 | (if o.sound { 1u64 << 32 } else { 0 }))
+    let first = global(SCOUT) == 0
+    let s = scout()
+    let p = Cap.picker(Cap.c_picker())
+    if global(c"uplink picker") == 0 { Cap.observe(p, s); keep(c"uplink picker", 1) }
+    Cap.set_active(p, true)
+    Cap.present(p)
+}
+priv fn open_camera() needs { mac.Sys, mac.Low, Cap } {
+    let .Some(d) = Cap.camera(Cap.c_camera(), mac.text("vide")) else { stage.tell(.Video { news: .Stopped { kind: .Camera, why: "no camera was found" } }); return }
+    let .Some(i) = Cap.input(Cap.c_input(), d, 0) else { stage.tell(.Video { news: .Stopped { kind: .Camera, why: "Uplink may not use the camera. System Settings, Privacy & Security, Camera has the switch" } }); return }
+    let s = mac.Sys.new(Cap.c_session())
+    Cap.set_preset(s, mac.text("AVCaptureSessionPreset1280x720"))
+    Cap.add_input(s, i)
+    let o = mac.Sys.new(Cap.c_output())
+    let like = mac.Sys.new(mac.Sys.c_dict())
+    mac.Sys.put(like, mac.Sys.int(mac.Sys.c_number(), 875704438), mac.text("PixelFormatType"))
+    Cap.set_video(o, like)
+    Cap.set_late(o, true)
+    Cap.set_taker(o, scout(), mac.Low.queue(c"uplink.camera", 0))
+    Cap.add_out(s, o)
+    keep(SESSION, s.id())
+    Cap.begin(s)
+    stage.tell(.Video { news: .Started { kind: .Camera, w: 1280, h: 720, fps: 30 } })
+}
+
+// ---- Sending ----
+
+priv struct Cast {
+    conn: u32
+    options: Options
+    session: Option<mac.Obj>
+    size: (u64, u64)
+    /// Bits a second the encoder is told to make, and what the line has shown it can take.
+    bits: f64
+    told: f64
+    packet: u32
+    frame: u32
+    shelf: wire.Shelf
+    viewers: Vec<u16>
+    /// Pictures waiting for viewers to say they have them, with the encoder's token for each and who has not said so.
+    marks: Vec<(u32, i64, Vec<u16>)>
+    known: Vec<i64>
+    want_key: bool
+    want_repair: bool
+    repaired: Vec<u32>
+    asked: u64
+    /// Cut up and not yet sent.
+    queue: Vec<std.bytes.Bytes>
+    at: u64
+    credit: f64
+    paid: u64
+    last: Option<mac.Obj>
+    last_at: u64
+    again: u32
+    began: u64
+    preview: bool
+    reports: Vec<(u16, u32, u32)>
+    cut: u64
+    count: (u64, u64, u64)
+    pub keys: u64
+    pub mends: u64
+}
+
+priv fn number(n: i64) -> mac.Obj needs { mac.Sys } { mac.Sys.int(mac.Sys.c_number(), n) }
+priv fn yes() -> mac.Obj needs { mac.Sys } { mac.Sys.truth(mac.Sys.c_number(), true) }
+
+/// A hardware HEVC encoder tuned for talking: no picture waits for another, and it can fall back on old ones.
+pub fn make_encoder(w: u64, h: u64, fps: u32, bits: f64, tag: u64) -> Option<mac.Obj> needs { mac.Sys, Cap } {
+    let spec = mac.Sys.new(mac.Sys.c_dict())
+    mac.Sys.put(spec, yes(), mac.text("EnableLowLatencyRateControl"))
+    let out = mac.Out { raw: 0 }
+    // 'hvc1'
+    if Cap.encoder(0, w.to_i32(), h.to_i32(), 1752589105, spec, 0, 0, Cap.f_coded(), tag, mut out) != 0 { mac.Sys.release(spec); return .None }
+    mac.Sys.release(spec)
+    let s = mac.from_id(out.raw)
+    let _ = Cap.set(s, mac.text("RealTime"), yes())
+    let _ = Cap.set(s, mac.text("AllowFrameReordering"), mac.Sys.truth(mac.Sys.c_number(), false))
+    let _ = Cap.set(s, mac.text("ProfileLevel"), mac.text("HEVC_Main_AutoLevel"))
+    let _ = Cap.set(s, mac.text("ExpectedFrameRate"), number(fps.to_i64()))
+    let _ = Cap.set(s, mac.text("AverageBitRate"), number(bits.to_i64()))
+    let _ = Cap.set(s, mac.text("MaxKeyFrameInterval"), number(1000000))
+    let _ = Cap.set(s, mac.text("EnableLTR"), yes())
+    let _ = Cap.set(s, mac.text("ColorPrimaries"), mac.text("ITU_R_709_2"))
+    let _ = Cap.set(s, mac.text("TransferFunction"), mac.text("ITU_R_709_2"))
+    let _ = Cap.set(s, mac.text("YCbCrMatrix"), mac.text("ITU_R_709_2"))
+    .Some(s)
+}
+
+/// What the encoder made, ready to travel: how a decoder should be set up, for pictures that stand alone, then the picture.
+/// Also whether it stands alone, and the token to give back once it has arrived.
+pub fn unpack_sample(s: mac.Obj) -> Option<(Vec<u8>, bool, Option<i64>)> needs { mac.Sys, Cap, std.Unsafe } {
+    let .Some(b) = Cap.data_of(s) else { return .None }
+    let key = true
+    let token: Option<i64> = .None
+    if Cap.notes_of(s, false) is .Some(list) {
+        if mac.Sys.count(list) > 0 {
+            let d = mac.Sys.at(list, 0)
+            if mac.Sys.get(d, mac.text("NotSync")) is .Some(n) { key = mac.Sys.to_int(n) == 0 }
+            if mac.Sys.get(d, mac.text("RequireLTRAcknowledgementToken")) is .Some(n) { token = .Some(mac.Sys.to_int(n)) }
+        }
+    }
+    let out: Vec<u8> = []
+    if key {
+        let .Some(f) = Cap.format_of(s) else { return .None }
+        let (at, n, count) = (Int { v: 0 }, Int { v: 0 }, Int { v: 0 })
+        if Cap.sets(f, mac.size(0), mut at, mut n, mut count, 0) != 0 { return .None }
+        out.push(count.v.to_u8())
+        for i in 0..count.v {
+            if Cap.sets(f, mac.size(i), mut at, mut n, mut count, 0) != 0 { return .None }
+            out.push_u16_le(n.v.to_u16())
+            let p = std.ffi.Ptr.from_raw<u8>(at.v)
+            for k in 0..n.v { out.push(p.read_at(k)) }
+        }
+    } else { out.push(0) }
+    let n = Cap.block_len(b).to_u64()
+    let head = out.len()
+    out.append_move(Vec.filled(n, 0u8))
+    let tail = out.slice_mut(head, head + n)
+    if Cap.block_read(b, mac.size(0), mac.size(n), mut tail) != 0 { return .None }
+    .Some((out, key, token))
+}
+
+priv fn encode(mut c: Cast, image: mac.Obj, now: u64) needs { mac.Sys, Cap } {
+    let size = (Cap.wide(image).to_u64(), Cap.tall(image).to_u64())
+    let tag: u64 = if c.options.kind == .Camera { 1 } else { 0 }
+    if c.session.is_none() || size != c.size {
+        if c.session is .Some(s) { Cap.end_encoder(s); Cap.cf_release(s) }
+        c.session = make_encoder(size.0, size.1, c.options.fps, c.bits, tag)
+        c.size = size
+        c.told = c.bits
+        c.want_key = true
+        c.marks.clear()
+        c.known.clear()
+    }
+    let .Some(s) = c.session else { return }
+    if std.f64.abs(c.told - c.bits) > c.told * 0.04 { c.told = c.bits; let _ = Cap.set(s, mac.text("AverageBitRate"), number(c.bits.to_i64())) }
+    let how: Option<mac.Obj> = .None
+    if c.want_key || c.want_repair || !c.known.is_empty() {
+        let d = mac.Sys.new(mac.Sys.c_dict())
+        if c.want_key { c.keys += 1 } else if c.want_repair { c.mends += 1 }
+        if c.want_key { mac.Sys.put(d, yes(), mac.text("EncoderForceKeyframe")) } else if c.want_repair { mac.Sys.put(d, yes(), mac.text("ForceLTRRefresh")); c.repaired.push(c.frame) }
+        if !c.known.is_empty() { let a = mac.Sys.new(mac.Sys.c_array()); for t in c.known { mac.Sys.push(a, number(t)) }; mac.Sys.put(d, a, mac.text("AcknowledgedLTRTokens")); mac.Sys.release(a); c.known.clear() }
+        c.want_key = false
+        c.want_repair = false
+        how = .Some(d)
+    }
+    let _ = Cap.encode(s, image, Time { value: (now / 1000).to_i64(), scale: 1000000, flags: 1, epoch: 0 }, Time { value: 0, scale: 0, flags: 0, epoch: 0 }, how, c.frame.to_u64(), 0)
+    if how is .Some(d) { mac.Sys.release(d) }
+    c.frame = c.frame.wrapping_add(1)
+}
+
+/// Cuts a picture into packets behind those already waiting.
+priv fn cut(mut c: Cast, next: u32, data: Vec<u8>, key: bool, repair: bool, mark: bool) {
+    let n = (data.len() + wire.VIDEO_ROOM - 1) / wire.VIDEO_ROOM
+    let flags = (if key { wire.P_KEY } else { 0 }) | (if repair { wire.P_REPAIR } else { 0 }) | (if mark { wire.P_MARK } else { 0 })
+    for i in 0..n {
+        let b = std.bytes.Bytes.with_capacity(1200)
+        wire.put_video(mut b, wire.VideoHead { who: 0, kind: if c.options.kind == .Camera { 1 } else { 0 }, packet: c.packet, frame: next, index: i.to_u16(), count: n.to_u16(), flags, sent: 0 })
+        b.push_bytes(data.view_of()[i * wire.VIDEO_ROOM..std.num.min((i + 1) * wire.VIDEO_ROOM, data.len())])
+        c.packet = c.packet.wrapping_add(1)
+        c.queue.push(move b)
+    }
+}
+
+priv fn send(net: std.sync.Sink<net.Order>, conn: u32, kind: u8, data: [u8]) {
+    let body = std.bytes.Bytes.with_capacity(data.len() + 3)
+    let at = wire.begin_media(mut body, kind)
+    body.push_bytes(data)
+    wire.end_media(mut body, at)
+    let _ = net.try_send(.Media { conn, body })
+}
+
+/// How fast packets leave, in bytes a second: well above the average, so that a large picture is not long on its way.
+priv fn speed(c: Cast) -> f64 { std.f64.max(c.bits * 3.0, 32000000.0) / 8.0 }
+/// Whether so much is waiting that another picture would only be late.
+priv fn behind(c: Cast) -> bool { (c.queue.len() - c.at).to_f64() * 1200.0 / speed(c) > 0.02 }
+
+/// Lets out what the line has room for: a picture leaves over a few milliseconds, not all at once.
+priv fn pace(mut c: Cast, l: Lines, now: u64) -> bool {
+    if c.paid == 0 { c.paid = now }
+    let rate = speed(c)
+    c.credit = std.f64.min(c.credit + (wire.since(now, c.paid)).to_f64() / 1000000000.0 * rate, std.f64.max(rate * 0.004, 12000.0))
+    c.paid = now
+    let some = false
+    while c.at < c.queue.len() && c.credit > 0.0 {
+        let b = std.mem.replace(mut c.queue[c.at], std.bytes.Bytes.new())
+        c.at += 1
+        b.put_u32_le(16, (now / 1000).to_u32())
+        c.credit -= b.len().to_f64()
+        c.count.0 += b.len()
+        let p = std.bytes.load_u32_le(b, 3)
+        send(l.net, c.conn, wire.F_VIDEO, b)
+        c.shelf.keep(p, move b)
+        some = true
+    }
+    if c.at == c.queue.len() { c.queue.clear(); c.at = 0 }
+    some
+}
+
+/// What a viewer reports decides how much is sent: down when packets queue or vanish, up while they do not.
+pub fn steer(bits: f64, most: f64, sending: f64, queued_ms: f64, loss: f64) -> f64 {
+    if queued_ms > 60.0 || loss > 0.08 { std.f64.max(std.f64.min(bits, std.f64.max(sending, bits * 0.5)) * 0.8, 400000.0) }
+    else if queued_ms < 20.0 && loss < 0.02 && (sending > bits * 0.4 || bits < 8000000.0) { std.f64.min(bits * 1.05 + 40000.0, most) }
+    else { bits }
+}
+
+// ---- Receiving ----
+
+priv struct Parts { frame: u32, count: u64, have: u64, flags: u8, data: Vec<Option<std.bytes.Bytes>>, began: u64 }
+pub struct Reel {
+    pub conn: u32
+    pub who: u16
+    pub kind: wire.Shown
+    repair: wire.Repair
+    parts: Vec<Parts>
+    next: Option<u32>
+    broken: bool
+    asked: u64
+    session: Option<mac.Obj>
+    format: Option<mac.Obj>
+    got: u32
+    bytes: u32
+    base: i32
+    base_at: u64
+    base_next: i32
+    queued: f64
+    reported: u64
+    fresh: bool
+    pub shown: u64
+    pub mended: u64
+}
+pub fn Reel.new(conn: u32, who: u16, kind: wire.Shown) -> Reel { Reel { conn, who, kind, repair: wire.Repair.new(), parts: [], next: .None, broken: true, asked: 0, session: .None, format: .None, got: 0, bytes: 0, base: std.i32.MAX, base_at: 0, base_next: std.i32.MAX, queued: 0.0, reported: 0, fresh: true, shown: 0, mended: 0 } }
+
+/// Takes in one packet. Whole pictures come out in order, ready to decode: the bytes and their flags.
+pub fn Reel.take(mut r: Reel, d: [u8], now: u64) -> Vec<(u32, u8, Vec<u8>)> {
+    let out: Vec<(u32, u8, Vec<u8>)> = []
+    let .Some(h) = wire.get_video(d) else { return out }
+    if h.count == 0 || h.index >= h.count || !r.repair.arrived(h.packet, now) { return out }
+    // Joining in the middle of a picture: its beginning is worth having.
+    if r.got == 0 { r.repair.back(h.index.to_u32(), now) }
+    r.got = r.got.wrapping_add(1)
+    r.bytes = r.bytes.wrapping_add(d.len().to_u32())
+    if h.flags & wire.P_AGAIN == 0 {
+        // The clocks differ by an unknown amount, but the least they have differed by lately is an empty line.
+        let took = (now / 1000).to_u32().wrapping_sub(h.sent).to_i32()
+        if r.base == std.i32.MAX || took.wrapping_sub(r.base) < 0 { r.base = took }
+        if r.base_next == std.i32.MAX || took.wrapping_sub(r.base_next) < 0 { r.base_next = took }
+        if wire.since(now, r.base_at) > 10000 * MS { r.base = r.base_next; r.base_next = took; r.base_at = now }
+        r.queued += (took.wrapping_sub(r.base).to_f64() - r.queued) * 0.05
+    } else { r.mended += 1 }
+    if r.next is .Some(n) { if wire.before(h.frame, n) { return out } }
+    let i = match r.parts.find_index({ p => p.frame == h.frame }) {
+        .Some(i) => i
+        .None => {
+            let at = r.parts.len()
+            while at > 0 && wire.before(h.frame, r.parts[at - 1].frame) { at -= 1 }
+            let data: Vec<Option<std.bytes.Bytes>> = []
+            for _ in 0..h.count { data.push(.None) }
+            let _ = try r.parts.insert(at, Parts { frame: h.frame, count: h.count.to_u64(), have: 0, flags: h.flags, data, began: now })
+            at
+        }
+    }
+    if h.index.to_u64() < r.parts[i].count && r.parts[i].data[h.index.to_u64()].is_none() {
+        let b = std.bytes.Bytes.with_capacity(d.len())
+        b.push_bytes(d[wire.VIDEO_HEAD..])
+        r.parts[i].data[h.index.to_u64()] = .Some(move b)
+        r.parts[i].have += 1
+    }
+    loop {
+        // The next in line, or a picture that needs none of those missing.
+        let k: Option<u64> = .None
+        for j in 0..r.parts.len() {
+            let p = r.parts[j]
+            if p.have < p.count { continue }
+            if (r.next is .Some(n) && p.frame == n && !r.broken) || (p.flags & (wire.P_KEY | (if r.fresh { 0 } else { wire.P_REPAIR })) != 0) { k = .Some(j) }
+        }
+        // Take the earliest usable one, unless a later stand-alone picture makes the rest pointless.
+        let .Some(j) = k else { break }
+        let whole: Vec<u8> = []
+        for x in r.parts[j].data { if x is .Some(b) { whole.push_bytes(b) } }
+        let (frame, flags) = (r.parts[j].frame, r.parts[j].flags)
+        r.parts.retain { p => wire.before(frame, p.frame) }
+        r.next = .Some(frame.wrapping_add(1))
+        r.broken = false
+        r.fresh = false
+        out.push((frame, flags, whole))
+    }
+    out
+}
+/// The packets to ask for again, and whether the picture has to be mended by the sender instead.
+pub fn Reel.tend(mut r: Reel, now: u64, rtt: u64) -> (Vec<u32>, bool) {
+    let patience = std.num.max(rtt * 3, 120 * MS)
+    let asks = r.repair.asks(now, rtt, patience)
+    if !r.broken && !r.parts.is_empty() && wire.since(now, r.parts[0].began) > patience { r.broken = true }
+    let mend = r.broken && wire.since(now, r.asked) > std.num.max(rtt * 2, 100 * MS) && (r.next.is_some() || wire.since(now, r.asked) > 1000 * MS)
+    if mend { r.asked = now }
+    (asks, mend)
+}
+
+/// Sets a decoder up from the parameters in front of a stand-alone picture. Returns where the picture itself begins.
+priv fn prepare(mut r: Reel, d: Vec<u8>) -> u64 needs { mac.Sys, Cap, Free, audio.Core } {
+    let n = d[0].to_u64()
+    let at: u64 = 1
+    if n == 0 || n > 8 { return 1 }
+    let room = audio.Core.space(mac.size(4096), mac.size(1))
+    let (sets, sizes): (Vec<u64>, Vec<u64>) = ([], [])
+    let put: u64 = 0
+    let flat: Vec<u8> = []
+    for _ in 0..n {
+        if at + 2 > d.len() { return 1 }
+        let len = std.bytes.load_u16_le(d, at).to_u64()
+        if at + 2 + len > d.len() || put + len > 4096 { return 1 }
+        sets.push(room.raw() + put)
+        sizes.push(len)
+        flat.push_bytes(d.view_of()[at + 2..at + 2 + len])
+        put += len
+        at += 2 + len
+    }
+    let _ = mac.Sys.copy_in(room, flat, mac.size(put))
+    let out = mac.Out { raw: 0 }
+    let ok = Cap.format(0, mac.size(n), sets, sizes, 4, 0, mut out) == 0
+    Free.free(room)
+    if !ok { return at }
+    let f = mac.from_id(out.raw)
+    if r.format is .Some(o) { Cap.cf_release(o) }
+    r.format = .Some(f)
+    if r.session is .Some(s) { if Cap.takes(s, f) { return at }; Cap.end_decoder(s); Cap.cf_release(s); r.session = .None }
+    let like = mac.Sys.new(mac.Sys.c_dict())
+    mac.Sys.put(like, number(875704438), mac.text("PixelFormatType"))
+    mac.Sys.put(like, yes(), mac.text("MetalCompatibility"))
+    let bare = mac.Sys.new(mac.Sys.c_dict())
+    mac.Sys.put(like, bare, mac.text("IOSurfaceProperties"))
+    let ctx = r.conn.to_u64() << 32 | r.who.to_u64() << 8 | (if r.kind == .Camera { 1 } else { 0 })
+    let made = mac.Out { raw: 0 }
+    if Cap.decoder(0, f, .None, like, Hook { f: Cap.f_decoded().raw(), ctx }, mut made) == 0 { r.session = .Some(mac.from_id(made.raw)); let _ = Cap.set(mac.from_id(made.raw), mac.text("RealTime"), yes()) }
+    mac.Sys.release(bare)
+    mac.Sys.release(like)
+    at
+}
+pub shareable extern service Free { fn free(p: std.ffi.MutPtr<u8>) = "free"; }
+
+priv fn show(mut r: Reel, d: Vec<u8>) -> bool needs { mac.Sys, Cap, Free, audio.Core } {
+    let at = if d[0] > 0 { prepare(mut r, d) } else { 1 }
+    let .Some(s) = r.session else { return false }
+    let .Some(f) = r.format else { return false }
+    let n = d.len() - at
+    if n == 0 { return false }
+    let block = mac.Out { raw: 0 }
+    if Cap.block_new(0, 0, mac.size(n), 0, 0, mac.size(0), mac.size(n), 1, mut block) != 0 { return false }
+    let b = mac.from_id(block.raw)
+    defer Cap.cf_release(b)
+    if Cap.block_write(d.view_of()[at..], b, mac.size(0), mac.size(n)) != 0 { return false }
+    let sample = mac.Out { raw: 0 }
+    if Cap.sample_new(0, b, f, 1, 0, Time { value: 0, scale: 0, flags: 0, epoch: 0 }, 1, Int { v: n }, mut sample) != 0 { return false }
+    let q = mac.from_id(sample.raw)
+    // At once, and on another thread.
+    let ok = Cap.decode(s, q, 5, 0, 0) == 0
+    Cap.cf_release(q)
+    if ok { r.shown += 1 }
+    ok
+}
+priv fn close_reel(mut r: Reel) needs { Cap } { if r.session is .Some(s) { Cap.end_decoder(s); Cap.cf_release(s) }; if r.format is .Some(f) { Cap.cf_release(f) }; r.session = .None; r.format = .None }
+priv fn close_cast(mut c: Cast) needs { Cap } { if c.session is .Some(s) { Cap.end_encoder(s); Cap.cf_release(s) }; if c.last is .Some(i) { Cap.release_image(i) }; c.session = .None; c.last = .None }
+
+// ---- The thread ----
+
+pub struct Lines { pub orders: std.sync.Receiver<Order>, pub net: std.sync.Sink<net.Order>, pub bell: mac.Obj, pub waker: net.Bell }
+
+pub fn run(l: Lines, fake: bool) needs { mac.Sys, mac.Low, Cap, Free, net.Wake, audio.Core, std.sys.Clock, std.sys.Stdio, std.Unsafe } {
+    let _ = audio.Core.hurry(0x21, 0)
+    let made_up: Vec<mac.Obj> = []
+    let casts: Vec<Cast> = []
+    let reels: Vec<Reel> = []
+    let rtts: Map<u32, u64> = Map.new()
+    let quit = false
+    let rush = false
+    while !quit {
+        // Pictures and packets ring the bell; the rest is what only time brings.
+        let _ = mac.Low.wait(l.bell, mac.Low.soon(0, if rush { 1000000 } else { idle(casts, reels, std.sys.Clock.now(), fake) }))
+        let now = std.sys.Clock.now()
+        let pool = mac.Sys.pool_push()
+        let some = false
+        loop {
+            let o = match l.orders.try_recv() { .Ok(x) => x, .Err(_) => break }
+            match move o {
+                .Pixels { kind, image } => {
+                    let used = false
+                    for c in mut casts {
+                        if c.options.kind != kind { continue }
+                        used = true
+                        if c.preview { stage.tell(.Video { news: .Picture { conn: c.conn, who: 0, kind, image: Cap.retain_image(image), w: Cap.wide(image).to_u64().to_u32(), h: Cap.tall(image).to_u64().to_u32() } }) }
+                        if c.last is .Some(i) { Cap.release_image(i) }
+                        c.last = .Some(image)
+                        c.again = 0
+                        c.last_at = now
+                        // Behind already: skip a picture rather than add to the wait.
+                        if !c.viewers.is_empty() && !behind(c) { encode(mut c, image, now) }
+                        c.count.1 += 1
+                    }
+                    if !used { Cap.release_image(image) }
+                }
+                .Coded { kind, sample } => {
+                    for c in mut casts {
+                        if c.options.kind != kind { continue }
+                        if unpack_sample(sample) is .Some(x) {
+                            let next = c.count.2.to_u32()
+                            c.count.2 += 1
+                            let mended = !x.1 && c.want_mark(next)
+                            if x.2 is .Some(t) { c.marks.push((next, t, c.viewers.clone())); if c.marks.len() > 64 { c.marks.drop_front(32) } }
+                            cut(mut c, next, x.0, x.1, mended, x.2.is_some())
+                        }
+                    }
+                    Cap.cf_release(sample)
+                }
+                .Cast { conn, options } => {
+                    for c in mut casts { if c.options.kind == options.kind { close_cast(mut c) } }
+                    casts.retain { c => c.options.kind != options.kind }
+                    let most = options.mbps.to_f64() * 1000000.0
+                    casts.push(Cast { conn, options, session: .None, size: (0, 0), bits: std.f64.min(most, 8000000.0), told: 0.0, packet: 0, frame: 0, shelf: wire.Shelf.new(), viewers: [], marks: [], known: [], want_key: true, want_repair: false, repaired: [], asked: 0, queue: [], at: 0, credit: 0.0, paid: 0, last: .None, last_at: 0, again: 0, began: now, preview: false, reports: [], cut: 0, count: (0, 0, 0), keys: 0, mends: 0 })
+                }
+                .Uncast { kind } => { for c in mut casts { if c.options.kind == kind { close_cast(mut c) } }; casts.retain { c => c.options.kind != kind }; if kind == .Screen { stop_screen() } else { stop_camera() } }
+                .Preview { kind, on } => for c in mut casts { if c.options.kind == kind { c.preview = on } }
+                .Viewer { who, kind, on } => for c in mut casts { if c.options.kind == kind { c.viewers.retain { v => v != who }; c.reports.retain { r => r.0 != who }; if on { c.viewers.push(who); c.want_key = true } else { for m in mut c.marks { m.2.retain { v => v != who } } } } }
+                .Watch { conn, who, kind, on } => {
+                    for r in mut reels { if r.conn == conn && r.who == who && r.kind == kind { close_reel(mut r) } }
+                    reels.retain { r => !(r.conn == conn && r.who == who && r.kind == kind) }
+                    if on { reels.push(Reel.new(conn, who, kind)) }
+                }
+                .Rtt { conn, ns } => rtts.insert(conn, ns)
+                .Gone { conn } => {
+                    for r in mut reels { if r.conn == conn { close_reel(mut r) } }
+                    reels.retain { r => r.conn != conn }
+                    for c in mut casts { if c.conn == conn { close_cast(mut c); if c.options.kind == .Screen { stop_screen() } else { stop_camera() } } }
+                    casts.retain { c => c.conn != conn }
+                }
+                .Frame { conn, kind, data, at } => {
+                    if kind == wire.F_VIDEO {
+                        let .Some(h) = wire.get_video(data) else { continue }
+                        let k: wire.Shown = if h.kind == 1 { .Camera } else { .Screen }
+                        for r in mut reels {
+                            if r.conn != conn || r.who != h.who || r.kind != k { continue }
+                            for f in r.take(data, at) {
+                                if show(mut r, f.2) { if f.1 & wire.P_MARK != 0 { let b = std.bytes.Bytes.new(); wire.put_mark(mut b, wire.Mark { who: r.who, viewer: 0, kind: h.kind, frame: f.0 }); send(l.net, conn, wire.F_DECODED, b); some = true } }
+                                else { r.broken = true }
+                            }
+                        }
+                    } else if kind == wire.F_NACK {
+                        let .Some((_, k, packets)) = wire.get_nack(data) else { continue }
+                        for c in mut casts { if c.conn == conn && (c.options.kind == .Camera) == (k == 1) { for p in packets { if c.shelf.find(p) is .Some(b) { b.set(15, b.byte(15) | wire.P_AGAIN); send(l.net, conn, wire.F_VIDEO, b); some = true } } } }
+                    } else if kind == wire.F_DECODED {
+                        let .Some(m) = wire.get_mark(data) else { continue }
+                        for c in mut casts {
+                            if c.conn != conn || (c.options.kind == .Camera) != (m.kind == 1) { continue }
+                            for x in mut c.marks { if x.0 == m.frame { x.2.retain { v => v != m.viewer }; if x.2.is_empty() { c.known.push(x.1) } } }
+                            c.marks.retain { x => !x.2.is_empty() }
+                        }
+                    } else if kind == wire.F_REFRESH {
+                        let .Some(m) = wire.get_mark(data) else { continue }
+                        // A viewer that has nothing yet needs a whole picture; one that lost its place, only a mend.
+                        for c in mut casts { if c.conn == conn && (c.options.kind == .Camera) == (m.kind == 1) && wire.since(now, c.asked) > 50 * MS { c.asked = now; if m.frame == std.u32.MAX { c.want_key = true } else { c.want_repair = true } } }
+                    } else if kind == wire.F_REPORT {
+                        let .Some(p) = wire.get_report(data) else { continue }
+                        for c in mut casts {
+                            if c.conn != conn || (c.options.kind == .Camera) != (p.kind == 1) { continue }
+                            let was = (p.got, p.lost)
+                            for x in c.reports { if x.0 == p.viewer { was = (x.1, x.2) } }
+                            c.reports.retain { x => x.0 != p.viewer }
+                            c.reports.push((p.viewer, p.got, p.lost))
+                            let (got, lost) = (p.got.wrapping_sub(was.0).to_f64(), p.lost.wrapping_sub(was.1).to_f64())
+                            let sending = c.count.0.to_f64() * 8.0 / (std.f64.max((wire.since(now, c.began)).to_f64() / 1000000000.0, 0.05))
+                            let to = steer(c.bits, c.options.mbps.to_f64() * 1000000.0, sending, p.queued.to_f64() / 1000.0, if got + lost > 0.0 { lost / (got + lost) } else { 0.0 })
+                            if to < c.bits { if wire.since(now, c.cut) > 300 * MS { c.cut = now; c.bits = to } } else if wire.since(now, c.cut) > 1000 * MS { c.bits = to }
+                        }
+                    }
+                }
+                .Report => {
+                    for r in reels { std.sys.Stdio.eprintln("  watching ${r.who}: ${r.shown} pictures, ${r.mended} packets mended, ${r.repair.lost} given up, ${r.parts.len()} waiting, ${if r.broken { "broken" } else { "whole" }}, queued ${(r.queued / 1000.0).to_i64()} ms, ${r.got} packets") }
+                    for c in casts { std.sys.Stdio.eprintln("  sending ${c.count.2} pictures to ${c.viewers.len()}, ${(c.bits / 1000000.0).to_u64()} Mbit/s allowed, ${c.keys} whole, ${c.mends} mends, ${c.packet} packets") }
+                }
+                .Quit => quit = true
+            }
+        }
+        if fake { for c in mut casts { let gap = 1000 * MS / c.options.fps.to_u64(); if wire.since(now, c.last_at) >= gap { let h: u64 = if c.options.height == 0 { 1440 } else { c.options.height.to_u64() }; if made_up.len() < 16 { if trial.picture(h * 16 / 9 / 2 * 2, h, now, made_up.len()) is .Some(p) { made_up.push(p) } }; let turn = c.count.1 % 16; if turn < made_up.len() { let i = Cap.retain_image(made_up[turn]); trial.stamp(i, h * 16 / 9 / 2 * 2, now); if c.last is .Some(o) { Cap.release_image(o) }; c.last = .Some(i); c.last_at = now; c.again = 6; c.count.1 += 1; if !c.viewers.is_empty() && !behind(c) { encode(mut c, i, now) } } } } }
+        rush = false
+        for c in mut casts {
+            // A still screen sends nothing by itself. Someone who needs a picture gets the last one, and a picture that
+            // was sent in a hurry is sent a few times more, each finer than the last.
+            if c.last is .Some(i) {
+                if !c.viewers.is_empty() && wire.since(now, c.last_at) > 40 * MS {
+                    if c.want_key || c.want_repair || (c.again < 6 && wire.since(now, c.last_at) > (60 * MS) * (c.again.to_u64() + 1)) { c.again += 1; encode(mut c, i, now) }
+                }
+            }
+            if pace(mut c, l, now) { some = true }
+            if c.at < c.queue.len() { rush = true }
+            if wire.since(now, c.began) > 1000 * MS { let s = (wire.since(now, c.began)).to_f64() / 1000000000.0; stage.tell(.Video { news: .Rate { kind: c.options.kind, bits: (c.count.0.to_f64() * 8.0 / s).to_u32(), fps: (c.count.1.to_f64() / s + 0.5).to_u32() } }); c.count = (0, 0, c.count.2); c.began = now }
+        }
+        for r in mut reels {
+            let rtt = rtts.lookup(r.conn) ?? 40 * MS
+            let (asks, mend) = r.tend(now, rtt)
+            let k: u8 = if r.kind == .Camera { 1 } else { 0 }
+            if !asks.is_empty() { let b = std.bytes.Bytes.new(); wire.put_nack(mut b, r.who, k, asks); send(l.net, r.conn, wire.F_NACK, b); some = true }
+            if mend { let b = std.bytes.Bytes.new(); wire.put_mark(mut b, wire.Mark { who: r.who, viewer: 0, kind: k, frame: if r.next is .Some(n) { n.wrapping_sub(1) } else { std.u32.MAX } }); send(l.net, r.conn, wire.F_REFRESH, b); some = true }
+            if wire.since(now, r.reported) > 100 * MS && r.got > 0 { r.reported = now; let b = std.bytes.Bytes.new(); wire.put_report(mut b, wire.Report { who: r.who, viewer: 0, kind: k, got: r.got, lost: r.repair.lost.to_u32(), bytes: r.bytes, queued: std.f64.max(r.queued, 0.0).to_u32() }); send(l.net, r.conn, wire.F_REPORT, b); some = true }
+        }
+        if some { net.ring(l.waker) }
+        mac.Sys.pool_pop(pool)
+    }
+    for c in mut casts { close_cast(mut c) }
+    for r in mut reels { close_reel(mut r) }
+    stop_screen()
+    stop_camera()
+}
+/// How long there is nothing to do, if nothing comes.
+priv fn idle(casts: Vec<Cast>, reels: Vec<Reel>, now: u64, fake: bool) -> i64 {
+    let wait: u64 = 3600000 * MS
+    for c in casts {
+        wait = std.num.min(wait, 1000 * MS)
+        if fake { let gap = 1000 * MS / c.options.fps.to_u64(); wait = std.num.min(wait, std.num.max(gap - std.num.min(wire.since(now, c.last_at), gap), 1)) }
+        // A still picture that gets finer, or that someone waits for.
+        if c.last.is_some() && !c.viewers.is_empty() && (c.again < 6 || c.want_key || c.want_repair) { wait = std.num.min(wait, 20 * MS) }
+    }
+    for r in reels { wait = std.num.min(wait, if r.repair.open() > 0 || !r.parts.is_empty() || r.broken { 4 * MS } else { 100 * MS }) }
+    wait.to_i64()
+}
+fn Cast.want_mark(mut c: Cast, frame: u32) -> bool { if c.repaired.contains(frame) { c.repaired.retain { f => f != frame }; true } else { false } }
+
+pub fn Lines.close(move l: Lines) { let Lines { orders, net: n, waker, .. } = move l; std.sync.Receiver.release(move orders); std.sync.Sink.release(move n); net.drop_bell(move waker) }

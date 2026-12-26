@@ -1,0 +1,76 @@
+namespace voice
+
+/// A voice-like sound: a buzz with a wandering pitch and a few overtones.
+priv fn hum(i: u64) -> f32 {
+    let t = i.to_f64() / 48000.0
+    let p = 6.283185307 * (140.0 * t - 4.0 * std.f64.cos(t * 5.0))
+    ((std.f64.sin(p) + 0.6 * std.f64.sin(p * 2.0) + 0.4 * std.f64.sin(p * 3.0) + 0.25 * std.f64.sin(p * 5.0)) * 0.18).to_f32()
+}
+
+/// Sends `packets` through a line that loses `loss` percent and delays each by 20 ms and up to `jitter` more.
+/// Returns the wait at the end in ms, how much of the time was silent though someone spoke, and how much was made up.
+priv fn call(packets: u64, loss: u64, jitter: u64) -> (f64, f64, f64) needs { Opus } {
+    let e = Encoder.open(false, loss > 0, 96000)
+    let .Some(enc) = move e else { return (0.0, 1.0, 1.0) }
+    enc.loss(loss)
+    let s = Speaker.open(1, 1, false, false)
+    let .Some(sp) = move s else { enc.close(); return (0.0, 1.0, 1.0) }
+    let past = Past.open()
+    let rng = std.rand.seeded(7)
+    let air: Vec<(u64, u16, bool, std.bytes.Bytes)> = []
+    let silent: u64 = 0
+    let heard: u64 = 0
+    let mix: Vec<f32> = Vec.filled(256, 0.0f32)
+    let now: u64 = 1000000000
+    let start = now
+    let sent: u64 = 0
+    // The ears take 128 frames at a time, as a real device does.
+    for step in 0..packets * 480 / 128 {
+        while sent < packets && (sent + 1) * 10000000 <= now - start {
+            let pcm: Vec<f32> = Vec.with_capacity(480)
+            for i in 0..480u64 { pcm.push(hum(sent * 480 + i)) }
+            let b = std.bytes.Bytes.new()
+            let _ = enc.encode(pcm, mut b)
+            if rng.below(100) >= loss { air.push((now + 20000000 + rng.below(jitter * 1000000 + 1), sent.to_u16(), sent + 1 == packets, b)) }
+            sent += 1
+        }
+        let keep: Vec<(u64, u16, bool, std.bytes.Bytes)> = []
+        for p in move air { if p.0 <= now { sp.take(p.1, p.2, p.3.clone(), now) } else { keep.push(move p) } }
+        air = move keep
+        for x in mut mix { x = 0.0 }
+        let on = sp.play(past, mut mix, 128, now)
+        if step > 48000 / 128 && sent < packets {
+            let sum: f32 = 0.0
+            for x in mix { sum += x * x }
+            heard += 1
+            if sum / 256.0 < 0.0002 { silent += 1 }
+        }
+        now += 2666667
+    }
+    let out = (sp.wait, silent.to_f64() / std.num.max(heard, 1).to_f64(), sp.hidden.to_f64() / std.num.max(sp.total, 1).to_f64())
+    sp.close()
+    enc.close()
+    out
+}
+
+test "a good line is heard whole, with little waiting" {
+    provide { Opus, mac.Sys } {
+        let (wait, silent, made) = call(600, 0, 2)
+        assert wait < 25.0
+        assert silent == 0.0
+        assert made < 0.01
+    }
+}
+test "a tenth lost and 30 ms of jitter leaves no holes" {
+    provide { Opus, mac.Sys } {
+        let (wait, silent, made) = call(800, 10, 30)
+        assert wait < 60.0
+        assert silent < 0.01
+        assert made < 0.2
+    }
+}
+
+test "a link to a file says the same thing when read back" {
+    assert rich.read_file_link(rich.file_link(7, 20000000, "holiday [1] 100%5D.bin")) == .Some((7u32, 20000000u64, "holiday [1] 100%5D.bin"))
+    assert rich.read_file_link("uplink-file:7/1/../../etc") == .None
+}

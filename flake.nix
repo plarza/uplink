@@ -1,0 +1,36 @@
+{
+  description = "Uplink's server: the program of the last release, and a NixOS module that runs it";
+
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+
+  outputs =
+    { self, nixpkgs }:
+    let
+      # Written by scripts/release.sh.
+      release = builtins.fromJSON (builtins.readFile ./server/release.json);
+      each = nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-linux" ];
+    in
+    {
+      packages = each (
+        system:
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+          program = { x86_64-linux = "uplinkd-linux-x86_64"; aarch64-linux = "uplinkd-linux-arm64"; }.${system};
+        in
+        {
+          default = pkgs.stdenvNoCC.mkDerivation {
+            pname = "uplinkd";
+            inherit (release) version;
+            src = pkgs.fetchurl {
+              url = "https://github.com/plarza/uplink/releases/download/v${release.version}/${program}";
+              sha256 = release.${program};
+            };
+            dontUnpack = true;
+            installPhase = "install -Dm755 $src $out/bin/uplinkd";
+            meta.mainProgram = "uplinkd";
+          };
+        }
+      );
+      nixosModules.default = import ./server/nixos.nix self;
+    };
+}
