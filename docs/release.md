@@ -8,4 +8,6 @@
 - Every map is its own lobby with up to 64 players: endless deathmatch, join and leave when you like, and your call goes on
 - Each game has its own menus, characters, weapons, sounds, scoreboard and typed chat
 - Voice no longer skips when the Mac is busy
+- 0.4.2 fixes silence on a new Mac until macOS's microphone question was answered. The question now comes when you join someone, and you hear everything meanwhile
+- 0.4.2 also fixes a tooltip that could stay on screen through a match, controls that stayed held after they were gone, and addresses with an impossible port connecting to another one
 - 0.4.1 drops everything kept for earlier versions. Apps before 0.4.1 cannot join a 0.4.1 server, for calls or games, and are told to update
