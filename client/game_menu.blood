@@ -15,8 +15,6 @@ fn load_title(mut a: App, gpu: gfx.Gpu, res: str, game: u64) needs { mac.Sys, ma
     let tables = image_tables("$res/Games")
     for n in 1..wire.character_count(game.to_u8()).to_u64()+1 {
         let data = std.sys.Fs.read("$res/Games/faces/$game/$n.png") catch { _ => continue }
-        let packed = packed_texture(gpu.device,tables,data)
-        if packed is .None { packed = photo.texture(gpu.device,data) }
-        if packed is .Some(t) { a.portraits.push((game,n,t)) }
+        if packed_texture(gpu.device,tables,data) is .Some(t) { a.portraits.push((game,n,t)) }
     }
 }

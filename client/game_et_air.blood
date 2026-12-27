@@ -154,7 +154,6 @@ fn et_air_sync(mut a: App) needs { mac.Sys, gamerender.Metal } {
 
 pub fn et_file(path: str) -> Option<Vec<u8>> needs { mac.Sys, gamerender.Metal } {
     let cls = gamerender.Metal.data_class()
-    if gamerender.Metal.data(cls,mac.text("$path.lzma")) is .Some(file) { return (try decode_asset(file)).ok() }
     let .Some(file) = gamerender.Metal.data(cls,mac.text(path)) else { return .None }
     let n = mac.Sys.length(file)
     let out: Vec<u8> = Vec.filled(n,0u8)

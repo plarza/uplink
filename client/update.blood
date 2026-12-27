@@ -53,7 +53,7 @@ priv fn fetch(r: Release, dir: str) -> Option<str> needs { std.sys.Process, std.
     let made = try { std.sys.Fs.make_dir_all(disk)?; true } catch { _ => false }
     if !made { return .Some("not enough disk space") }
     defer { let _ = try std.sys.Fs.remove(dmg) }
-    if run("/usr/bin/curl", ["-fsSL", "--proto", "=https,http", "--retry", "2", "--max-filesize", "268435456", "-o", dmg.clone(), r.url.clone()], 1024).is_none() { return .Some("the download failed") }
+    if run("/usr/bin/curl", ["-fsSL", "--proto", "=https", "--retry", "2", "--max-filesize", "268435456", "-o", dmg.clone(), r.url.clone()], 1024).is_none() { return .Some("the download failed") }
     let bytes = std.sys.Fs.read(dmg) catch { _ => return .Some("the download failed") }
     if wire.hex(std.crypto.sha256(bytes)) != r.sha256 { return .Some("the download is corrupted") }
     bytes = []
@@ -85,10 +85,10 @@ pub fn install(app: str, dir: str) -> bool needs { std.sys.Fs, std.sys.Process }
 /// Opens `app` again once this program is gone.
 pub fn reopen(app: str) needs { std.sys.Process } { let _ = run("/bin/sh", ["-c", "(while /bin/kill -0 $$PPID 2>/dev/null; do /bin/sleep 0.05; done; /usr/bin/open \"$$1\") >/dev/null 2>&1 &", "sh", app.clone()], 8) }
 
-/// Looks when the app opens and every four hours after, until told to quit. `feed` is empty but in a test.
-pub fn watch(orders: std.sync.Receiver<Order>, app: str, dir: str, feed: str) needs { std.sys.Process, std.sys.Fs, mac.Sys } {
+/// Looks when the app opens and every four hours after, until told to quit.
+pub fn watch(orders: std.sync.Receiver<Order>, app: str, dir: str) needs { std.sys.Process, std.sys.Fs, mac.Sys } {
     let _ = try std.sys.Fs.remove_tree("$dir/old.app")
-    if app.is_empty() && feed.is_empty() {
+    if app.is_empty() {
         // Nothing to replace: say so when asked.
         loop { match orders.recv() catch { _ => return } { .Quit => return, .Check => stage.tell(.Update { news: .Told { words: "Move Uplink to the Applications folder to enable updates." } }), .Auto { .. } => {} } }
     }
@@ -102,7 +102,7 @@ pub fn watch(orders: std.sync.Receiver<Order>, app: str, dir: str, feed: str) ne
             match x { .Quit => return, .Check => asked = true, .Auto { on } => { let was = auto; auto = on; if was || !on { continue } } }
         } else if !auto { continue }
         let said: str = {
-            let text = run("/usr/bin/curl", ["-fsSL", "--proto", "=https,http", "--max-time", "32", if feed.is_empty() { FEED.clone() } else { feed.clone() }], 64)
+            let text = run("/usr/bin/curl", ["-fsSL", "--proto", "=https", "--max-time", "32", FEED.clone()], 64)
             if text is .Some(t) {
                 if (try std.json.decode<Release>(t)).ok() is .Some(r) {
                     if !later(r.version, wire.RELEASE) { "Uplink ${wire.RELEASE} is up to date." }

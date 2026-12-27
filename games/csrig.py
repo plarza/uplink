@@ -51,7 +51,6 @@ def meshes(data, h, save, groups=None, paint=None):
         model, = struct.unpack_from('<i', data, h[17]+76*part+72)
         count, table, n, info, at, m, ninfo, nat = struct.unpack_from('<8i', data, model+72)
         bones = np.frombuffer(data, 'u1', n, info)
-        nbones = np.frombuffer(data, 'u1', m, ninfo)
         xyz = np.frombuffer(data, '<f4', 3*n, at).reshape(-1, 3)
         normals = np.frombuffer(data, '<f4', 3*m, nat).reshape(-1, 3)
         for i in range(count):
@@ -160,7 +159,7 @@ def held(data, h):
     return out
 
 
-def bake(actors, only=None):
+def bake(actors):
     pool = actors/'studio'
     pool.mkdir(parents=True, exist_ok=True)
 

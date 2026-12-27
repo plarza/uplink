@@ -1,7 +1,6 @@
-"""Bake retail id Tech 3 actors. Run with uv run --with numpy --with pillow games/idactors.py."""
+"""Bake retail id Tech 3 actors: players of Quake III and the weapons in their hands and ET's."""
 from collections import defaultdict
 import lzma
-from pathlib import Path
 import re
 from struct import unpack_from
 
@@ -10,7 +9,6 @@ from PIL import Image
 
 from idworld import archives, canonical, diffuse, read
 
-OUT = Path(__file__).resolve().parents[1] / "dist/Games/actors"
 Q3 = "gauntlet machinegun shotgun grenadel rocketl lightning railgun plasma bfg".split()
 ET = ("knife luger mp40 thompson panzerfaust mg42 flamethrower mortar grenade "
       "k43 fg42 sten m1_garand_s colt kar98 m1_garand dynamite landmine satchel "
@@ -28,21 +26,6 @@ def axis(pitch, yaw, roll=0):
     return np.array([[cp*cy, cp*sy, -sp],
                      [sr*sp*cy-cr*sy, sr*sp*sy+cr*cy, sr*cp],
                      [cr*sp*cy+sr*sy, cr*sp*sy-sr*cy, cr*cp]])
-
-
-def skeleton(files):
-    data = read(files, 'animations/human/base/body.mdx')
-    _, count, start, info = unpack_from('<4i', data, 72)
-    # alert_idle_2h in body.aninc. Rotations are absolute, offsets parent-relative.
-    frame = start + 1633 * (52 + count*12)
-    root = np.array(unpack_from('<3f', data, frame+40))
-    bones = []
-    for i in range(count):
-        parent, _, length = unpack_from('<iff', data, info+i*80+64)
-        angles = unpack_from('<6h', data, frame+52+i*12)
-        pos = root if parent < 0 else bones[parent][0] + length*axis(*angles[4:])[0]
-        bones.append((pos, axis(*angles[:3]).T))
-    return bones
 
 
 class Actor:
@@ -90,53 +73,6 @@ class Actor:
             offset += end
         return tags
 
-    def sarge(self):
-        base = 'models/players/sarge/'
-        tag = None
-        # LEGS_IDLE minus the torso-only frames, TORSO_STAND and static head.
-        for part, frame, joint in [('lower', 229-(153-90), 'tag_torso'),
-                                   ('upper', 151, 'tag_head'), ('head', 0, None)]:
-            skin = self.skin(base + part + '_default.skin')
-            tag = self.model(base + part + '.md3', frame, skin, tag).get(joint)
-
-    def soldier(self, role, bones):
-        base = 'models/players/temperate/allied/'
-        folder = base + role + '/'
-        skin = self.skin(folder + 'body_' + role + '.skin')
-        data = read(self.files, folder + 'body.mdm')
-        ns, offset, nt, tags_at = unpack_from('<4i', data, 80)
-        for _ in range(ns):
-            surface = name(data[offset+4:offset+68])
-            n, vertices, count, tri, _, _, _, end = unpack_from('<8i', data, offset+144)
-            p = offset + vertices
-            points = np.zeros((n, 3))
-            uv = np.empty((n, 2))
-            for i in range(n):
-                u, v, weights = unpack_from('<2fi', data, p+12)
-                uv[i] = u, v
-                p += 24
-                for _ in range(weights):
-                    bone, w, x, y, z = unpack_from('<if3f', data, p)
-                    pos, rot = bones[bone]
-                    points[i] += w * (pos + [x,y,z] @ rot)
-                    p += 20
-            self.add(skin[surface], points, uv, data, offset+tri, count)
-            offset += end
-        tags = {}
-        for _ in range(nt):
-            t = unpack_from('<64s9fi3f3i', data, tags_at)
-            pos, rot = bones[t[10]]
-            tags[name(t[0])] = (t[11:14] @ rot + pos, np.reshape(t[1:10], (3,3)) @ rot)
-            tags_at += t[-1]
-        hud = 'models/players/hud/'
-        face = 'field' if role == 'fieldops' else role
-        self.model(hud+'head.md3', skin=self.skin(hud+'allied_'+face+'.skin'),
-                          transform=tags['tag_head'])
-        hat = skin['md3_hat']
-        self.model(hat, skin=self.skin(hat[:-4]+'_'+role+'.skin'), transform=tags['tag_head'])
-        if 'md3_back' in skin:
-            self.model(skin['md3_back'], transform=tags['tag_back'])
-
     def weapon(self, game, weapon):
         if game == 'q3':
             path = f'models/weapons2/{weapon}/{weapon}.md3'
@@ -163,17 +99,17 @@ class Actor:
         if barrel in self.files and 'tag_barrel' in tags:
             self.model(barrel, transform=tags['tag_barrel'])
 
-    def write(self, game, key):
-        path = OUT / str(game) / key
+    def write(self, path):
+        """A player is 56 units tall, a gun 24 long."""
         path.mkdir(parents=True, exist_ok=True)
         points = np.concatenate([part for group in self.parts.values() for part in group])
         xyz = points[:, :3]
         low, high = xyz.min(0), xyz.max(0)
-        player = key.startswith('player')
+        player = path.name.startswith('player')
         dim = 2 if player else 0
         center = (low + high)/2
         center[dim] = low[dim]
-        scale = ((56 if game == 0 else 64) if player else 24)/(high-low)[dim]
+        scale = (56 if player else 24)/(high-low)[dim]
         mesh = np.full((len(points), 8), .5, '<f4')
         mesh[:, :3] = (xyz-center)*scale
         mesh[:, 3:5] = points[:, 3:]
@@ -187,28 +123,16 @@ class Actor:
                 start = end
                 image = diffuse(self.files, shader, self.shaders.get(re.sub(r'\.(tga|jpg)$', '', shader), ''))
                 if image is None:
-                    raise ValueError((game, key, shader))
+                    raise ValueError((path, shader))
                 image.save(path/f'tex{i}.avif', **options)
                 print(f'tex{i}\twhite', file=table)
         with lzma.open(path/'mesh.bin.lzma', 'wb', preset=0) as stream:
             stream.write(mesh.tobytes())
 
 
-def main():
-    sarge = Actor('q3')
-    sarge.sarge()
-    sarge.write(0, 'player1')
-    bones = skeleton(archives('et', False)[0])
-    for i, role in enumerate(['soldier','medic','engineer','fieldops','cvops'], 1):
-        player = Actor('et')
-        player.soldier(role, bones)
-        player.write(2, f'player{i}')
+def guns(root):
     for game, number, arsenal in [('q3',0,Q3), ('et',2,ET)]:
         for i, weapon in enumerate(arsenal, 1):
             gun = Actor(game)
             gun.weapon(game, weapon)
-            gun.write(number, f'gun{i}')
-
-
-if __name__ == '__main__':
-    main()
+            gun.write(root/str(number)/f'gun{i}')

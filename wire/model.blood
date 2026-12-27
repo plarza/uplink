@@ -2,9 +2,9 @@
 namespace wire
 
 /// This release of the app and the server.
-pub const RELEASE: str = "0.4.0"
+pub const RELEASE: str = "0.4.1"
 /// The protocol they speak.
-pub const VERSION: u32 = 2
+pub const VERSION: u32 = 3
 pub const PORT: u16 = 9987
 
 /// What someone is on a server. Guests can talk; members can also make channels, share files and invite; admins run the place.
@@ -82,13 +82,12 @@ pub struct Server {
     pub guests: bool = false
     pub version: str = ""
     pub platform: str = ""
-    pub created: u64 = 0
     pub started: u64 = 0
 }
 
 @derive(bind.Pack, Eq)
 pub struct Hello {
-    pub version: u32 = 2
+    pub version: u32 = VERSION
     pub nick: str = ""
     /// From the invitation. Needed once; after that the server knows them.
     pub code: str = ""
@@ -152,10 +151,8 @@ pub enum Up {
     DropFile { channel: u32, path: str }
     MakeFolder { channel: u32, path: str }
     Health { client: u16 }
-    Play { map: u16 }
-    PlayAs { map: u16, skin: u8 }
-    /// Before the first game: which game data this app has.
-    Pack { id: u64 }
+    /// Into a map as this character, with the game data this app has; out of it when `map` is NO_MAP.
+    Play { map: u16, skin: u8, pack: u64 }
     /// Typed inside a match, `side` with the key for one's own side.
     GameSay { text: str, side: bool }
 }
@@ -168,8 +165,8 @@ pub enum Change { Made, Edited, Moved, Gone }
 /// From the server to the app.
 @derive(bind.Pack)
 pub enum Down {
-    /// `code` is for invitations, and empty for guests, who cannot invite.
-    Welcome { you: u16, server: Server, code: str, channels: Vec<Channel>, clients: Vec<Client> }
+    /// `code` is for invitations, and empty for guests, who cannot invite. `pack` is the game data the maps here belong to, 0 without any.
+    Welcome { you: u16, server: Server, code: str, channels: Vec<Channel>, clients: Vec<Client>, pack: u64 }
     Refused { why: str }
     ServerIs { server: Server, code: str }
     Came { client: Client }
@@ -198,8 +195,6 @@ pub enum Down {
     /// After Welcome the server sends one entry per player, then only changes.
     Playing { id: u16, map: u16 }
     GameDenied { map: u16, why: str }
-    /// After Welcome: whether there are maps, and the pack they belong to, or 0 when that is not known.
-    Games { ready: bool, pack: u64 }
     /// Typed by someone in this match, `dead` when they were.
     GameSaid { from: u16, map: u16, text: str, side: bool, dead: bool }
 }

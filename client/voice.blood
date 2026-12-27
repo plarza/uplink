@@ -2,7 +2,6 @@
 /// enough that late ones make it, and played a little faster or slower to keep that wait as short as the line allows.
 namespace voice
 
-pub const RATE: u64 = 48000
 /// Ten milliseconds.
 pub const FRAME: u64 = 480
 /// How many steps of 2.5 ms of lateness are told apart.

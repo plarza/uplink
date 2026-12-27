@@ -271,7 +271,6 @@ test "TFC grenade chord uses secondary if primary is empty and walking slows spi
     s.tick()
     assert s.people[0].tf.grenade == 21 && s.people[0].rounds[21] == 0
     assert wire.tfc_speed(6,9,640) < wire.tfc_speed(6,9,128)
-    assert !wire.tfc_tip(1).contains("detpack") && wire.tfc_tip(4).contains("detpack")
 }
 
 test "TFC projectiles stop at near sentry hull and cannot pass a wall" {

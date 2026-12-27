@@ -9,25 +9,9 @@ import numpy as np
 from PIL import Image
 
 from goldworld import MODS, ROOT
-from pack import publish, texture
+from maps import publish, texture
 
-DIST = Path(__file__).resolve().parents[1] / "dist"
 GAMES = {1: "cs", 3: "tfc"}
-PLAYERS = {
-    1: ["terror", "urban"],
-    3: [
-        "scout",
-        "sniper",
-        "soldier",
-        "demo",
-        "medic",
-        "hvyweapon",
-        "pyro",
-        "spy",
-        "engineer",
-        "civilian",
-    ],
-}
 GUNS = {
     1: [
         "p_" + s
@@ -92,13 +76,10 @@ GUNS = {
 }
 
 
-def pose(data, header, player):
+def pose(data, header):
     # All selected sequences are in group zero. At frame zero each nonempty
     # channel starts with a valid/total run header and a signed sample.
-    seq = header[7] + 176 * int(player)
-    name = data[seq : seq + 32].split(b"\0")[0]
-    if player and name not in (b"idle", b"idle1"):
-        raise ValueError(name)
+    seq = header[7]
     blends, anim = struct.unpack_from("<ii", data, seq + 120)
     anim += (blends // 2) * 12 * header[0]
     matrices = []
@@ -142,15 +123,13 @@ def triangles(data, offset):
                 yield corners[i - 2], corners[i - 1], corners[i]
 
 
-def load(game, name, player):
+def load(game, name):
     folder = ROOT / MODS[GAMES[game]] / "models"
-    if player:
-        folder = folder / "player" / name
     data = (folder / (name + ".mdl")).read_bytes()
     if data[:8] != b"IDST\x0a\0\0\0":
         raise ValueError(name)
     header = struct.unpack_from("<18i", data, 140)
-    matrices = pose(data, header, player)
+    matrices = pose(data, header)
     images = {}
     groups = {}
     for part in range(header[16]):
@@ -165,8 +144,7 @@ def load(game, name, player):
             np.einsum("nij,nj->ni", matrices[bones, :3, :3], points)
             + matrices[bones, :3, 3]
         )
-        if not player:
-            xyz = orient(game, name, xyz, matrices[bones[0], :3, :3])
+        xyz = orient(game, name, xyz, matrices[bones[0], :3, :3])
         for mesh in range(meshes):
             offset, ref = struct.unpack_from("<ii", data, table + 20 * mesh + 4)
             (skin,) = struct.unpack_from("<H", data, header[15] + ref * 2)
@@ -262,18 +240,22 @@ def pitch(xyz, degrees):
     return np.column_stack((x * c - z * s, y, x * s + z * c))
 
 
-def export(dist, game, key, name):
-    player = key.startswith("player")
-    groups = load(game, name, player)
+def guns(root):
+    """The weapons other players carry, 24 units long, into root/actors."""
+    pool = root / "textures"
+    pool.mkdir(parents=True, exist_ok=True)
+    for game, names in GUNS.items():
+        for index, name in enumerate(names, 1):
+            export(root, pool, game, f"gun{index}", load(game, name))
+
+
+def export(root, pool, game, key, groups):
     xyz = np.concatenate([v[:, :3] for _, v in groups])
     low, high = xyz.min(0), xyz.max(0)
-    axis = 2 if player else 0
     origin = (low + high) / 2
-    origin[axis] = low[axis]
-    scale = (64 if player else 24) / (high[axis] - low[axis])
-    pool = dist / "Games/textures"
-    pool.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=dist) as work:
+    origin[0] = low[0]
+    scale = 24 / (high[0] - low[0])
+    with tempfile.TemporaryDirectory(dir=root) as work:
         stage = Path(work) / key
         stage.mkdir()
 
@@ -295,15 +277,4 @@ def export(dist, game, key, name):
                 packed[:, 5:7] = 0.5
                 packed.view("<u4")[:, 7] = material
                 mesh.write(packed.tobytes())
-        publish(stage, dist / "Games/actors" / str(game) / key)
-
-
-def main(dist=DIST):
-    for game in GAMES:
-        for kind, models in (("player", PLAYERS[game]), ("gun", GUNS[game])):
-            for index, name in enumerate(models, 1):
-                export(dist, game, f"{kind}{index}", name)
-
-
-if __name__ == "__main__":
-    main()
+        publish(stage, root / "actors" / str(game) / key)

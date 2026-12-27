@@ -80,7 +80,7 @@ fragment float4 fs(V v [[stage_in]], const device Q *q [[buffer(0)]], constant f
 "#
 
 /// One face at one size.
-@derive(Copy, Eq) pub enum Face { Plain, Bold, Slant, Serif }
+@derive(Copy, Eq) pub enum Face { Plain, Bold, Slant }
 @derive(Copy, Eq) pub struct Type { pub face: Face = .Plain, pub size: f32 = 15.0 }
 
 @derive(Copy) priv struct Glyph { x: u32, y: u32, w: u32, h: u32, left: i32, top: i32, step: f32, art: bool }
@@ -112,7 +112,7 @@ pub const ART: u64 = 1024
 /// Icons take the art sheet's rows above this one.
 pub const ART_ICONS: u32 = 768
 
-fn face_name(f: Face) -> str { match f { .Plain | .Slant => "Tahoma", .Bold => "Tahoma-Bold", .Serif => "TimesNewRomanPS-BoldMT" } }
+fn face_name(f: Face) -> str { match f { .Plain | .Slant => "Tahoma", .Bold => "Tahoma-Bold" } }
 
 fn new_texture(gpu: mac.Obj, format: u64, w: u64, h: u64, usage: u64) -> mac.Obj needs { mac.Sys } fails { wire.Bad } {
     let d = mac.Sys.describe_texture(mac.Sys.c_texture(), format, w, h, false)
@@ -148,8 +148,6 @@ fn Letters.font(mut l: Letters, t: Type) -> (u32, mac.Obj, f32) needs { mac.Sys 
     l.fonts.push((t, n, f, up))
     (n, f, up)
 }
-/// How far above the baseline the tallest letters reach.
-pub fn Letters.ascent(mut l: Letters, t: Type) -> f32 needs { mac.Sys } { l.font(t).2 }
 
 /// The part of the pen's area that has ink: left, top, right, bottom.
 priv fn inked(px: [u8], step: u64) -> Option<(u64, u64, u64, u64)> {

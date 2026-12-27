@@ -2,27 +2,6 @@ namespace uplink
 
 @derive(Copy) struct MenuSpace { x: f32, y: f32, sx: f32, sy: f32 }
 
-// Decode to the exact pixel grid. The avatar loader crops to a square.
-fn menu_image(device: mac.Obj, bytes: [u8]) -> Option<mac.Obj> needs { mac.Sys, mac.Kit, photo.Img } {
-    let pool = mac.Sys.pool_push()
-    defer mac.Sys.pool_pop(pool)
-    let .Some(rep) = photo.Img.rep(mac.Kit.c_bitmap(),photo.Img.data(photo.Img.c_data(),bytes,bytes.len())) else { return .None }
-    let .Some(image) = photo.Img.image(rep) else { return .None }
-    let (w,h) = (photo.Img.wide(image).to_u64(),photo.Img.tall(image).to_u64())
-    if w == 0 || h == 0 || w > 16384 || h > 16384 { return .None }
-    let space = mac.Sys.space_named(mac.text("kCGColorSpaceSRGB"))
-    defer mac.Sys.release(space)
-    let .Some(ctx) = mac.Sys.bitmap(.None,mac.size(w),mac.size(h),mac.size(8),mac.size(w*4),.Some(space),1) else { return .None }
-    defer mac.Sys.release(ctx)
-    photo.Img.draw(ctx,mac.Rect { x: 0.0,y: 0.0,w: w.to_f64(),h: h.to_f64() },image)
-    let px = Vec.filled(w*h*4,0u8)
-    let _ = mac.Sys.copy_out(mut px,mac.Sys.pixels(ctx),mac.size(w*h*4))
-    let d = mac.Sys.describe_texture(mac.Sys.c_texture(),70,w,h,false)
-    let .Some(t) = mac.Sys.texture(device,d) else { return .None }
-    mac.Sys.fill(t,mac.Region { x: 0,y: 0,z: 0,w,h,d: 1 },0,px,w*4)
-    .Some(t)
-}
-
 struct MenuFiles {
     device: Option<mac.Obj> = .None
     root: str = ""
@@ -47,10 +26,8 @@ fn load_menu_files(mut a: App, device: mac.Obj, res: str, game: u64) needs { mac
         if a.menu_files.images.contains(key) || a.menu_files.data.contains(key) { continue }
         let bytes = std.sys.Fs.read("$root/$name") catch { _ => continue }
         let lower = name.lower()
-        if lower.ends_with(".jpg") || lower.ends_with(".jpeg") || lower.ends_with(".png") {
-            let packed = packed_texture(device,tables,bytes)
-            if packed is .None { packed = menu_image(device,bytes) }
-            if packed is .Some(t) { a.menu_files.images.insert(key,t) }
+        if lower.ends_with(".png") {
+            if packed_texture(device,tables,bytes) is .Some(t) { a.menu_files.images.insert(key,t) }
         } else {
             if lower.ends_with(".txt") { a.menu_files.text.insert(key.clone(),std.text.from_utf8_lossy(bytes)) }
             a.menu_files.data.insert(key,move bytes)

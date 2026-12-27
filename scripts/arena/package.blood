@@ -1,7 +1,0 @@
-Package {
-    name: "server"
-    entry: "uplinkd.main"
-    deps: [Dep { name: "wire", caps: [.Random] }]
-    caps: [.Clock, .Env, .Fs, .Random, .Stdio]
-    ffi: Ffi { symbols: ["clock"] }
-}

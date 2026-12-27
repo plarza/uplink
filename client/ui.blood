@@ -40,7 +40,7 @@ pub fn save_settings(dir: str, s: Settings) needs { std.sys.Fs } {
     let _ = try std.sys.Fs.make_dir_all(dir)
     let text = std.json.encode(s)
     let pretty = std.json.format_pretty(text) catch { _ => text }
-    let ok = try { std.sys.Fs.write("$dir/settings.json.new", std.bytes.of_str(pretty))?; std.sys.Fs.rename("$dir/settings.json.new", "$dir/settings.json")?; true } catch { _ => false }
+    let _ = try { std.sys.Fs.write("$dir/settings.json.new", std.bytes.of_str(pretty))?; std.sys.Fs.rename("$dir/settings.json.new", "$dir/settings.json")? }
 }
 
 pub fn ui(l: Lines) needs { gamerender.Metal, std.sys.Process, mac.Sys, mac.Kit, mac.Low, stage.Notes, video.Cap, photo.Img, audio.Core, net.Wake, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.Unsafe } {
@@ -105,7 +105,6 @@ pub fn ui(l: Lines) needs { gamerender.Metal, std.sys.Process, mac.Sys, mac.Kit,
                     // A dialog closed before macOS had made it.
                     if !wins.view_of().any({ x => x.key == key }) { l.desk.ask(.Close { window }) }
                 }
-                .Closed { .. } => {}
                 .Size { window, w, h, scale } => for x in mut wins { if x.number == window { x.w = w; x.h = h; x.scale = scale; x.dirty = true; x.shown = false; if x.kind == .Main { a.set.width = w; a.set.height = h; a.save = true } } }
                 .Active { window, on } => { for x in mut wins { if x.number == window { x.mem.input.active = on; x.dirty = true; if !on { x.mem.popup = .None; x.mem.grip = 0; x.mem.input.held = false } } }; a.front = wins.view_of().any({ x => x.mem.input.active && x.number != 0 }); if on { a.wants_devices = true; a.missed = 0; a.jobs.push(.Badge { text: "" }) } }
                 .Seen { window, on } => for x in mut wins { if x.number == window { x.seen = on; if on { x.dirty = true } } }
@@ -413,7 +412,7 @@ priv fn show(l: Lines, mut gpu: gfx.Gpu, k: kit.Kit, mut w: Win) needs { gameren
 
 // ---- Handing work on ----
 
-priv fn work(l: Lines, mut a: App, gpu: gfx.Gpu) needs { gamerender.Metal, mac.Sys, mac.Kit, mac.Low, stage.Notes, net.Wake, photo.Img, audio.Core, std.sys.Fs, std.sys.Random } {
+priv fn work(l: Lines, mut a: App, gpu: gfx.Gpu) needs { gamerender.Metal, mac.Sys, mac.Kit, mac.Low, stage.Notes, net.Wake, photo.Img, audio.Core, std.sys.Fs } {
     if a.wants_devices { a.wants_devices = false; let now = audio.devices(); if now != a.devices { a.devices = now } }
     cancel_unused_pack(mut a)
     sync_menu_music(mut a)
@@ -445,7 +444,7 @@ priv fn picked(mut a: App, id: u32, path: str) needs { std.sys.Fs, mac.Sys, mac.
                 let job = a.next
                 a.next += 1
                 let _ = try std.sys.Fs.remove("$path.part")
-                a.conns[i].jobs.push(Job { id: job, name: base_name(f.2), path: path.clone(), up: false, size: f.3, done: 0, over: false, why: "" })
+                a.conns[i].jobs.push(Job { id: job, name: base_name(f.2), path: path.clone(), up: false, size: f.3, done: 0, over: false })
                 a.orders.push(.Say { conn: f.0, up: .Fetch { job, channel: f.1, path: f.2 } })
                 
             }
@@ -462,7 +461,7 @@ priv fn send_file(mut a: App, conn: u32, channel: u32, folder: str, path: str) -
     let job = a.next
     a.next += 1
     let name = base_name(path)
-    a.conns[i].jobs.push(Job { id: job, name: name.clone(), path: path.clone(), up: true, size: st.len, done: 0, over: false, why: "" })
+    a.conns[i].jobs.push(Job { id: job, name: name.clone(), path: path.clone(), up: true, size: st.len, done: 0, over: false })
     a.orders.push(.Bulk { conn, up: .Store { job, channel, path: "$folder/$name", size: st.len } })
     a.orders.push(.File { conn, job, path: path.clone(), size: st.len })
     .Some(job)
@@ -476,7 +475,6 @@ priv fn drop_file(mut a: App, path: str) needs { std.sys.Fs } {
 
 priv fn film_news(gpu: gfx.Gpu, mut a: App, mut wins: Vec<Win>, mut held: Vec<Held>, move n: video.News) needs { mac.Sys, video.Cap } {
     match n {
-        .Picked => {}
         .Started { kind, w, h, fps } => {
             if !a.showing.contains(kind) { a.showing.push(kind) }
             let sound = kind == .Screen && a.set.stream_sound
@@ -678,7 +676,7 @@ priv fn play(l: Lines, mut gpu: gfx.Gpu, mut k: kit.Kit, mut a: App, mut wins: V
         }
         "arena" => if l.desk.hidden && a.live() {
             let id = (std.num.parse_u64(rest) ?? 65535).to_u16()
-            if id == wire.NO_MAP { a.up(.Play { map: id }) } else { enter_lobby(mut a,id) }
+            if id == wire.NO_MAP { a.play(id) } else { enter_lobby(mut a,id) }
         }
         "score" => if !a.conns.is_empty() {
             let c = a.conns[a.at]
@@ -738,8 +736,6 @@ priv fn play(l: Lines, mut gpu: gfx.Gpu, mut k: kit.Kit, mut a: App, mut wins: V
             for _ in 0..256u64 { pass(l, mut k, mut a, mut wins, 0, tags) }
             std.sys.Stdio.eprintln("a look at the main window takes ${(std.sys.Clock.now() - from) / 256000} us")
         }
-        // Real events, by way of AppKit.
-        "real" => a.jobs.push(.Poke { kind: w[1].clone(), x: if w.len() > 2 { std.num.parse_f64(w[2]) ?? 0.0 } else { 0.0 }, y: if w.len() > 3 { std.num.parse_f64(w[3]) ?? 0.0 } else { 0.0 }, code: if w.len() > 4 { (std.num.parse_u64(w[4]) ?? 0).to_u16() } else { 0 }, text: if w.len() > 5 { w[5].clone() } else { "" }, mods: if w.len() > 6 { std.num.parse_u64(w[6]) ?? 0 } else { 0 } })
         "windows" => for x in wins { std.sys.Stdio.eprintln("window ${x.key}: ${x.w.to_i64()} x ${x.h.to_i64()} at ${x.scale}, focus ${if x.mem.focus == kit.id("say") { "chat" } else if x.mem.focus == 0 { "none" } else { "other" }}, draft '${if a.live() { a.conns[a.at].tabs[a.conns[a.at].tab].draft.clone() } else { "" }}', menu ${x.mem.popup.is_some()}, sheets ${a.sheets.len()}") }
         "front" => { wins[0].mem.input.active = true; a.front = true }
         "drop" => drop_file(mut a, rest)
@@ -754,7 +750,6 @@ priv fn play(l: Lines, mut gpu: gfx.Gpu, mut k: kit.Kit, mut a: App, mut wins: V
         "update" => a.act(.Update)
         // The way out through macOS, as the menu does it.
         "leave" => a.act(.Quit)
-        "deafmute" => a.act(.MicMute)
         "mute" => a.act(.MicMute)
         "hangup" => a.act(.HangUp)
         "deaf" => a.act(.SoundMute)

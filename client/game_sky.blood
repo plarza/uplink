@@ -99,9 +99,9 @@ fn close_sky(s: Sky) needs { mac.Sys } {
     mac.Sys.release(s.pipeline)
 }
 
-// Compatibility with existing maps. Only the synthetic six-vertex cube
-// faces have every component of every corner exactly +/-16384.
-fn legacy_sky(bytes: [u8], start: u64, end: u64) -> bool {
+// Is this one of the six cube faces a map's mesh carries its sky on? Only those
+// have every component of every corner exactly +/-16384.
+fn sky_face(bytes: [u8], start: u64, end: u64) -> bool {
     if end - start != 192 { return false }
     for v in 0..6 {
         for axis in 0..3 {

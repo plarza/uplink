@@ -22,7 +22,7 @@ from PIL import Image
 import goldactors
 from idactors import Actor, Q3
 from idworld import ROOT, diffuse, picture
-from pack import publish
+from maps import publish
 
 
 def write(root, game, key, groups):
@@ -154,7 +154,7 @@ def medkit(work):
         struct.pack_into('<i', textures, offset, pixel + base)
     path = Path(work) / 'w_medkit.mdl'
     path.write_bytes(body + textures)
-    return goldactors.load(3, str(path.with_suffix('')), False)
+    return goldactors.load(3, str(path.with_suffix('')))
 
 
 def main(output):
@@ -162,7 +162,7 @@ def main(output):
     root.mkdir(parents=True, exist_ok=True)
     quake(root)
     for weapon, model in [(9, 'w_hegrenade'), (27, 'w_flashbang'), (28, 'w_smokegrenade')]:
-        write(root, 1, f'missile{weapon}', goldactors.load(1, model, False))
+        write(root, 1, f'missile{weapon}', goldactors.load(1, model))
     enemy_territory(root)
     with TemporaryDirectory() as work:
         write(root, 3, 'item64', medkit(work))
@@ -177,7 +177,7 @@ def main(output):
         'missile23': 'emp_grenade', 'missile24': 'caltrop', 'missile25': 'spy_grenade',
     }
     for key, model in models.items():
-        write(root, 3, key, goldactors.load(3, model, False))
+        write(root, 3, key, goldactors.load(3, model))
 
 
 if __name__ == '__main__':

@@ -1,29 +1,5 @@
-"""Extra non-selectable poses for the Fortress model bank."""
+"""Team colours of the Fortress buildings."""
 import colorsys
-from struct import unpack_from
-
-import numpy as np
-import goldactors
-import goldmotion
-import items
-
-
-def feign(root):
-    data = (goldactors.ROOT / 'tfc/tfc/models/player/spy/spy.mdl').read_bytes()
-    header = unpack_from('<18i', data, 140)
-    offsets = (header[7] + i * 176 for i in range(header[6]))
-    seq = next(i for i in offsets if data[i:i+32].partition(b'\0')[0] == b'die_backwards1')
-    points, bones, order = goldmotion.geometry(data, header)
-    matrices = goldmotion.skeleton(data, header, *goldmotion.sequence(data, header, seq, False))[-1]
-    pos = (np.einsum('nij,nj->ni', matrices[bones,:3,:3], points) + matrices[bones,:3,3])[order]
-    groups = goldactors.load(3, 'spy', True)
-    first = 0
-    for _, vertices in groups:
-        vertices[:,:3] = pos[first:first+len(vertices)]
-        first += len(vertices)
-    assert first == len(pos) and np.ptp(pos[:, 2]) < 24
-    items.write(root, 3, 'player11', groups)
-    return np.ptp(pos, axis=0)
 
 
 def remap(image, top, bottom):

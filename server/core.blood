@@ -4,7 +4,7 @@ namespace uplinkd
 priv const SEC: u64 = 1000000000
 priv const PIECE: u64 = 32768
 
-pub struct Post { pub to: std.sys.SocketAddr, pub data: std.bytes.Bytes, game_for: u16 = 0 }
+pub struct Post { pub to: std.sys.SocketAddr, pub data: std.bytes.Bytes }
 
 priv struct Half { cid: u32, app: u32, shake: wire.Shake, at: u64, reply: std.bytes.Bytes }
 
@@ -19,7 +19,6 @@ pub struct GameInput { pub id: u16, pub map: u16, pub data: std.bytes.Bytes }
 pub struct Peer {
     pub skin: u8 = 1
     pub playing: u16
-    pack: u64 = 0
     frame: u32 = 0
     input_tail: u64 = 0
     queued: u64 = 0
@@ -153,7 +152,7 @@ fn Core.meet(mut c: Core, from: std.sys.SocketAddr, app: u32, m: [u8], now: u64)
     c.half.push(Half { cid, app, shake, at: now, reply })
 }
 
-fn Core.finish(mut c: Core, from: std.sys.SocketAddr, cid: u32, m: [u8], now: u64) needs { std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs } fails { wire.Bad } {
+fn Core.finish(mut c: Core, from: std.sys.SocketAddr, cid: u32, m: [u8], now: u64) needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { wire.Bad } {
     // The app repeats this until it hears back; the first one did the work.
     for p in c.peers { if p.cid == cid { return } }
     let .Some(i) = c.half.find_index({ h => h.cid == cid }) else { return }
@@ -239,10 +238,8 @@ fn Core.enter(mut c: Core, i: u64, hello: wire.Hello) needs { std.sys.Clock, std
     c.peers[i].client.avatar = avatar_stamp(c.dir, uid)
     let clients: Vec<wire.Client> = []
     for p in c.peers { if !p.gone && p.client.id != 0 { clients.push(seen_by(p.client, role)) } }
-    let hi = wire.Down.Welcome { you: c.peers[i].client.id, server: c.saved.server.clone(), code: if role.is(.Member) { c.saved.code.clone() } else { "" }, channels: c.saved.channels.clone(), clients }
+    let hi = wire.Down.Welcome { you: c.peers[i].client.id, server: c.saved.server.clone(), code: if role.is(.Member) { c.saved.code.clone() } else { "" }, channels: c.saved.channels.clone(), clients, pack: library_pack(c.library) }
     c.tell(i, hi)
-    let (ready, pack) = library_state(c.library)
-    c.tell(i, .Games { ready, pack })
     for j in 0..c.peers.len() {
         let map = c.peers[j].playing
         if !c.peers[j].gone && map != wire.NO_MAP { c.tell(i, .Playing { id: c.peers[j].client.id, map }) }
@@ -334,7 +331,6 @@ fn Core.handle(mut c: Core, i: u64, move up: wire.Up) needs { std.sys.Clock, std
     let nick = c.peers[i].client.nick.clone()
     let uid = c.peers[i].client.uid.clone()
     match up {
-        .Pack { id } => { c.peers[i].pack = id }
         .GameSay { text, side } => {
             let map = c.peers[i].playing
             if map == wire.NO_MAP || c.says.len() >= 64 { return }
@@ -345,14 +341,7 @@ fn Core.handle(mut c: Core, i: u64, move up: wire.Up) needs { std.sys.Clock, std
             c.peers[i].spoke = now
             c.says.push(GameLine { id: me, map, text: move line, side })
         }
-        .Play { map } => c.play(i, map)
-        .PlayAs { map, skin } => {
-            if wire.character_role((map/256).to_u8(),skin) == 0 { c.tell(i,.GameDenied { map, why: "Unknown character" }); return }
-            // The Civilian exists only on The Hunted.
-            let skin = if map/256 == 3 && skin == 10 && map != 777 { 1u8 } else { skin }
-            c.play(i,map)
-            if c.peers[i].playing == map { c.peers[i].skin = skin }
-        }
+        .Play { map, skin, pack } => c.play(i, map, skin, pack)
         .Bye { reason } => c.leave(i, .Left, "", clip(reason, 80))
         .Say { scope, text } => c.say(i, scope, clip(text, 8192))
         .Poke { client, text } => if c.calm(i) { if c.at(client) is .Some(j) { c.tell(j, .Poked { from: me, uid, nick, text: clip(text, 256) }); c.tell(i, .Poke) } }
@@ -697,12 +686,10 @@ fn Core.prepare(mut c: Core, kind: u8, data: [u8]) {
     wire.end_media(mut c.scratch, at)
 }
 
-fn Core.deliver(mut c: Core, j: u64) { c.post_media(j, 0) }
-
-priv fn Core.post_media(mut c: Core, j: u64, game_for: u16) {
+fn Core.deliver(mut c: Core, j: u64) {
     let d = std.bytes.Bytes.with_capacity(c.scratch.len() + 32)
     c.peers[j].link.wrap(c.scratch, mut d)
-    c.out.push(Post { to: c.peers[j].addr, data: d, game_for })
+    c.out.push(Post { to: c.peers[j].addr, data: d })
 }
 
 fn Core.pass(mut c: Core, j: u64, kind: u8, data: [u8]) {
@@ -844,26 +831,30 @@ priv fn Core.clear_game(mut c: Core, i: u64) {
     }
     c.peers[i].queued = 0
     c.says.retain { s => s.id != id }
-    c.out.retain { post => post.game_for != id }
     c.peers[i].playing = wire.NO_MAP
 }
 
-priv fn Core.play(mut c: Core, i: u64, map: u16) needs { std.sys.Stdio, std.sys.Fs } {
+priv fn Core.play(mut c: Core, i: u64, map: u16, skin: u8, pack: u64) needs { std.sys.Stdio, std.sys.Fs } {
     let id = c.peers[i].client.id
-    if c.peers[i].playing == map { c.tell(i, .Playing { id, map }); return }
     if map != wire.NO_MAP {
         if !valid_map(map) { c.tell(i, .GameDenied { map, why: "Unknown map" }); return }
+        if wire.character_role((map/256).to_u8(), skin) == 0 { c.tell(i, .GameDenied { map, why: "Unknown character" }); return }
+    }
+    // The Civilian exists only on The Hunted.
+    let skin = if map/256 == 3 && skin == 10 && map != 777 { 1u8 } else { skin }
+    if c.peers[i].playing == map { c.peers[i].skin = skin; c.tell(i, .Playing { id, map }); return }
+    if map != wire.NO_MAP {
         let count: u64 = 0
         for p in c.peers { if !p.gone && p.playing == map { count += 1 } }
         if count >= wire.MAP_CAP { c.tell(i, .GameDenied { map, why: "Map full" }); return }
-        if !c.library.is_empty() && library_fault(c.library, map, c.peers[i].pack) is .Some(fault) {
+        if !c.library.is_empty() && library_fault(c.library, map, pack) is .Some(fault) {
             note("uplinkd: refused a game: ${fault.log}")
             c.tell(i, .GameDenied { map, why: fault.say })
             return
         }
     }
     c.clear_game(i)
-    c.peers[i].skin = 1
+    c.peers[i].skin = skin
     c.peers[i].playing = map
     c.tell_all(.Playing { id, map })
 }
@@ -878,14 +869,3 @@ pub fn Core.end_game(mut c: Core, map: u16) {
     }
 }
 
-/// Called after voice has drained. Ignore replies from a worker the player has left.
-pub fn Core.snapshot(mut c: Core, id: u16, map: u16, data: [u8]) {
-    let .Some(i) = c.at(id) else { return }
-    if map == wire.NO_MAP || c.peers[i].playing != map || data.is_empty() || data.len() > wire.GAME_LIMIT { return }
-    let frame = c.peers[i].frame.wrapping_add(1)
-    c.peers[i].frame = frame
-    for part in 0..((data.len() + wire.GAME_CHUNK - 1) / wire.GAME_CHUNK) {
-        wire.snapshot_part(mut c.scratch, map, frame, part, data)
-        c.post_media(i, id)
-    }
-}

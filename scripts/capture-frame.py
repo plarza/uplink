@@ -5,12 +5,10 @@ import math
 import os
 from pathlib import Path
 import shutil
-import sys
 import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-CACHE = Path.home() / ".cache/uplink-fun"
 WORLD = """
 namespace uplinkd
 pub fn main() -> u8 {
@@ -151,8 +149,8 @@ def main():
     parser.add_argument("game", type=int, choices=range(4))
     parser.add_argument("map", type=int)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--games", type=Path, default=CACHE / "packer/Games")
-    parser.add_argument("--worlds", type=Path, default=CACHE / "inputs/engine/server/Games")
+    parser.add_argument("--games", type=Path, required=True, help="unpacked client Games")
+    parser.add_argument("--worlds", type=Path, default=ROOT / "dist/server/Games")
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--snapshot", type=Path, help="wire.encode_frame file for remote actors, shots, items and movers")
     source.add_argument("--empty-world", action="store_true", help="explicitly skip spawn state")
@@ -204,11 +202,7 @@ def main():
                 shutil.copy2(exe, args.save_binary)
                 shutil.copy2(work / "capture.world", str(args.save_binary) + ".world")
         env.pop("CAPTURE_WORLD", None)
-        if args.binary and not Path(str(exe) + ".world").is_file() and not args.empty_world:
-            if args.snapshot:
-                parser.error("external snapshot requires a rebuilt capture binary")
-            print("Legacy capture executable: empty scene. Rebuild with --save-binary for spawn state.", file=sys.stderr)
-        elif args.snapshot:
+        if args.snapshot:
             shutil.copyfile(args.snapshot, work / "world.bin")
             env["CAPTURE_WORLD"] = "1"
         elif not args.empty_world:

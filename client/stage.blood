@@ -4,7 +4,6 @@ namespace stage
 
 pub enum Ev {
     Opened { key: u32, window: mac.Obj, layer: mac.Obj, number: i64, w: f32, h: f32, scale: f32 }
-    Closed { key: u32 }
     Size { window: i64, w: f32, h: f32, scale: f32 }
     Active { window: i64, on: bool }
     /// Whether any of it can be seen.
@@ -44,8 +43,6 @@ pub enum Do {
     Close { window: mac.Obj }
     Front { window: mac.Obj }
     Title { window: mac.Obj, text: str }
-    Resize { window: mac.Obj, w: f32, h: f32 }
-    Full { window: mac.Obj }
     Menu { rows: Vec<Row> }
     Cursor { which: kit.Cursor }
     Caret { x: f32, y: f32, h: f32 }
@@ -60,7 +57,6 @@ pub enum Do {
     Share { options: video.Options }
     Hide { window: mac.Obj }
     /// For tests: a real event to a real window, and where its buttons are.
-    Poke { kind: str, x: f64, y: f64, code: u16, text: str, mods: u64 }
     Quit
 }
 
@@ -125,7 +121,6 @@ pub fn on_key(this: mac.Obj, cmd: mac.Obj, e: mac.Obj) {
         if !marking {
             let text = match mac.Kit.chars(e) { .Some(s) => mac.read_text(s).lower(), .None => "" }
             if !mac.Kit.again(e) { tell(.Global { code: mac.Kit.code(e), mods: m, down: true }) }
-            if global(GHOST) != 0 { provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln("key ${mac.Kit.code(e)}, input context ${mac.Kit.input_context(this).is_some()}") } }
             tell(.Key { window: number_of(this), key: kit.Key { code: mac.Kit.code(e), text, mods: m, again: mac.Kit.again(e) } })
         }
         if marking || !(m.ctrl || m.cmd) {
@@ -231,7 +226,7 @@ pub fn on_urls(this: mac.Obj, cmd: mac.Obj, app: mac.Obj, urls: mac.Obj) { provi
 @c_fn("uplink_pick")
 pub fn on_pick(this: mac.Obj, cmd: mac.Obj, item: mac.Obj) { provide { mac.Sys, mac.Kit } { tell(.Menu { tag: mac.Kit.tag(item) }) } }
 @c_fn("uplink_ready")
-pub fn on_ready(this: mac.Obj, cmd: mac.Obj, note: mac.Obj) { provide { mac.Sys, mac.Kit } { if global(GHOST) == 0 && global(BACKGROUND) == 0 { mac.Kit.activate(mac.Kit.app(mac.Kit.c_app()), true) } } }
+pub fn on_ready(this: mac.Obj, cmd: mac.Obj, note: mac.Obj) { provide { mac.Sys, mac.Kit } { if global(BACKGROUND) == 0 { mac.Kit.activate(mac.Kit.app(mac.Kit.c_app()), true) } } }
 
 @c_fn("uplink_tap")
 pub fn on_tap(proxy: u64, kind: u32, e: mac.Obj, ctx: u64) -> mac.Obj {
@@ -403,32 +398,9 @@ pub fn make_window(title: str, w: f32, h: f32, least: (f32, f32), size: bool) ->
 }
 
 priv const BACKGROUND: std.ffi.CStr = c"uplink background launch"
-priv const GHOST: std.ffi.CStr = c"uplink ghost"
-priv fn poke(kind: str, x: f64, y: f64, code: u16, text: str, mods: u64) needs { mac.Sys, mac.Kit, Front, std.sys.Stdio } {
-    let id = global(c"uplink first window")
-    if id == 0 { return }
-    let w = mac.from_id(id)
-    let h = mac.Kit.bounds(mac.Kit.content(w)).h
-    let at = mac.Pair { x, y: h - y }
-    let n = mac.Kit.number(w)
-    if kind == "lights" {
-        for i in 0..3u64 { if Front.light(w, i) is .Some(b) { let r = Front.to_window(b, mac.Kit.bounds(b), .None); { std.sys.Stdio.eprintln("button $i: from (${r.x.to_i64()}, ${(h - r.y - r.h).to_i64()}), ${r.w.to_i64()} x ${r.h.to_i64()}") } } }
-        return
-    }
-    if kind == "key" {
-        for t in [10u64, 11] { if Front.key_event(Front.c_event(), t, at, mods, 0.0, n, .None, mac.text(text), mac.text(text), false, code) is .Some(e) { Front.send(w, e) } }
-        return
-    }
-    if kind == "hit" { if Front.hit(mac.Kit.content(w), at) is .Some(v) { std.sys.Stdio.eprintln("at ($x, $y): ${mac.read_text(Front.name(v))}") }; if Front.above(mac.Kit.content(w)) is .Some(f) { if Front.hit(f, at) is .Some(v) { std.sys.Stdio.eprintln("  through the frame: ${mac.read_text(Front.name(v))}") } }; return }
-    let kinds: [u64; 2] = if kind == "right" { [3, 4] } else { [1, 2] }
-    if kind == "move" { if Front.mouse_event(Front.c_event(), 5, at, 0, 0.0, n, .None, 0, 0, 0.0) is .Some(e) { Front.send(w, e) }; return }
-    for t in kinds { if Front.mouse_event(Front.c_event(), t, at, mods, 0.0, n, .None, 0, 1, 1.0) is .Some(e) { if Front.hit(mac.Kit.content(w), at) is .Some(v) { match t { 1 => Front.press(v, e), 2 => Front.lift(v, e), 3 => Front.press_right(v, e), _ => Front.lift_right(v, e) } } } }
-}
 
-priv fn act_on(move j: Do) needs { mac.Sys, mac.Kit, mac.Low, Notes, Front, video.Cap, std.sys.Stdio } {
+priv fn act_on(move j: Do) needs { mac.Sys, mac.Kit, mac.Low, Notes, Front, video.Cap } {
     let app = mac.Kit.app(mac.Kit.c_app())
-    // A ghost makes real windows but shows none, and leaves the rest of the Mac alone.
-    if global(GHOST) != 0 { if !(j is .Open { .. } || j is .Close { .. } || j is .Title { .. } || j is .Resize { .. } || j is .Menu { .. } || j is .Poke { .. } || j is .Quit || j is .Caret { .. }) { return } }
     match j {
         .Open { key, title, w, h, least, size, over } => {
             let (win, layer) = make_window(title, w, h, least, size)
@@ -440,17 +412,11 @@ priv fn act_on(move j: Do) needs { mac.Sys, mac.Kit, mac.Low, Notes, Front, vide
             // Shown once there is something in it, so that it never flashes empty.
             let s = global(FRAME)
             if s != 0 { let _ = Notes.wait_raw(s, mac.Low.soon(0, 500000000)) }
-            if key == 0 { mac.Sys.keep(mac.Sys.c_object(), c"uplink first window", win.id(), 0) }
-            if global(GHOST) == 0 {
-                if key == 0 && global(BACKGROUND) != 0 { mac.Kit.show(win, .None) }
-                else { mac.Kit.front(win, .None) }
-            }
+            if key == 0 && global(BACKGROUND) != 0 { mac.Kit.show(win, .None) } else { mac.Kit.front(win, .None) }
         }
         .Close { window } => { mac.Kit.close(window); mac.Sys.release(window) }
         .Front { window } => { mac.Kit.front(window, .None); mac.Kit.activate(app, true) }
         .Title { window, text } => mac.Kit.set_title(window, mac.text(text))
-        .Resize { window, w, h } => { let f = mac.Kit.frame(window); mac.Kit.set_frame(window, mac.Rect { x: f.x, y: f.y + f.h - h.to_f64(), w: w.to_f64(), h: h.to_f64() }, true) }
-        .Full { window } => mac.Kit.full(window, .None)
         .Menu { rows } => menu_bar(app, rows)
         .Cursor { which } => { let c = mac.Kit.c_cursor(); mac.Kit.use_cursor(match which { .Arrow => mac.Kit.arrow(c), .Beam => mac.Kit.beam(c), .Hand => mac.Kit.hand(c), .Across => mac.Kit.across(c), .UpDown => mac.Kit.up_down(c) }) }
         .Caret { x, y, h } => if Front.key_window(app) is .Some(w) { mac.Sys.keep(mac.Kit.content(w), CARET, (x.to_u64() & 0xffff) | ((y.to_u64() & 0xffff) << 16), 0) }
@@ -463,7 +429,6 @@ priv fn act_on(move j: Do) needs { mac.Sys, mac.Kit, mac.Low, Notes, Front, vide
         .SaveFile { id, name } => { let p = mac.Kit.save_panel(mac.Kit.c_save()); mac.Kit.set_name(p, mac.text(name)); if mac.Kit.ask(p) == 1 { if mac.Kit.chosen(p) is .Some(u) { if mac.Sys.url_path(u) is .Some(s) { tell(.File { id, path: mac.read_text(s) }) } } } }
         .Listen => listen()
         .Share { options } => video.choose(options)
-        .Poke { kind, x, y, code, text, mods } => poke(kind, x, y, code, text, mods)
         .Hide { window } => Front.hide(window, .None)
         .Quit => mac.Kit.terminate(app, .None)
     }
@@ -471,21 +436,6 @@ priv fn act_on(move j: Do) needs { mac.Sys, mac.Kit, mac.Low, Notes, Front, vide
 pub shareable extern service Front {
     @objc("keyWindow") fn key_window(a: mac.Obj) -> Option<mac.Obj>;
     @objc("orderOut:") fn hide(w: mac.Obj, from: Option<mac.Obj>);
-    @objc("standardWindowButton:") fn light(w: mac.Obj, which: u64) -> Option<mac.Obj>;
-    @objc("convertRect:toView:") fn to_window(v: mac.Obj, move r: mac.Rect, to: Option<mac.Obj>) -> mac.Rect;
-    @objc("hitTest:") fn hit(v: mac.Obj, move at: mac.Pair) -> Option<mac.Obj>;
-    @objc("mouseDown:") fn press(v: mac.Obj, e: mac.Obj);
-    @objc("mouseUp:") fn lift(v: mac.Obj, e: mac.Obj);
-    @objc("rightMouseDown:") fn press_right(v: mac.Obj, e: mac.Obj);
-    @objc("rightMouseUp:") fn lift_right(v: mac.Obj, e: mac.Obj);
-    @objc("superview") fn above(v: mac.Obj) -> Option<mac.Obj>;
-    @objc("className") fn name(v: mac.Obj) -> mac.Obj;
-    @objc("sendEvent:") fn send(w: mac.Obj, e: mac.Obj);
-    @objc_class("NSEvent") fn c_event() -> mac.Obj;
-    @objc("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:")
-    fn mouse_event(c: mac.Obj, kind: u64, move at: mac.Pair, mods: u64, time: f64, window: i64, context: Option<mac.Obj>, n: i64, clicks: i64, pressure: f32) -> Option<mac.Obj>;
-    @objc("keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:")
-    fn key_event(c: mac.Obj, kind: u64, move at: mac.Pair, mods: u64, time: f64, window: i64, context: Option<mac.Obj>, chars: mac.Obj, plain: mac.Obj, again: bool, code: u16) -> Option<mac.Obj>;
     @objc("occlusionState") fn seen(w: mac.Obj) -> u64;
 }
 
@@ -530,17 +480,16 @@ priv fn menu_bar(app: mac.Obj, rows: Vec<Row>) needs { mac.Sys, mac.Kit } {
 }
 
 /// Gives the main thread to macOS until the app quits. `app` runs on a thread of its own.
-pub fn run(events: std.sync.Channel<Ev>, jobs: std.sync.Channel<Do>, frame: mac.Obj, hidden: bool, ghost: bool, background: bool) needs { mac.Sys, mac.Kit, mac.Low, Notes } {
+pub fn run(events: std.sync.Channel<Ev>, jobs: std.sync.Channel<Do>, frame: mac.Obj, hidden: bool, background: bool) needs { mac.Sys, mac.Kit, mac.Low, Notes } {
     match std.hot.try_box_new_shared<Post>(Post { sink: events.sink() }) { .Ok(id) => mac.Sys.keep(mac.Sys.c_object(), EVENTS, id, 0), .Err(p) => { let Post { sink } = move p; std.sync.Sink.release(move sink) } }
     std.sync.Channel.with_receiver<Do, ()>(jobs, { r => match std.hot.try_box_new_shared<Inbox>(Inbox { list: r.share() }) { .Ok(id) => mac.Sys.keep(mac.Sys.c_object(), JOBS, id, 0), .Err(p) => { let Inbox { list } = move p; std.sync.Receiver.release(move list) } } })
     mac.Sys.keep(mac.Sys.c_object(), FRAME, frame.id(), 0)
     mac.Sys.keep(mac.Sys.c_object(), ANSWER, mac.Low.semaphore(0).id(), 0)
     if hidden { return }
     if background { mac.Sys.keep(mac.Sys.c_object(), BACKGROUND, 1, 0) }
-    if ghost { mac.Sys.keep(mac.Sys.c_object(), GHOST, 1, 0) }
     classes()
     let app = mac.Kit.app(mac.Kit.c_app())
-    let _ = mac.Kit.set_policy(app, if ghost { 2 } else { 0 })
+    let _ = mac.Kit.set_policy(app, 0)
     mac.Kit.set_delegate(app, pilot())
 }
 

@@ -26,55 +26,29 @@ pub fn texture_decode(work: mac.Obj, lane: u64) {
         let i = lane
         while i < mac.Sys.count(jobs) {
             let row = mac.Sys.at(jobs,i)
-            let done = if tables is .Some(t) { utx_decode(t,row) } else { false }
-            if !done { image_decode(row) }
+            if tables is .Some(t) { utx_decode(t,row) }
             i += LANES
         }
     }
 }
 
-priv fn utx_decode(t: utx.Tables, row: mac.Obj) -> bool needs { mac.Sys, Metal } {
+priv fn utx_decode(t: utx.Tables, row: mac.Obj) needs { mac.Sys, Metal } {
     let pool = mac.Sys.pool_push()
     defer mac.Sys.pool_pop(pool)
     let file = mac.Sys.at(row,1)
     let size = mac.Sys.length(file)
-    if size < 12 { return false }
+    if size < 12 { return }
     let src = Vec.filled(size,0u8)
     let _ = mac.Sys.copy_out(mut src,Metal.bytes(file),mac.size(size))
-    // Loose AVIF files still open through ImageIO.
-    if std.bytes.load_u32_be(src,4) == 0x66747970 { return false }
     let skip: u64 = if utx.tagged(src) { 4 } else { 0 }
-    let .Some(img) = utx.decode(t,src[skip..]) else { return false }
+    let .Some(img) = utx.decode(t,src[skip..]) else { return }
     let desc = mac.Sys.describe_texture(mac.Sys.c_texture(),70,img.w,img.h,true)
     mac.Sys.set_usage(desc,1)
     mac.Sys.set_storage(desc,0)
-    let .Some(out) = mac.Sys.texture(mac.Sys.at(row,0),desc) else { return false }
+    let .Some(out) = mac.Sys.texture(mac.Sys.at(row,0),desc) else { return }
     mac.Sys.fill(out,mac.Region { x: 0, y: 0, z: 0, w: img.w, h: img.h, d: 1 },0,img.pixels,img.w*4)
     mac.Sys.push(row,out)
     mac.Sys.release(out)
-    true
-}
-
-priv fn image_decode(row: mac.Obj) needs { mac.Sys, Metal } {
-        let pool = mac.Sys.pool_push()
-        defer mac.Sys.pool_pop(pool)
-        let .Some(src) = Metal.source(mac.Sys.at(row, 1), 0) else { return }
-        defer Metal.release(src)
-        let .Some(img) = Metal.image(src, 0, 0) else { return }
-        defer Metal.release(img)
-        let (w, h) = (Metal.wide(img).to_u64(), Metal.tall(img).to_u64())
-        let space = mac.Sys.space_named(mac.text("kCGColorSpaceSRGB"))
-        defer Metal.release(space)
-        let .Some(c) = mac.Sys.bitmap(.None, mac.size(w), mac.size(h), mac.size(8), mac.size(w * 4), .Some(space), 1) else { return }
-        defer Metal.release(c)
-        Metal.paint(c, mac.Rect { x: 0.0, y: 0.0, w: w.to_f64(), h: h.to_f64() }, img)
-        let desc = mac.Sys.describe_texture(mac.Sys.c_texture(), 70, w, h, true)
-        mac.Sys.set_usage(desc, 1)
-        mac.Sys.set_storage(desc, 0)
-        let .Some(t) = mac.Sys.texture(mac.Sys.at(row, 0), desc) else { return }
-        Metal.upload(t, mac.Region { x: 0, y: 0, z: 0, w, h, d: 1 }, 0, mac.Sys.pixels(c), w * 4)
-        mac.Sys.push(row, t)
-        mac.Sys.release(t)
 }
 
 pub fn material_textures(mut r: Renderer, dir: str, table: str) -> Map<str, mac.Obj> needs { mac.Sys, Metal } fails { wire.Bad } {
@@ -185,7 +159,7 @@ priv fn decode_batch(mut r: Renderer, jobs: mac.Obj, paths: [str], start: u64, e
     let frozen: Vec<u8> = []
     if r.bank is .Some(bank) { if bank_tables(bank) is .Some(t) { frozen = utx.freeze(t) } }
     if !frozen.is_empty() { draw_textures(mut r,missing,frozen) }
-    // Pictures with alpha, odd sizes and older formats.
+    // Pictures with alpha and odd sizes.
     let rest = mac.Sys.new(mac.Sys.c_array())
     defer mac.Sys.release(rest)
     let drawn: Vec<bool> = []

@@ -1,5 +1,13 @@
 namespace wire
 
+pub fn Terrain.pad(mut t: Terrain, x: f32, y: f32, z: f32, vx: f32, vy: f32, vz: f32) {
+    t.pads.push(Launch { p: xyz(x,y,z), v: xyz(vx,vy,vz) })
+}
+pub fn Terrain.step(t: Terrain, mut b: Body, game: u8, yaw: f32, forward: f32, right: f32, jump: bool, duck: bool, dt: f32) {
+    let speed: f32 = if game == 1 { 250.0 } else if game == 2 { 256.0 } else if game == 3 { 300.0 } else { 320.0 }
+    t.run_body(mut b,game,yaw,forward,right,jump,duck,dt,speed)
+}
+
 priv fn plane_data(mut d: std.bytes.Bytes, x: f32, y: f32, z: f32, w: f32) {
     d.push_u32_le(x.to_bits()); d.push_u32_le(y.to_bits())
     d.push_u32_le(z.to_bits()); d.push_u32_le(w.to_bits())

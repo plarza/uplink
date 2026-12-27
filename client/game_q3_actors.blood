@@ -31,7 +31,7 @@ const Q3_GESTURE: u64 = 24
     legs: ArenaClip = ArenaClip {}, torso: ArenaClip = ArenaClip {}
     hips: ArenaSwing = ArenaSwing {}, chest: ArenaSwing = ArenaSwing {}
     gesture: f64 = -9.0, fired: f64 = -9.0, swapped: f64 = -9.0, hurt: f64 = -9.0, side: bool = false, landed: f64 = -9.0, back: bool = false
-    air: bool = false, died: f64 = -1.0, death: u64 = 0, spin: f32 = 0.0, spun: bool = false, turned: f64 = 0.0
+    air: bool = false, death: u64 = 0, spin: f32 = 0.0, spun: bool = false, turned: f64 = 0.0
     flash: [f32; 3] = [0.0; 3], x: f32 = 0.0, y: f32 = 0.0, z: f32 = 0.0, yaw: f32 = 0.0, step: f64 = 0.0
 }
 

@@ -41,5 +41,5 @@ test "moving brush trace reports no static leaf" {
     let t = Terrain.new([])?
     t.load_movers(mover_fixture(2))?
     let hit = t.sweep(xyz(0.0,0.0,8.0),xyz(0.0,0.0,-32.0),0.0,0.0)
-    assert hit.f == 0.25 && hit.leaf == std.u64.MAX && hit.brush_exit > hit.f
+    assert hit.f == 0.25 && hit.leaf == std.u64.MAX
 }

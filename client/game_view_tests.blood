@@ -60,7 +60,7 @@ test "Fun layout joins once and returns to the active lobby locally" {
         a.conns[0].membership(2,13)
         enter_lobby(mut a,13)
         assert a.orders.len() == 1
-        assert a.orders[0] is .Say { up: .PlayAs { map: 13, skin: 70 }, .. }
+        assert a.orders[0] is .Say { up: .Play { map: 13, skin: 70, .. }, .. }
         a.conns[0].membership(1,13)
         a.conns[0].choosing = true
         enter_lobby(mut a,13)
@@ -79,7 +79,7 @@ test "Fun cold join deduplicates downloads and uses the last requested map and c
         a.prepared = true
         a.skins[0] = 23
         enter_lobby(mut a,13)
-        assert a.orders[0] is .Say { up: .PlayAs { map: 13, skin: 23 }, .. }
+        assert a.orders[0] is .Say { up: .Play { map: 13, skin: 23, .. }, .. }
     }
 }
 

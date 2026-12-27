@@ -110,7 +110,7 @@ fn et_main(mut k: kit.Kit, mut a: App, v: MenuSpace, live: bool) {
         let focus = a.conns[at].menu_cursor == i
         if et_button(mut k,v,face,labels[i],22.0,48.0+i.to_f32()*24.0,w-12.0,focus) {
             menu_sound(mut a,"et/sound/menu/select")
-            if i+1 == count && live { a.up(.Play { map: wire.NO_MAP }) }
+            if i+1 == count && live { a.play(wire.NO_MAP) }
             else if i+1 == count || (live && i == 0) { menu_back(mut a.conns[at]) }
             else if i+2 == count { a.conns[at].game_menu = ROSTER; a.conns[at].et_pick = a.conns[at].et_primary }
             else if i+3 == count { a.conns[at].game_menu = MAPS }
@@ -285,7 +285,6 @@ fn et_limbo(mut k: kit.Kit, mut a: App, v: MenuSpace, live: bool) needs { mac.Sy
     let index = (map%256).to_u64()%6
     let big = et_face(a,"ariblk","27")
     let low = et_face(a,"ariblk","16")
-    let small = et_face(a,"courbd","21")
     let mono = et_face(a,"courbd","30")
     let title = kit.WHITE.fade(0.6)
     et_pic(mut k,a,v.rect(64.0,23.0,352.0,352.0),"${ET_MAP[index]}_cc",1.0)

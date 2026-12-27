@@ -941,7 +941,7 @@ priv fn picture(t: Tables, src: [u8]) -> Option<Image> {
         if !direct { for x in 0..w*4 { out[y*w*4+x] = line[x] } }
     }
     if flags&1 != 0 {
-        // Metal samples these with premultiplied alpha, as ImageIO did.
+        // Metal samples these with premultiplied alpha.
         let a = mask(mut m.s,t,src,w,h)
         for i in 0..w*h {
             cover(mut out,i*4,a[i],flags&8 != 0)

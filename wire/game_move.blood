@@ -178,12 +178,8 @@ pub fn Terrain.new(data: [u8]) -> Terrain fails { Bad } {
     Terrain { trees: move trees, faces: move faces, nodes: move nodes, pads: [] }
 }
 
-pub fn Terrain.pad(mut t: Terrain, x: f32, y: f32, z: f32, vx: f32, vy: f32, vz: f32) {
-    t.pads.push(Launch { p: xyz(x,y,z), v: xyz(vx,vy,vz) })
-}
-
 @derive(Copy)
-struct Contact3 { f: f32, n: Axis3, inside: bool, leaf: u64 = 0, brush_exit: f32 = 1.0 }
+struct Contact3 { f: f32, n: Axis3, inside: bool, leaf: u64 = 0 }
 
 /// A line is a shot, a blast or a look, and passes what only bodies touch.
 /// A box is somebody walking. Whoever asks for anything else says so.
@@ -282,7 +278,7 @@ fn Stander.clip(q: Stander, p: Axis3, delta: Axis3, radius: f32, height: f32, mu
         if start >= stop || stop <= 0.0 { return }
     }
     if start < 0.0 { return }
-    hit.f = start; hit.n = normal; hit.leaf = std.u64.MAX; hit.brush_exit = 1.0
+    hit.f = start; hit.n = normal; hit.leaf = std.u64.MAX
 }
 
 pub fn Terrain.ray(t: Terrain, x: f32, y: f32, z: f32, dx: f32, dy: f32, dz: f32) -> f32 {
@@ -391,11 +387,6 @@ priv fn Terrain.stairs(t: Terrain, p: Axis3, v: Axis3, radius: f32, height: f32,
     if floor.n.z < 1.0 { alt.p.z += 0.015625 }
     alt.v.z = 0.0
     alt
-}
-
-pub fn Terrain.step(t: Terrain, mut b: Body, game: u8, yaw: f32, forward: f32, right: f32, jump: bool, duck: bool, dt: f32) {
-    let speed: f32 = if game == 1 { 250.0 } else if game == 2 { 256.0 } else if game == 3 { 300.0 } else { 320.0 }
-    t.run_body(mut b,game,yaw,forward,right,jump,duck,dt,speed)
 }
 
 // Quake III rounds velocity to whole units after every frame, so jumps, air

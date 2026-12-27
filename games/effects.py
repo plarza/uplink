@@ -1,6 +1,8 @@
 """Convert the in-use game effects to Uplink's indexed Opus packet format."""
-import struct
+from functools import partial
 from pathlib import Path
+import struct
+import sys
 
 sounds = {
 'q3': 'melee/fstatck machinegun/machgf1b shotgun/sshotf1b grenade/grenlf1a rocket/rocklf1a lightning/lg_fire railgun/railgf1a plasma/hyprbf1a bfg/bfg_fire',
@@ -69,15 +71,29 @@ def encode(name, data):
     return out
 
 
-def pack(root, output=None):
-    out = bytearray()
+def originals(game):
+    """Every sound of a game by its lower case path without the ending."""
+    if game in ('q3', 'et'):
+        from idworld import archives
+        for key, (archive, member) in archives(game, False)[0].items():
+            if key.startswith('sound/') and key.endswith('.wav'): yield key[6:-4], partial(archive.read,member)
+    else:
+        from goldworld import MODS, ROOT
+        for folder in ((ROOT/MODS[game]).parent/'valve/sound', ROOT/MODS[game]/'sound'):
+            for path in folder.rglob('*'):
+                if path.suffix.lower() == '.wav': yield str(path.relative_to(folder)).lower()[:-4], path.read_bytes
+
+
+def main(out):
+    """The clips the client plays by weapon and cue."""
+    banks = {game:dict(originals(game)) for game in sounds}
+    (out/'sounds').mkdir(parents=True,exist_ok=True)
+    rows = []
     for name, game, stem in entries():
-        out += encode(name, (root / game / (stem + '.opus')).read_bytes())
-    (output or root.parent / 'effects.z').write_bytes(out)
+        (out/'sounds'/(name+'.wav')).write_bytes(banks[game][stem]())
+        rows.append(f'{name}\t-\t-\t{stem}\n')
+    (out/'sounds.tsv').write_text(''.join(rows))
 
 
 if __name__ == '__main__':
-    import argparse
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--output', type=Path)
-    pack(Path(__file__).resolve().parents[1] / 'dist/Games/sounds', parser.parse_args().output)
+    main(Path(sys.argv[1]))

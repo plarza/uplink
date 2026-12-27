@@ -1,6 +1,5 @@
 """What ET's scripts move: gates and levers that slide or turn, and what follows a path of splines."""
 import math
-import re
 import struct
 
 import numpy as np

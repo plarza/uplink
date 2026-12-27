@@ -1,181 +1,207 @@
-"""Bake all four titles into one deterministic content tree for the Blood archiver."""
+"""Build the one pack of all four games: ./build.sh packs [--as-is]
+
+1. Every generator converts the originals in ~/Downloads/games. What changed lands in the authored tree.
+2. squeeze.py turns the authored tree into the shipping one, scripts/archive/codec/upa.c into fun.upa.
+3. The client's own unpacker opens it again and check.py reads every file.
+
+Only then dist/ gets fun.upa, the unpacked copy in unified/ and the server's maps, and the client's catalog
+the new size and digest. The same input gives the same archive, byte for byte. Nothing is published.
+
+The working data is in ~/.cache/uplink-fun/packer:
+    Games                 the authored tree: exact geometry, pictures as AVIF
+    build/server/Games    the server's half of the same bakes
+    sources               the lossless picture behind each AVIF, sources.json maps one to the other
+    cache                 the last encoded picture banks
+    q3-132                pak5 to pak8 of the Quake III 1.32 point release
+"""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
-import filecmp
-import runpy
+import json
+import os
 from pathlib import Path
-from tempfile import TemporaryDirectory
+import re
+import shutil
 import subprocess
 import sys
-from concurrent.futures import ProcessPoolExecutor
+from tempfile import TemporaryDirectory
+import time
 
-from check_packs import check
-import characters
+import check
 import compact
 import effects
-import handovers
+import sound
+import stamp
 
-ROOT = Path(__file__).resolve().parents[1]
-
-
-def extras(raw, out):
-    jobs = []
-    for table in raw.glob('actors/*/*/materials.tsv'):
-        folder = table.parent
-        dst = out / folder.relative_to(raw)
-        dst.mkdir(parents=True)
-        for kind, name in ((32,'mesh'),(6,'motion')):
-            src = folder/(name+'.bin.lzma')
-            if src.exists():
-                jobs.append((src,dst/src.name,None,kind))
-    with ProcessPoolExecutor(4) as pool:
-        list(pool.map(compact.compress, jobs))
-    for file in raw.glob('hud/*.rgba'):
-        dst = out/'hud'/(file.name+'.lzma')
-        dst.parent.mkdir(exist_ok=True)
-        compact.compress((file,dst,None,4))
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+DATA = Path.home()/'.cache/uplink-fun/packer'
+# Each writes OUT/files/<path> as it lies under Games, and OUT/sounds with sounds.tsv for the shared bank.
+GENERATORS = dict(q3models='', etpack='', characters='files', q3sounds='', effects='', tfcpack='', cspack='', csmenupack='', csvoices='files',
+                  arms='files', q3pack='', q3steel='', sky='files/sky')
 
 
-def build(maps, root, raw, extra, dest, optimized, arms):
-    files = {}
-    bank = bytearray()
-    lookup = {}
-    encoded = {}
-    replacements = 0
-    shared = (root/'textures.bin').read_bytes()
-    def ref(blob):
-        nonlocal replacements
-        key = hashlib.sha256(blob).digest()
-        if key not in lookup:
-            if optimized:
-                candidate = optimized/(key.hex()+'.avif')
-                if candidate.is_file() and candidate.stat().st_size < len(blob):
-                    blob = candidate.read_bytes()
-                    replacements += 1
-            final = hashlib.sha256(blob).digest()
-            if final not in encoded:
-                encoded[final] = f'@{len(bank)}:{len(blob)}'
-                bank.extend(blob)
-            lookup[key] = encoded[final]
-        return lookup[key]
-    def model(src, baked):
-        rel = baked.relative_to(root if baked.is_relative_to(root) else extra)
-        for path in baked.iterdir():
-            if path.name == 'materials.tsv': continue
-            files[str(rel/path.name)] = path.read_bytes()
-        def material(stem):
-            if stem.startswith('@'):
-                i,n = map(int,stem[1:].split(':'))
-                blob = shared[i:i+n]
-                if len(blob)!=n: raise ValueError(stem)
+def generate(work):
+    """Run everything at once, but leave cores to the rest of the Mac."""
+    keep = work/'keep'
+    # sitecustomize.py keeps the lossless picture behind every AVIF.
+    env = dict(os.environ,PYTHONPATH=str(HERE/'keep'),KEEP=str(keep),PYTHONDONTWRITEBYTECODE='1')
+    def run(job):
+        name, sub = job
+        out = work/name
+        target = out/sub
+        target.mkdir(parents=True)
+        start = time.monotonic()
+        done = subprocess.run(['nice','-n','15',sys.executable,HERE/f'{name}.py',target],env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+        if done.returncode: raise RuntimeError(f'{name}.py failed:\n{done.stdout[-1200:]}')
+        print(f'{name} {time.monotonic()-start:.0f} s',flush=True)
+        return out
+    with ThreadPoolExecutor(1) as maps, ThreadPoolExecutor(3) as pool:
+        baked = maps.submit(run,('maps',''))
+        return [*pool.map(run,GENERATORS.items())], baked.result(), keep
+
+
+def put(source, dest):
+    dest.parent.mkdir(parents=True,exist_ok=True)
+    part = dest.with_name('.new-'+dest.name)
+    shutil.copyfile(source,part)
+    part.replace(dest)
+
+
+def pictures(table, bank):
+    """The digest behind every reference of a material table, row by row."""
+    out = []
+    for row in table.read_text().splitlines():
+        for ref in row.split('\t'):
+            span = re.fullmatch(r'@(\d+):(\d+)',ref)
+            if span:
+                at, n = map(int,span.groups())
+                out.append(hashlib.sha256(bank[at:at+n]).digest())
             else:
-                blob = (src/(stem+'.avif')).read_bytes()
-            return ref(blob)
-        lines = ['\t'.join(material(s) for s in row.split('\t'))
-                 for row in (src/'materials.tsv').read_text().splitlines()]
-        files[str(rel/'materials.tsv')] = ('\n'.join(lines)+'\n').encode()
-    for ident, _, _ in maps:
-        model(root/ident, root/ident)
-        sky = root/'sky'/(ident+'.sky')
-        for file in [sky, sky.with_suffix('.params'), sky.parent/(sky.read_text().split()[2]+'.rgba.lzma')]:
-            files['sky/'+file.name] = file.read_bytes()
-    for game in range(4):
-        for tree in [root,extra]:
-            for folder in sorted((tree/'actors'/str(game)).glob('*')):
-                model(folder if tree==root else raw/folder.relative_to(tree), folder)
-        for portrait in (raw/'faces'/str(game)).glob('*.png'):
-            files[f'faces/{game}/'+portrait.name] = portrait.read_bytes()
-        hud = f'hud/{game}.rgba.lzma'
-        files[hud] = ((extra if game==3 else root)/hud).read_bytes()
-    files['textures.bin'] = bytes(bank)
-    files['effects.z'] = b''.join(effects.encode(k,(ROOT/'dist/Games/sounds'/g/(s+'.opus')).read_bytes())
-                                  for k,g,s in effects.entries())
-    print(replacements, 'optimized replacements', flush=True)
-    for overlay in arms:
-        if not (overlay/'actors').is_dir():
-            raise ValueError(f'Expected Games directory with actors: {overlay}')
-        for path in sorted(overlay.rglob('*')):
-            if path.is_symlink(): raise ValueError(path)
-            if path.is_file():
-                name = str(path.relative_to(overlay))
-                if name in files and name != 'hud/1.rgba.lzma': raise ValueError(name)
-                files[name] = path.read_bytes()
-    for name, data in sorted(files.items()):
-        path = dest/'Games'/name
-        path.parent.mkdir(parents=True,exist_ok=True)
-        path.write_bytes(data)
-    print(len(files), 'files',len(encoded),'textures',len(bank),'texture bytes',sum(map(len,files.values())),'total bytes',flush=True)
+                path = table.parent/(ref+'.avif')
+                out.append(hashlib.sha256(path.read_bytes()).digest() if path.is_file() else ref)
+        out.append(None)
+    return out
+
+
+def land(new, games, bank=b''):
+    """Take the files whose content changed, one rename each."""
+    count = 0
+    for path in sorted(p for p in new.rglob('*') if p.is_file()):
+        rel = path.relative_to(new)
+        old = next((q for q in (games/rel,games/f'{rel}.lzma') if q.exists()),None)
+        if path.name == 'materials.tsv':
+            if old and pictures(path,b'') == pictures(old,bank): continue
+            for ref in set(path.read_text().split()): put(path.parent/(ref+'.avif'),games/rel.parent/(ref+'.avif'))
+        elif path.suffix == '.avif' and rel.parts[0] != 'arena': continue   # its table brings it
+        elif old and compact.read(path) == compact.read(old): continue
+        put(path,games/rel)
+        if old and old != games/rel: old.unlink()
+        count += 1
+    return count
+
+
+def clips(drops, games):
+    """Encode the generators' sounds. A clip replaces the one of its name."""
+    rows = [(d,*r.split('\t')[:2]) for d in drops if (d/'sounds.tsv').exists() for r in (d/'sounds.tsv').read_text().splitlines()]
+    def one(row):
+        drop, name, loop = row
+        return name, bytes(effects.encode(name,subprocess.check_output(['ffmpeg','-v','error','-i',drop/'sounds'/(name+'.wav'),'-map_metadata','-1','-ar','48000',
+            '-c:a','libopus','-b:a','128k' if loop != '-' else '64k','-threads','1','-f','opus','-'])))
+    bank = games/'effects.z'
+    kept = {r[0]:r[4] for r in sound.records(bank.read_bytes())} if bank.exists() else {}
+    with ThreadPoolExecutor(6) as pool: made = dict(pool.map(one,rows))
+    fresh = [k for k,v in made.items() if kept.get(k) != v]
+    if fresh:
+        part = bank.with_name('.new-effects')
+        part.write_bytes(b''.join((kept|made).values()))
+        part.replace(bank)
+    return len(fresh)
+
+
+def lossless(keep, sources):
+    """keep/<sha of the AVIF>.is names the PNG it was made from."""
+    listing = sources/'sources.json'
+    known = json.loads(listing.read_text()) if listing.exists() else {}
+    found = {f.stem:f.read_text() for f in keep.glob('*.is')}
+    sources.mkdir(exist_ok=True)
+    for name in set(found.values()):
+        if not (sources/f'{name}.png').exists(): (keep/f'{name}.png').replace(sources/f'{name}.png')
+    if any(known.get(k) != v for k,v in found.items()):
+        part = listing.with_name('.new-sources')
+        part.write_text(json.dumps(known|found))
+        part.replace(listing)
+
+
+def prune(games):
+    """Pictures named by content stay behind when the content changes."""
+    skies = {f.read_text().split()[2] for f in games.glob('sky/*.sky')}
+    arena = set((games/'arena/images.txt').read_text().split())
+    gone = [f for f in games.glob('sky/*.rgba*') if f.name.split('.')[0] not in skies]+[f for f in games.glob('arena/*.avif') if f.stem not in arena]
+    for f in gone: f.unlink()
+    return len(gone)
+
+
+def convert(data, work):
+    drops, baked, keep = generate(work)
+    games, server = data/'Games', data/'build/server/Games'
+    games.mkdir(parents=True,exist_ok=True)
+    bank = (games/'textures.bin').read_bytes() if (games/'textures.bin').exists() else b''
+    changed = {d.name:land(d/'files',games,bank) for d in drops if (d/'files').is_dir()}
+    changed['maps'] = land(baked/'Games',games,bank)
+    changed['server'] = land(baked/'server/Games',server)
+    changed['clips'] = clips(drops,games)
+    changed['removed'] = prune(games)
+    lossless(keep,data/'sources')
+    print('changed:',', '.join(f'{k} {n}' for k,n in changed.items() if n) or 'nothing',flush=True)
+
+
+def publish(work, dist, server, digest, size):
+    dist.mkdir(parents=True,exist_ok=True)
+    maps = work/'server/Games'
+    shutil.copytree(server,maps)
+    stamp.stamp(maps,work/'fun.upa')
+    for source, dest in ((work/'unpacked',dist/'unified'),(work/'server',dist/'server')):
+        if dest.exists(): dest.rename(work/f'old-{dest.name}')
+        source.rename(dest)
+    for name in ('upa','fun.upa'): (work/name).replace(dist/name)
+    if dist != ROOT/'dist': return
+    catalog = ROOT/'client/game_pack_catalog.blood'
+    text = catalog.read_text()
+    now = re.sub(r'\("fun\.upa", *\d+, *"[0-9a-f]{64}"\)',f'("fun.upa", {size}, "{digest}")',text)
+    if now != text: catalog.write_text(now); print('the client now asks for this pack: publish it under a new PACK_TAG with the next release')
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--characters',type=Path)
-    parser.add_argument('--optimized',type=Path)
-    parser.add_argument('--arms',type=Path,action='append',default=[],help='Additional Games tree, repeatable')
-    parser.add_argument('--hud',type=Path,action='append',default=[],help='Replacement N.rgba.lzma, repeatable')
-    parser.add_argument('--cs-effects',type=Path)
-    parser.add_argument('--visual',type=Path,help='Source-matched sky, geometry and motion overlay')
-    parser.add_argument('--full',action='store_true',help='Require all first-person rigs and extra audio')
-    parser.add_argument('--sources',type=Path,help='Pictures from before AVIF, with sources.json')
-    parser.add_argument('--stage-only',action='store_true')
-    args=parser.parse_args()
-    if args.optimized and not args.optimized.is_dir():
-        parser.error(f'Missing optimized texture directory: {args.optimized}')
-    dest = ROOT/'dist/unified'
-    maps = [line.split() for line in (ROOT/'games/maps.tsv').read_text().splitlines()]
-    with TemporaryDirectory(dir=ROOT/'dist') as tmp:
-        raw = args.characters or Path(tmp)/'source'
-        if not args.characters: characters.main(raw)
-        extra = Path(tmp)/'compact'
-        extras(raw/'Games',extra)
-        staged = Path(tmp)/'tree'
-        build(maps,ROOT/'dist/compact/Games',raw/'Games',extra,staged,args.optimized,args.arms)
-        for hud in args.hud:
-            if hud.name not in {f'{i}.rgba.lzma' for i in range(4)}:
-                raise ValueError(hud)
-            (staged/'Games/hud'/hud.name).write_bytes(hud.read_bytes())
-        if args.cs_effects:
-            with (staged/'Games/effects.z').open('ab') as bank:
-                bank.write(args.cs_effects.read_bytes())
-        if args.visual:
-            visual = Path(tmp)/'visual'
-            stage = runpy.run_path(str(ROOT/'scripts/archive/stage_visual.py'))['stage']
-            stage(staged,args.visual,visual,['sky','mesh','motion'])
-            staged = visual
-        handovers.generate(staged/'Games', Path.home()/'.cache/uplink-fun/inputs')
-        if not args.stage_only:
-            check(staged,args.full)
-            authored, staged = staged, Path(tmp)/'ship'
-            squeeze = [sys.executable,ROOT/'games/squeeze.py',authored/'Games',staged/'Games']
-            subprocess.run(squeeze+(['--sources',args.sources] if args.sources else []),check=True)
-            tool = Path(tmp)/'upa'
-            archive = Path(tmp)/'fun.upa'
-            subprocess.run([ROOT/'scripts/archive/pack.sh','--build',tool],check=True)
-            subprocess.run([ROOT/'scripts/archive/pack.sh',staged,archive],check=True)
-            extracted = Path(tmp)/'unpacked'
-            extracted.mkdir()
-            subprocess.run([tool,'--unpack',archive,extracted],check=True)
-            def inventory(tree):
-                return {p.relative_to(tree) for p in tree.rglob('*') if p.is_file()}
-            names = inventory(staged)
-            if inventory(extracted) != names or any(
-                    not filecmp.cmp(staged/p, extracted/p, shallow=False) for p in names):
-                raise ValueError('Native archive round trip failed')
-            digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-            size = archive.stat().st_size
-            catalog = Path(tmp)/'game_pack_catalog.blood'
-            catalog.write_text(
-                '/// Generated by games/packs.py. One verified archive for all of Fun.\nnamespace uplink\n\n'
-                'const PACK_TAG: str = "fun-v2"\n'
-                f'const PACK: (str,u64,str) = ("fun.upa", {size}, "{digest}")\n')
-        if dest.exists(): dest.rename(Path(tmp)/'previous')
-        staged.rename(dest)
-        if not args.stage_only:
-            tool.replace(ROOT/'dist/upa')
-            archive.replace(ROOT/'dist/fun.upa')
-            catalog.replace(ROOT/'client/game_pack_catalog.blood')
-            print('fun.upa',size,digest)
+    parser = argparse.ArgumentParser(description=__doc__,formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--as-is',action='store_true',help='pack the authored tree as it is, without running the generators')
+    parser.add_argument('--data',type=Path,default=DATA,help='working data')
+    parser.add_argument('--dist',type=Path,default=ROOT/'dist',help='where the finished pack goes')
+    parser.add_argument('--host',default='192.168.6.11',help='Linux machine that encodes the pictures, empty for this one')
+    args = parser.parse_args()
+    data, dist = args.data.resolve(), args.dist.resolve()
+    if shutil.disk_usage(data).free < 4<<30: raise SystemExit('less than 4 GB free')
+    server = data/'build/server/Games'
+    archive = ROOT/'scripts/archive'
+    with TemporaryDirectory(dir=data,prefix='work-') as tmp:
+        work = Path(tmp)
+        tools = ThreadPoolExecutor(2)
+        packer = tools.submit(subprocess.run,['cc','-w','-O2','-o',work/'pack',archive/'codec/upa.c','-lm'],check=True)
+        opener = tools.submit(subprocess.run,[archive/'tool.sh',work/'upa'],check=True)
+        if not args.as_is: convert(data,work/'made')
+        check.walls(data/'Games',server)
+        subprocess.run([sys.executable,HERE/'squeeze.py',data/'Games',work/'ship/Games','--sources',data/'sources','--kept',data/'cache',
+                        *(['--host',args.host] if args.host else [])],check=True)
+        packer.result(); opener.result()
+        subprocess.run([work/'pack',work/'ship',work/'fun.upa'],check=True)
+        (work/'unpacked').mkdir()
+        subprocess.run([work/'upa','--unpack',work/'fun.upa',work/'unpacked'],check=True)
+        check.check(work/'upa',work/'ship/Games',work/'unpacked/Games',server)
+        size = (work/'fun.upa').stat().st_size
+        digest = hashlib.sha256((work/'fun.upa').read_bytes()).hexdigest()
+        publish(work,dist,server,digest,size)
+    print(f'{dist/"fun.upa"} {size} bytes sha256 {digest}')
 
 
-if __name__=='__main__':
+if __name__ == '__main__':
     main()

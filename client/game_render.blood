@@ -46,7 +46,6 @@ pub shareable extern service Metal {
     @objc("contents") fn room(buffer: mac.Obj) -> std.ffi.MutPtr<u8>;
     @objc("bytes") fn bytes(d: mac.Obj) -> std.ffi.MutPtr<u8>;
     @objc("stringWithContentsOfFile:encoding:error:") fn text(c: mac.Obj, path: mac.Obj, encoding: u64, error: u64) -> Option<mac.Obj>;
-    fn decode(@ptr mut dst: [u8], room: std.ffi.CSize, src: std.ffi.MutPtr<u8>, n: std.ffi.CSize, scratch: u64, how: u32) -> std.ffi.CSize = "compression_decode_buffer";
     @objc_class("MTLDepthStencilDescriptor") fn depth_class() -> mac.Obj;
     @objc("setFrontFacingWinding:") fn winding(e: mac.Obj, way: u64);
     @objc("setDepthAttachmentPixelFormat:") fn depth_format(d: mac.Obj, format: u64);
@@ -61,15 +60,8 @@ pub shareable extern service Metal {
     @objc("height") fn height(t: mac.Obj) -> u64;
     @objc("blitCommandEncoder") fn blit(cmd: mac.Obj) -> Option<mac.Obj>;
     @objc("generateMipmapsForTexture:") fn mipmaps(e: mac.Obj, t: mac.Obj);
-    @objc("replaceRegion:mipmapLevel:withBytes:bytesPerRow:") fn upload(t: mac.Obj, move r: mac.Region, level: u64, bytes: std.ffi.MutPtr<u8>, row: u64);
-    fn source(data: mac.Obj, options: u64) -> Option<mac.Obj> = "CGImageSourceCreateWithData";
     @objc("dataWithContentsOfFile:options:error:") fn mapped(cls: mac.Obj, path: mac.Obj, options: u64, err: u64) -> Option<mac.Obj>;
     @objc("subdataWithRange:") fn slice_bytes(data: mac.Obj, move range: mac.Span) -> mac.Obj;
-    fn image(src: mac.Obj, index: u64, options: u64) -> Option<mac.Obj> = "CGImageSourceCreateImageAtIndex";
-    fn release(obj: mac.Obj) = "CFRelease";
-    fn wide(i: mac.Obj) -> std.ffi.CSize = "CGImageGetWidth";
-    fn tall(i: mac.Obj) -> std.ffi.CSize = "CGImageGetHeight";
-    fn paint(c: mac.Obj, move rect: mac.Rect, i: mac.Obj) = "CGContextDrawImage";
     fn sin(angle: f32) -> f32 = "sinf";
     fn cos(angle: f32) -> f32 = "cosf";
 }
@@ -159,12 +151,6 @@ pub fn close(move r: Renderer) needs { mac.Sys } {
 
 priv fn read_mesh(dir: str) -> Vec<u8> needs { mac.Sys, Metal } fails { wire.Bad } {
     if ahead_take("$dir/mesh.bin.lzma") is .Some(b) { return move b }
-    if Metal.data(Metal.data_class(), mac.text("$dir/mesh.bin")) is .Some(data) {
-        let n = mac.Sys.length(data)
-        let out = Vec.filled(n, 0u8)
-        if n > 0 { let _ = mac.Sys.copy_out(mut out, Metal.bytes(data), mac.size(n)) }
-        return move out
-    }
     let .Some(data) = Metal.data(Metal.data_class(), mac.text("$dir/mesh.bin.lzma")) else { fail wire.Bad { why: "missing mesh in $dir" } }
     uplink.decode_asset(data)?
 }
@@ -196,7 +182,8 @@ priv fn place(mut r: Renderer, dir: str, bytes: [u8], materials: [Material]) nee
         if id >= materials.len() { fail wire.Bad { why: "unknown material $id in $dir" } }
         let end = start + 96
         while end < bytes.len() && std.bytes.load_u32_le(bytes, end + 28).to_u64() == id { end += 96 }
-        if r.sky is .Some(_) && legacy_sky(bytes, start, end) { start = end; continue }
+        // The sky pass draws these.
+        if r.sky is .Some(_) && sky_face(bytes, start, end) { start = end; continue }
         r.batches.push(Batch { id, first: start / 32, count: (end - start) / 32, material: materials[id], ball: ball(bytes,start,end) })
         start = end
     }

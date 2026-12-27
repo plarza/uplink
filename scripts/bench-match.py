@@ -2,7 +2,7 @@
 """Two hidden clients, synthetic voice, offscreen Metal and an isolated Linux server.
 
 Requires ./build.sh server, packed assets and Docker with postgres:18 cached.
-Use --quiet for the original muted-effects protocol, --dist to test saved builds.
+Use --dist to test saved builds.
 CPU is percent of one core. Render totals span map open to exit, including the
 rendered part of warmup. Voice and CPU use the two 16.384 s report intervals.
 """
@@ -12,15 +12,15 @@ import os
 from pathlib import Path
 from fun_cache import seed
 import re
-import runpy
 import socket
 import subprocess as sp
 import tempfile
 import time
 
-bench = runpy.run_path(str(Path(__file__).with_name("bench-games.py")))
-NAMES = bench["NAMES"]
-WINDOW = bench["WINDOW"]
+NAMES = ("Alpha", "Beta")
+WINDOW = 16.384
+SOUND = re.compile(r"sound: mouth to ear (\d+) ms \(95%: (\d+) ms\) over (\d+) words, "
+                   r"(\d+) of (\d+) pieces not ready")
 RENDER = re.compile(r"render: (\d+) completed, (\d+) skipped, 640x742 at 120(?:\.0+)? Hz, "
                     r"(\d+) ms elapsed, (\d+) us GPU/frame")
 
@@ -28,6 +28,63 @@ RENDER = re.compile(r"render: (\d+) completed, (\d+) skipped, 640x742 at 120(?:\
 def docker(*args):
     return sp.check_output(["docker", *args], text=True, stderr=sp.STDOUT if args[0] == "logs" else None,
                            timeout=8).strip()
+
+
+def cpu(processes):
+    pids = ",".join(str(p.pid) for p in processes)
+    start = time.monotonic()
+    rows = sp.check_output(["ps", "-o", "pid=,time=", "-p", pids], text=True, timeout=2)
+    at = (start + time.monotonic()) / 2
+    times = {}
+    for row in rows.splitlines():
+        pid, value = row.split()
+        minutes, seconds = value.split(":")
+        times[int(pid)] = 60 * int(minutes) + float(seconds)
+    return at, [times[p.pid] for p in processes]
+
+
+def percentages(before, after):
+    start, previous = before
+    end, current = after
+    elapsed = end - start
+    if abs(elapsed - WINDOW) > .256 or len(previous) != len(current):
+        raise RuntimeError(f"Inconsistent CPU sampling window ({elapsed:.3f}s)")
+    if any(y <= x for x, y in zip(previous, current)):
+        raise RuntimeError(f"No measurable CPU activity {previous} -> {current}")
+    return [round(100 * (y - x) / elapsed, 2) for x, y in zip(previous, current)]
+
+
+def boundary(folder, clients, report, deadline):
+    # An audio report resets the word and underrun counters in the actual
+    # playout thread. Wait for BOTH clients to cross the same boundary.
+    while True:
+        logs = [(folder / name).read_text() for name in NAMES]
+        counts = [len(SOUND.findall(log)) for log in logs]
+        if counts == [report, report]:
+            return
+        if max(counts) > report or time.monotonic() >= deadline or any(
+                p.poll() is not None for p in clients):
+            raise RuntimeError(f"Missing audio boundary {report}, saw {counts}\n" +
+                               "\n".join(log[-1024:] for log in logs))
+        time.sleep(.016)
+
+
+def voice(log, reports):
+    sounds = list(SOUND.finditer(log))
+    speakers = re.findall(r"speaker \d+: waits \d+ ms, (\d+) of (\d+) pieces made up", log)
+    if (log.count("on, 2 people") != reports or len(sounds) != reports or
+            log.count("device: state 2, 0 units") != reports or len(speakers) != reports):
+        raise RuntimeError("Incomplete two-way synthetic call\n" + log[-2048:])
+    result = []
+    for i in range(1, reports, 2):
+        median, tail, words, missed, total = map(int, sounds[i].groups())
+        hidden, played = (int(x) - int(y) for x, y in zip(speakers[i], speakers[i - 1]))
+        # Once per second, allowing a partial word on either boundary.
+        if not (int(WINDOW) - 1 <= words <= int(WINDOW) + 1 and
+                0 < median <= tail < 500 and 0 <= missed < total and 0 <= hidden < played):
+            raise RuntimeError("Invalid voice activity\n" + log[-2048:])
+        result.append(f"{sounds[i][0]}, {hidden} of {played} speaker pieces made up")
+    return result
 
 
 def linux_cpu(cid, loaded):
@@ -74,26 +131,26 @@ def phase(tmp, cid, clients, loaded):
         end = time.monotonic() + WINDOW
         command(clients, 'state\n' + ('score\n' if loaded else '') + 'sounds')
         deadline = time.monotonic() + 4
-        bench["boundary"](tmp, clients, report, deadline)
-        local = bench["cpu"](clients)
+        boundary(tmp, clients, report, deadline)
+        local = cpu(clients)
         ids, guest = linux_cpu(cid, loaded)
         samples.append((ids, guest, local))
     (ids, guest, local), (end_ids, end_guest, end_local) = samples
     if ids != end_ids:
         raise RuntimeError("Server or worker restarted during measurement")
-    server, *worker = bench["percentages"](guest, end_guest)
-    usage = dict(zip(NAMES, bench["percentages"](local, end_local)))
+    server, *worker = percentages(guest, end_guest)
+    usage = dict(zip(NAMES, percentages(local, end_local)))
     print("voice + q3dm17" if loaded else "voice",
           dict(server=server, worker=worker[0] if worker else 0, **usage),
           f"% of one core, guest {end_guest[0]-guest[0]:.3f}s, clients {end_local[0]-local[0]:.3f}s",
           flush=True)
 
 
-def report(name, log, quiet):
-    baseline, match = bench["voice"](log, 4)
+def report(name, log):
+    baseline, match = voice(log, 4)
     print(name, re.findall(r"timing: .*", log)[1::2], flush=True)
     effects = list(map(int, re.findall(r"effects: (\d+)", log)))
-    if not quiet and (len(effects) != 4 or effects[1] or not effects[3]):
+    if (len(effects) != 4 or effects[1] or not effects[3]):
         raise RuntimeError(f"{name} missing isolated game mix activity {effects}")
     scores = re.findall(r"arena: 13 tick (\d+) players 2 input (\d+) kills \d+", log)
     if len(scores) != 2:
@@ -110,7 +167,7 @@ def report(name, log, quiet):
             abs(frames + skipped - elapsed * .120) > 4):
         raise RuntimeError(f"{name} incomplete frame accounting {draw[0]}")
     print(name, "voice", baseline)
-    print(name, "voice + q3dm17", match, "muted" if quiet else f"{effects[3]} game audio pieces")
+    print(name, "voice + q3dm17", match, f"{effects[3]} game audio pieces")
     print(name, f"{end_tick-tick} ticks, input sequence +{end_seq-seq}",
           draw[0], f"({1000 * frames / elapsed:.2f} fps)", flush=True)
     for line in re.findall(r'^pace: .*', log, re.M):
@@ -133,8 +190,8 @@ def repeated(tmp, cid, clients, pairs):
                 time.sleep(max(0, end-time.monotonic()))
             end = time.monotonic()+WINDOW
             command(clients, 'state\n'+('score\n' if loaded else '')+'sounds')
-            bench['boundary'](tmp, clients, index*2+edge+1, time.monotonic()+8)
-            local = bench['cpu'](clients)
+            boundary(tmp, clients, index*2+edge+1, time.monotonic()+8)
+            local = cpu(clients)
             ids, guest = linux_cpu(cid, loaded)
             readings.append((ids, guest, local))
         (ids, guest, local),(ids2,g2,l2) = readings
@@ -146,7 +203,7 @@ def repeated(tmp, cid, clients, pairs):
         row = dict(index=index, match=loaded, linux=usage(guest,g2), mac=usage(local,l2))
         for name in NAMES:
             log = (tmp/name).read_text()
-            spans = bench['SOUND'].findall(log)
+            spans = SOUND.findall(log)
             timing = re.findall(r'timing: p99 (\d+) ms, (\d+) callbacks late, longest gap (\d+), (\d+) missed',log)
             packets = re.findall(r'speaker \d+: waits \d+ ms, (\d+) of (\d+) pieces made up',log)
             effects = re.findall(r'effects: (\d+)',log)
@@ -168,7 +225,7 @@ def repeated(tmp, cid, clients, pairs):
             raise RuntimeError('client failed')
 
 
-def run(tmp, root, quiet, pairs=0):
+def run(tmp, root, pairs=0):
     app = root / "Uplink.app/Contents"
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.bind(("127.0.0.1", 0))
@@ -199,7 +256,7 @@ def run(tmp, root, quiet, pairs=0):
                        UPLINK_RES=str(app / "Resources"))
             with (tmp / name).open("w") as log:
                 clients.append(sp.Popen([app / "MacOS/Uplink"], env=env, stdin=sp.PIPE, stdout=log, stderr=sp.STDOUT))
-        command(clients, ("quiet\n" if quiet else "") + "connect " + invite[0])
+        command(clients, "connect " + invite[0])
         if pairs:
             return repeated(tmp, cid, clients, pairs)
         phase(tmp, cid, clients, False)
@@ -212,7 +269,7 @@ def run(tmp, root, quiet, pairs=0):
             if client.wait(timeout=8):
                 raise RuntimeError("Uplink exited unsuccessfully")
         for name in NAMES:
-            report(name, (tmp / name).read_text(), quiet)
+            report(name, (tmp / name).read_text())
     except Exception:
         for name in NAMES:
             if (tmp / name).exists():
@@ -233,8 +290,7 @@ def run(tmp, root, quiet, pairs=0):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dist", type=Path, default=Path(__file__).resolve().parents[1] / "dist")
-    parser.add_argument("--quiet", action="store_true", help="mute effects for legacy comparison")
     parser.add_argument('--pairs', type=int, choices=(4,8,16), default=0, help='counterbalanced repeated measurements, JSON lines')
     options = parser.parse_args()
     with tempfile.TemporaryDirectory() as d:
-        run(Path(d), options.dist.resolve(), options.quiet, options.pairs)
+        run(Path(d), options.dist.resolve(), options.pairs)

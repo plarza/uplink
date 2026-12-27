@@ -3,14 +3,7 @@
 set -eu
 cd "$(dirname "$0")"
 PATH="$HOME/.blood/bin:$PATH"
-# Offline asset preparation is separate from fast app-only rebuilds.
-if [ "${1:-}" = assets ]; then
-    uv run --with numpy==2.5.5 --with pillow==13.0.0 --with embreex==4.4.0.post1 python games/pack.py --all
-    set -- compact
-fi
-if [ "${1:-}" = compact ]; then
-    exec uv run --with numpy==2.5.5 --with pillow==13.0.0 python games/compact.py
-fi
+# The game pack, from the originals in ~/Downloads/games. See scripts/archive/README.md.
 if [ "${1:-}" = packs ]; then
     shift
     exec uv run --with numpy==2.5.5 --with pillow==13.0.0 --with embreex==4.4.0.post1 python games/packs.py "$@"

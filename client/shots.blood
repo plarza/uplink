@@ -26,7 +26,7 @@ pub fn scene() -> App {
 }
 
 /// Draws one frame of `name` and saves its raw pixels.
-pub fn shoot(name: str, path: str, w: f32, h: f32) needs { gamerender.Metal, mac.Sys, mac.Kit, photo.Img, std.sys.Fs, std.sys.Stdio } fails { wire.Bad } {
+pub fn shoot(name: str, path: str, w: f32, h: f32) needs { gamerender.Metal, mac.Sys, mac.Kit, photo.Img, std.sys.Fs } fails { wire.Bad } {
     let gpu = gfx.Gpu.open()?
     defer gpu.close_preview()
     let icons = std.sys.Fs.read("client/res/art.z") catch { _ => fail wire.Bad { why: "run from the project's folder" } }

@@ -334,7 +334,6 @@ def build(out):
     etair.build(out)
     import etactors  # numpy is only needed for the soldiers
     etactors.build(out)
-    (out / "drop.txt").write_text("actors/2/player*\n")
 
 
 if __name__ == "__main__":

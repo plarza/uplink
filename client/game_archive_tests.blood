@@ -8,42 +8,6 @@ test "archive restricts every component" {
     assert archive_name("actors/2/mesh.bin.lzma")
 }
 
-priv fn archive_sample() -> Vec<u8> {
-    let b = std.bytes.Bytes.new()
-    b.push_str("UPA1")
-    b.push_u32_le(16)
-    b.push_u64_le(std.hash.xxh64("abcdabcdabcdabcd",0))
-    b.push_byte(4)
-    b.push_str("abcd")
-    b.push_byte(132)
-    b.push_u16_le(4)
-    std.bytes.Bytes.into_vec(move b)
-}
-
-test "archive overlapping copy, truncations, single byte damage and trailing junk" {
-    let b = archive_sample()
-    assert archive_decode(b).is_some()
-    for i in 0..b.len() {
-        assert archive_decode(b.view_of()[0..i]).is_none()
-        let damaged = b.clone()
-        damaged[i] = damaged[i] ^ 1
-        assert archive_decode(damaged).is_none()
-    }
-    b.push(1)
-    assert archive_decode(b).is_none()
-}
-
-test "archive rejects invalid distances and expansion past declared length" {
-    for d in [0u8,5u8,255u8] {
-        let b = archive_sample()
-        b[22] = d
-        assert archive_decode(b).is_none()
-    }
-    let b = archive_sample()
-    b[21] = 255
-    assert archive_decode(b).is_none()
-}
-
 // UPA3 from scripts/archive/codec/upa.c: two texts sharing a history, one picture twice, the bank.
 priv fn solid_sample() -> Vec<u8> {
     [85,80,65,51,7,1,0,0,6,1,0,0,94,0,0,0,95,0,0,0,2,0,0,0,
@@ -97,5 +61,30 @@ test "archive runs shared by stored files come back, and damage never yields oth
             damaged[i] = damaged[i] ^ flip
             if archive_decode(damaged) is .Some(other) { assert other.view_of() == whole.view_of() }
         }
+    }
+}
+
+test "a resource without its tag is refused" {
+    assert resource([85,84,82,49,7,8]) == .Some([7u8,8])
+    // XZ, a bare row table, only the tag, nothing.
+    let wrong: Vec<Vec<u8>> = [[253,55,122,88,90,0,0,4],[85,80,75,49,4,0,0,0],[85,84,82,49],[]]
+    for file in wrong { assert resource(file).is_none() }
+}
+
+test "a row table gives back repeated rows and steps backwards" {
+    // Two rows of six bytes stored by column, in order 0, 1, 0.
+    let file: Vec<u8> = [85,84,82,49,85,80,75,49,6,0,0,0,2,0,0,0,1,0,0,0,
+        1,7,2,8,3,9,4,10,5,11,6,12, 0,1,255,0,0,255,0,0,255,0,0,255]
+    assert resource(file) == .Some([1u8,2,3,4,5,6,7,8,9,10,11,12,1,2,3,4,5,6])
+    for n in 8..file.len() { assert resource(file.view_of()[0..n]).is_none() }
+}
+
+test "row tables reject unknown widths, layouts and row numbers" {
+    let wrong: Vec<Vec<u8>> = [[],[4,0,0,0,1,0,0,0,1,0,0,0,0,0,0,0],[6,0,0,0,1,0,0,0,2,0,0,0,1,2,3,4,5,6,0,0,0,0],
+        [6,0,0,0,1,0,0,0,0,0,0,0,1,2,3,4,5,6,1,0,0,0],[6,0,0,0,255,255,255,255,0,0,0,0,1,2,3,4,5,6,0,0,0,0]]
+    for rest in wrong {
+        let file: Vec<u8> = [85,84,82,49,85,80,75,49]
+        for b in rest { file.push(b) }
+        assert resource(file).is_none()
     }
 }

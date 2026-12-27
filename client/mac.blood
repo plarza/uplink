@@ -71,20 +71,16 @@ pub shareable extern service Sys {
     @objc_class("NSMutableArray") fn c_array() -> Obj;
     @objc_class("NSBundle") fn c_bundle() -> Obj;
     @objc_class("NSLocale") fn c_locale() -> Obj;
-    @objc_class("NSProcessInfo") fn c_process() -> Obj;
     @objc_class("NSURL") fn c_url() -> Obj;
     @objc("new") fn new(c: Obj) -> Obj;
     @objc("alloc") fn alloc(c: Obj) -> Obj;
-    @objc("init") fn init(o: Obj) -> Obj;
     @objc("stringWithUTF8String:") fn string(c: Obj, s: std.ffi.CStr) -> Option<Obj>;
     @objc("UTF8String") fn utf8(s: Obj) -> Option<std.ffi.CStr>;
     @objc("length") fn length(s: Obj) -> u64;
-    @objc("description") fn describe(o: Obj) -> Obj;
     @objc("localizedDescription") fn error_text(o: Obj) -> Obj;
     @objc("isKindOfClass:") fn is_a(o: Obj, c: Obj) -> bool;
     @objc("string") fn plain(o: Obj) -> Obj;
     @objc("numberWithInteger:") fn int(c: Obj, n: i64) -> Obj;
-    @objc("numberWithDouble:") fn real(c: Obj, n: f64) -> Obj;
     @objc("numberWithBool:") fn truth(c: Obj, n: bool) -> Obj;
     @objc("integerValue") fn to_int(n: Obj) -> i64;
     @objc("setObject:forKey:") fn put(d: Obj, v: Obj, k: Obj);
@@ -94,14 +90,9 @@ pub shareable extern service Sys {
     @objc("objectAtIndex:") fn at(a: Obj, i: u64) -> Obj;
     @objc("mainBundle") fn bundle(c: Obj) -> Obj;
     @objc("resourcePath") fn resources(b: Obj) -> Option<Obj>;
-    @objc("bundleIdentifier") fn bundle_id(b: Obj) -> Option<Obj>;
     @objc("currentLocale") fn locale(c: Obj) -> Obj;
     @objc("countryCode") fn country(l: Obj) -> Option<Obj>;
-    @objc("processInfo") fn process(c: Obj) -> Obj;
-    @objc("operatingSystemVersionString") fn os_version(p: Obj) -> Obj;
-    @objc("beginActivityWithOptions:reason:") fn stay_awake(p: Obj, options: u64, why: Obj) -> Obj;
     @objc("URLWithString:") fn url(c: Obj, s: Obj) -> Option<Obj>;
-    @objc("fileURLWithPath:") fn file_url(c: Obj, s: Obj) -> Obj;
     @objc("absoluteString") fn url_text(u: Obj) -> Obj;
     @objc("path") fn url_path(u: Obj) -> Option<Obj>;
 
@@ -111,7 +102,6 @@ pub shareable extern service Sys {
     @objc_class("MTLRenderPassDescriptor") fn c_pass() -> Obj;
     @objc_class("MTLTextureDescriptor") fn c_texture() -> Obj;
     @objc_class("CAMetalLayer") fn c_layer() -> Obj;
-    @objc_class("CATransaction") fn c_transaction() -> Obj;
     @objc("newCommandQueue") fn queue(d: Obj) -> Option<Obj>;
     @objc("newLibraryWithSource:options:error:") fn library(d: Obj, src: Obj, options: Option<Obj>, mut err: Out) -> Option<Obj>;
     @objc("newFunctionWithName:") fn function(l: Obj, name: Obj) -> Option<Obj>;
@@ -146,7 +136,6 @@ pub shareable extern service Sys {
     @objc("commit") fn commit(c: Obj);
     @objc("waitUntilCompleted") fn wait_done(c: Obj);
     @objc("waitUntilScheduled") fn wait_scheduled(c: Obj);
-    @objc("present") fn present_now(d: Obj);
     @objc("newBufferWithBytes:length:options:") fn buffer(d: Obj, @ptr b: [u8], n: u64, options: u64) -> Option<Obj>;
     @objc("texture2DDescriptorWithPixelFormat:width:height:mipmapped:") fn describe_texture(c: Obj, format: u64, w: u64, h: u64, mips: bool) -> Obj;
     @objc("setUsage:") fn set_usage(d: Obj, u: u64);
@@ -160,10 +149,7 @@ pub shareable extern service Sys {
     @objc("setOpaque:") fn set_opaque(l: Obj, on: bool);
     @objc("setDrawableSize:") fn set_drawable(l: Obj, move s: Pair);
     @objc("setContentsScale:") fn set_scale(l: Obj, s: f64);
-    @objc("setPresentsWithTransaction:") fn set_in_step(l: Obj, on: bool);
     @objc("setDisplaySyncEnabled:") fn set_sync(l: Obj, on: bool);
-    @objc("setMaximumDrawableCount:") fn set_drawables(l: Obj, n: u64);
-    @objc("setAllowsNextDrawableTimeout:") fn set_patient(l: Obj, on: bool);
     @objc("setContentsGravity:") fn set_gravity(l: Obj, g: Obj);
     @objc("setColorspace:") fn set_space(l: Obj, s: Obj);
     @objc("nextDrawable") fn next_drawable(l: Obj) -> Option<Obj>;
@@ -201,14 +187,6 @@ pub fn text(s: str) -> Obj needs { Sys } {
 pub fn read_text(o: Obj) -> str needs { Sys } { match Sys.utf8(o) { .Some(c) => c.to_str() ?? "", .None => "" } }
 pub fn size(n: u64) -> std.ffi.CSize { std.ffi.CSize.from_u64(n) }
 
-/// Runs `f` and lets go of everything macOS lent out while it ran.
-@inline
-pub fn pooled<R>(f: () -> R from { f }) -> R needs { Sys } {
-    let pool = Sys.pool_push()
-    defer Sys.pool_pop(pool)
-    f()
-}
-
 // ---- Windows, menus and input ----
 
 pub shareable extern service Kit {
@@ -224,21 +202,16 @@ pub shareable extern service Kit {
     @objc_class("NSOpenPanel") fn c_open() -> Obj;
     @objc_class("NSSavePanel") fn c_save() -> Obj;
     @objc_class("NSTrackingArea") fn c_tracking() -> Obj;
-    @objc_class("NSScreen") fn c_screen() -> Obj;
-    @objc_class("NSImage") fn c_image() -> Obj;
     @objc_class("NSBitmapImageRep") fn c_bitmap() -> Obj;
-    @objc_class("NSUserNotificationCenter") fn c_notices() -> Option<Obj>;
 
     @objc("sharedApplication") fn app(c: Obj) -> Obj;
     @objc("setActivationPolicy:") fn set_policy(a: Obj, p: i64) -> bool;
     @objc("setDelegate:") fn set_delegate(a: Obj, d: Obj);
     @objc("run") fn run(a: Obj);
     @objc("terminate:") fn terminate(a: Obj, from: Option<Obj>);
-    @objc("replyToApplicationShouldTerminate:") fn may_quit(a: Obj, yes: bool);
     @objc("activateIgnoringOtherApps:") fn activate(a: Obj, on: bool);
     @objc("setMainMenu:") fn set_main_menu(a: Obj, m: Obj);
     @objc("setWindowsMenu:") fn set_windows_menu(a: Obj, m: Obj);
-    @objc("setServicesMenu:") fn set_services_menu(a: Obj, m: Obj);
     @objc("dockTile") fn dock(a: Obj) -> Obj;
     @objc("setBadgeLabel:") fn set_badge(d: Obj, s: Obj);
     @objc("requestUserAttention:") fn attention(a: Obj, kind: u64) -> i64;
@@ -250,48 +223,32 @@ pub shareable extern service Kit {
     @objc("setTitlebarSeparatorStyle:") fn set_separator(w: Obj, s: i64);
     @objc("setToolbar:") fn set_toolbar(w: Obj, t: Obj);
     @objc("setToolbarStyle:") fn set_toolbar_style(w: Obj, s: i64);
-    @objc("setShowsBaselineSeparator:") fn set_baseline(t: Obj, on: bool);
     @objc("initWithIdentifier:") fn init_named(t: Obj, name: Obj) -> Obj;
     @objc("setReleasedWhenClosed:") fn set_disposable(w: Obj, on: bool);
     @objc("setContentView:") fn set_content(w: Obj, v: Obj);
     @objc("contentView") fn content(w: Obj) -> Obj;
     @objc("setMinSize:") fn set_least(w: Obj, move s: Pair);
-    @objc("setAppearance:") fn set_look(w: Obj, a: Option<Obj>);
     @objc("setAcceptsMouseMovedEvents:") fn set_moves(w: Obj, on: bool);
-    @objc("setMovableByWindowBackground:") fn set_loose(w: Obj, on: bool);
     @objc("setTabbingMode:") fn set_tabbing(w: Obj, m: i64);
-    @objc("setCollectionBehavior:") fn set_spaces(w: Obj, b: u64);
     @objc("setFrameAutosaveName:") fn remember(w: Obj, name: Obj) -> bool;
-    @objc("setBackgroundColor:") fn set_background(w: Obj, c: Obj);
-    @objc("setSharingType:") fn set_sharing(w: Obj, t: u64);
     @objc("center") fn center(w: Obj);
     @objc("makeKeyAndOrderFront:") fn front(w: Obj, from: Option<Obj>);
     @objc("orderFront:") fn show(w: Obj, from: Option<Obj>);
     @objc("makeFirstResponder:") fn respond(w: Obj, v: Obj) -> bool;
     @objc("close") fn close(w: Obj);
-    @objc("isVisible") fn visible(w: Obj) -> bool;
     @objc("isKeyWindow") fn is_key(w: Obj) -> bool;
-    @objc("miniaturize:") fn shrink(w: Obj, from: Option<Obj>);
-    @objc("toggleFullScreen:") fn full(w: Obj, from: Option<Obj>);
     @objc("performWindowDragWithEvent:") fn drag(w: Obj, e: Obj);
     @objc("windowNumber") fn number(w: Obj) -> i64;
     @objc("backingScaleFactor") fn scale(w: Obj) -> f64;
     @objc("frame") fn frame(w: Obj) -> Rect;
-    @objc("setFrame:display:") fn set_frame(w: Obj, move r: Rect, now: bool);
     @objc("convertRectToScreen:") fn to_screen(w: Obj, move r: Rect) -> Rect;
-    @objc("addChildWindow:ordered:") fn adopt(w: Obj, child: Obj, order: i64);
 
     @objc("initWithFrame:") fn init_view(v: Obj, move r: Rect) -> Obj;
     @objc("setWantsLayer:") fn set_wants_layer(v: Obj, on: bool);
     @objc("setLayer:") fn set_layer(v: Obj, l: Obj);
-    @objc("layer") fn layer(v: Obj) -> Option<Obj>;
-    @objc("setLayerContentsRedrawPolicy:") fn set_redraw(v: Obj, p: i64);
     @objc("window") fn window(v: Obj) -> Option<Obj>;
     @objc("bounds") fn bounds(v: Obj) -> Rect;
     @objc("interpretKeyEvents:") fn interpret(v: Obj, events: Obj);
-    @objc("inputContext") fn input_context(v: Obj) -> Option<Obj>;
-    @objc("handleEvent:") fn handle(c: Obj, e: Obj) -> bool;
-    @objc("discardMarkedText") fn discard_mark(c: Obj);
     @objc("initWithRect:options:owner:userInfo:") fn init_tracking(t: Obj, move r: Rect, options: u64, owner: Obj, info: Option<Obj>) -> Obj;
     @objc("addTrackingArea:") fn add_tracking(v: Obj, t: Obj);
     @objc("registerForDraggedTypes:") fn accept(v: Obj, types: Obj);
@@ -310,7 +267,6 @@ pub shareable extern service Kit {
     @objc("initWithTitle:") fn init_menu(m: Obj, s: Obj) -> Obj;
     @objc("setAutoenablesItems:") fn set_auto(m: Obj, on: bool);
     @objc("addItem:") fn add_item(m: Obj, i: Obj);
-    @objc("removeAllItems") fn empty(m: Obj);
     @objc("separatorItem") fn separator(c: Obj) -> Obj;
     @objc("initWithTitle:action:keyEquivalent:") fn init_item(i: Obj, title: Obj, action: Option<Obj>, key: Obj) -> Obj;
     @objc("setKeyEquivalentModifierMask:") fn set_key_mods(i: Obj, m: u64);
@@ -338,12 +294,9 @@ pub shareable extern service Kit {
     @objc("openPanel") fn open_panel(c: Obj) -> Obj;
     @objc("savePanel") fn save_panel(c: Obj) -> Obj;
     @objc("setNameFieldStringValue:") fn set_name(p: Obj, s: Obj);
-    @objc("setAllowsMultipleSelection:") fn set_many(p: Obj, on: bool);
     @objc("runModal") fn ask(p: Obj) -> i64;
     @objc("URL") fn chosen(p: Obj) -> Option<Obj>;
 
-    @objc("initWithContentsOfFile:") fn load_image(i: Obj, path: Obj) -> Option<Obj>;
-    @objc("initWithData:") fn image_from(i: Obj, d: Obj) -> Option<Obj>;
 
 }
 
@@ -355,7 +308,6 @@ pub shareable extern service Low {
     fn wait(s: Obj, until: u64) -> i64 = "dispatch_semaphore_wait";
     fn soon(base: u64, ns: i64) -> u64 = "dispatch_time";
     fn queue(name: std.ffi.CStr, attr: u64) -> Obj = "dispatch_queue_create";
-    fn on_main() -> i32 = "pthread_main_np";
     fn tap(place: u32, where: u32, options: u32, mask: u64, f: std.ffi.CFn<fn(u64, u32, Obj, u64) -> Obj>, ctx: u64) -> Option<Obj> = "CGEventTapCreate";
     fn tap_on(port: Obj, on: bool) = "CGEventTapEnable";
     fn port_source(alloc: u64, port: Obj, order: i64) -> Obj = "CFMachPortCreateRunLoopSource";
@@ -385,7 +337,6 @@ pub shareable extern service Play {
     @objc("setPreferredFrameRateRange:") fn rates(link: Obj, move range: FrameRates);
     @objc("addSubview:") fn attach(v: Obj, child: Obj);
     @objc("removeFromSuperview") fn detach(v: Obj);
-    @objc("setHidden:") fn conceal(v: Obj, hidden: bool);
     @objc("setFrame:") fn place(v: Obj, move r: Rect);
     @objc("CGEvent") fn cg(e: Obj) -> Option<Obj>;
     @objc("deltaX") fn dx(e: Obj) -> f64;

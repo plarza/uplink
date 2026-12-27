@@ -3,11 +3,11 @@ namespace gamerender
 test "q3 HUD hides gauntlet ammo and centers the owned weapon strip" {
     let b = std.bytes.Bytes.with_capacity(4096)
     let p = wire.GamePlayer { health: 25, weapon: 1, owned: 6 }
-    q3_hud(mut b,1024.0,480.0,p,0,false)
+    q3_fields(mut b,1024.0,480.0,p,0,false,0)
     assert b.len() == 3*32
     b.clear()
     p.weapon = 5; p.owned |= 32|(128u64<<26); p.ammo = 8; p.flags = 8
-    q3_hud(mut b,1024.0,480.0,p,0,false)
+    q3_fields(mut b,1024.0,480.0,p,0,false,0)
     assert b.len() == 10*32
     assert b.byte(16) == 8 && b.byte(48) == 21 && b.byte(9*32+16) == 48
 }
@@ -62,11 +62,11 @@ test "q3 crosshair includes useful armor and strip expires after switch" {
     p.armor = 100
     assert q3_color(p) == 0xffff34
     let b = std.bytes.Bytes.with_capacity(4096)
-    q3_hud(mut b,1024.0,512.0,p,0,true)
+    q3_fields(mut b,1024.0,512.0,p,0,true,0)
     let n = b.len()
     p.owned |= (128u64<<26)|(1u64<<11)
     b.clear()
-    q3_hud(mut b,1024.0,512.0,p,0,true)
+    q3_fields(mut b,1024.0,512.0,p,0,true,0)
     assert b.len() == n+11*32 && b.len() < 4096
 }
 
@@ -96,7 +96,7 @@ test "q3 hand lowers the old gun, raises the new one and restarts recoil per sho
 test "q3 HUD stacks shortest countdown first and shows zero in final second" {
     let b = std.bytes.Bytes.with_capacity(4096)
     let p = wire.GamePlayer { health: 8, weapon: 1, flags: 24, owned: (8u64<<34)|(1u64<<39) }
-    q3_hud(mut b,640.0,480.0,p,64,false)
+    q3_fields(mut b,640.0,480.0,p,64,false,0)
     assert b.len() == 6*32
     assert b.byte(2*32+16) == 0 && b.byte(3*32+16) == 49
     assert b.byte(4*32+16) == 7 && b.byte(5*32+16) == 48
@@ -105,11 +105,11 @@ test "q3 HUD stacks shortest countdown first and shows zero in final second" {
 test "q3 holdable HUD uses independent teleporter and medkit icons" {
     let b = std.bytes.Bytes.with_capacity(4096)
     let p = wire.GamePlayer { health: 125, owned: 7, weapon: 1 }
-    q3_hud(mut b,640.0,480.0,p,0,true)
+    q3_fields(mut b,640.0,480.0,p,0,true,0)
     assert b.byte(16) == 54
     b.clear()
     p.owned = 6; p.flags = 16384
-    q3_hud(mut b,640.0,480.0,p,0,true)
+    q3_fields(mut b,640.0,480.0,p,0,true,0)
     assert b.byte(16) == 55
 }
 

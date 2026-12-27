@@ -3,7 +3,7 @@ image that shares one set of tables, sound becomes Opus, unread files are left o
 
 squeeze.py GAMES OUT [--sources DIR...]   authored tree, new folder, pre-AVIF PNGs named by AVIF sha256
 """
-import argparse, hashlib, io, json, lzma, math, os, re, shutil, struct, subprocess, sys, tempfile
+import argparse, hashlib, io, json, lzma, math, os, re, shutil, struct, subprocess, tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import numpy as np
@@ -43,7 +43,6 @@ def density(games):
     """Smallest texels per world unit at which each picture covers a good share of its area."""
     found = {}
     for table in games.glob('[0-9]*/materials.tsv'):
-        size = {}
         rows = [name(table,r.split('\t')[0]) for r in table.read_text().splitlines()]
         v = np.frombuffer(restore(lzma.decompress((table.parent/'mesh.bin.lzma').read_bytes())),'<f4').reshape(-1,8)
         ids = v[:,7].view('<u4')[::3]

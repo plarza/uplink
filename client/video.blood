@@ -26,7 +26,6 @@ pub enum Order {
     Quit
 }
 pub enum News {
-    Picked
     Started { kind: wire.Shown, w: u32, h: u32, fps: u32 }
     Stopped { kind: wire.Shown, why: str }
     /// A picture to show. The receiver lets go of it.
@@ -253,7 +252,6 @@ priv fn scout() -> mac.Obj needs { mac.Sys, Cap } {
 pub fn choose(o: Options) needs { mac.Sys, mac.Low, Cap } {
     if o.kind == .Camera { open_camera(); return }
     keep(OPTIONS, o.fps.to_u64() | o.height.to_u64() << 16 | (if o.sound { 1u64 << 32 } else { 0 }))
-    let first = global(SCOUT) == 0
     let s = scout()
     let p = Cap.picker(Cap.c_picker())
     if global(c"uplink picker") == 0 { Cap.observe(p, s); keep(c"uplink picker", 1) }

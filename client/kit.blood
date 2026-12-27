@@ -22,10 +22,8 @@ pub const BACK: u16 = 51
 pub const ESCAPE: u16 = 53
 pub const ENTER: u16 = 76
 pub const HOME: u16 = 115
-pub const PAGE_UP: u16 = 116
 pub const DEL: u16 = 117
 pub const END: u16 = 119
-pub const PAGE_DOWN: u16 = 121
 pub const LEFT: u16 = 123
 pub const RIGHT: u16 = 124
 pub const DOWN: u16 = 125
@@ -137,8 +135,6 @@ pub fn Kit.begin(mut k: Kit, w: f32, h: f32, scale: f32, now: u64) {
         for key in k.m.input.keys { if key.code == TAB && !key.mods.main() { k.m.grip = 0 } }
     }
 }
-/// When this window was looked at before.
-pub fn Kit.before(k: Kit) -> u64 { k.last }
 pub fn Kit.wake(mut k: Kit, at: u64) { if k.again == 0 || at < k.again { k.again = at } }
 pub fn Kit.over(k: Kit, b: gfx.Box) -> bool { !k.blocked && b.has(k.m.input.x, k.m.input.y) && k.c.clipped().has(k.m.input.x, k.m.input.y) }
 pub fn Kit.pressed(mut k: Kit, b: gfx.Box) -> bool { k.over(b) && k.m.input.press }
@@ -185,15 +181,6 @@ pub fn Kit.tip(mut k: Kit, id: u64, b: gfx.Box, text: str) {
 
 /// A sunken white area with the double edge the reference window has.
 pub fn Kit.well(mut k: Kit, b: gfx.Box) { k.c.panel(b, WHITE, WHITE, 0.0, LINE, 1.0) }
-
-pub fn Kit.group(mut k: Kit, b: gfx.Box, title: str) needs { mac.Sys } {
-    k.c.frame(gfx.box(b.x, b.y + 8.0, b.w, b.h - 8.0), gfx.ink(0xd5dfe5), 4.0)
-    if !title.is_empty() {
-        let w = k.l.width(title, BASE)
-        k.c.fill(gfx.box(b.x + 8.0, b.y, w + 8.0, 16.0), k.page)
-        let _ = k.mid(title, b.x + 12.0, b.y + 8.0, BASE, gfx.ink(0x003399))
-    }
-}
 
 /// The face of a push button.
 pub fn Kit.plate(mut k: Kit, id: u64, b: gfx.Box, hot: bool, down: bool, on: bool, chief: bool) {
@@ -381,7 +368,6 @@ fn Kit.field_box(mut k: Kit, i: u64, b: gfx.Box, focused: bool) {
     let g = k.glow(sub_id(i, 5), focused, 140.0)
     let h = k.glow(sub_id(i, 6), k.over(b), 140.0)
     let top = gfx.ink(0xabadb3).mix(gfx.ink(0x5794bf), std.f32.max(h * 0.6, 0.0)).mix(gfx.ink(0x0957bc), g)
-    let low = gfx.ink(0xe3e9ef).mix(gfx.ink(0xa0d4f7), g)
     // The edge is dark above and light below, as if the light came from there.
     k.c.panel(b, top, gfx.ink(0xdbdfe6).mix(gfx.ink(0xa0d4f7), g), 2.0, gfx.NONE, 0.0)
     k.c.panel(b.shrink(1.0), WHITE, WHITE, 1.0, gfx.NONE, 0.0)
@@ -723,7 +709,6 @@ pub fn Kit.finish(mut k: Kit) needs { mac.Sys } {
             let h = lines.len().to_f32() * 17.0 + 7.0
             let x = std.f32.max(std.f32.min(k.m.input.x + 10.0, k.c.w - w - 18.0), 2.0)
             let y = if k.m.input.y + 22.0 + h > k.c.h { k.m.input.y - h - 6.0 } else { k.m.input.y + 22.0 }
-            let g = k.glow(sub_id(t.0, t.1), true, 120.0)
             k.c.shadow(gfx.box(x + 1.0, y + 2.0, w + 14.0, h), gfx.Ink { r: 0.0, g: 0.0, b: 0.0, a: 0.4 }, 3.0, 3.0)
             k.c.panel(gfx.box(x, y, w + 14.0, h), WHITE, gfx.ink(0xe4e5f0), 3.0, gfx.ink(0x767676), 1.0)
             for n in 0..lines.len() { let _ = k.mid(lines[n], x + 7.0, y + 12.0 + n.to_f32() * 17.0, SMALL, gfx.ink(0x575757)) }

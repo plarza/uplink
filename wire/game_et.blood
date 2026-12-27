@@ -70,16 +70,6 @@ pub fn et_owns(p: GamePlayer, w: u8) -> bool {
     if w == 26 { p.role == 3 && p.health > 0 } else if w == 28 { p.role == 5 && p.health > 0 } else { w != 0 && w < 25 && p.owned&(1u64<<w.to_u64()) != 0 }
 }
 
-/// Cost in eighths of one full class bar. Shared by the HUD and server.
-pub fn et_cost(w: u8) -> u64 {
-    match w {
-        5 | 17 | 19 | 20 | 23 | 28 => 8,
-        8 | 18 | 24 => 4,
-        21 | 22 => 2,
-        _ => 0,
-    }
-}
-
 pub fn et_buttons(w: u8, buttons: u16, stamina: u16) -> u16 {
     // Behind a mortar one kneels.
     if et_braced(w,buttons) { return (buttons & 0xfde0) | (if w == 8 { 32u16 } else { 0u16 }) }

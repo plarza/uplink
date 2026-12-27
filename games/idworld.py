@@ -770,7 +770,6 @@ def game_models(files, name, entities, lumps):
 
 def cables(entities, lumps):
     """misc_beam: a line from one mover to another, as a square rod two units across."""
-    from idactors import axis
     named = {e["targetname"]: e for e in entities if "targetname" in e}
     sample = grid_light(lumps, entities[0], True)
     for e in entities:

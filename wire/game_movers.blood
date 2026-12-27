@@ -434,7 +434,7 @@ fn Mover.clip(m: Mover, s: Shapes, p: Axis3, delta: Axis3, radius: f32, height: 
             }
             if enter >= leave { continue }
             if enter < 0.0 { hit.inside = true; continue }
-            if enter < hit.f { hit.brush_exit = leave; hit.f = enter; hit.n = normal; hit.leaf = std.u64.MAX }
+            if enter < hit.f { hit.f = enter; hit.n = normal; hit.leaf = std.u64.MAX }
         }
         return
     }
@@ -455,7 +455,6 @@ fn Mover.clip(m: Mover, s: Shapes, p: Axis3, delta: Axis3, radius: f32, height: 
         if start >= stop || stop <= 0.0 { return }
     }
     if start < 0.0 { hit.inside = true; return }
-    hit.brush_exit = if stop < hit.f { stop } else { 1.0 }
     hit.f = start; hit.n = normal; hit.leaf = std.u64.MAX
 }
 

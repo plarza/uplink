@@ -44,3 +44,17 @@ fn packed_texture(device: mac.Obj, tables: Option<utx.Tables>, bytes: [u8]) -> O
     }
     .None
 }
+
+/// A file one folder below Games of exactly this many bytes. A .rgba is stored as a UTX picture.
+pub fn atlas_bytes(path: str, size: u64) -> Option<Vec<u8>> needs { mac.Sys, gamerender.Metal } {
+    if path.ends_with(".rgba") {
+        if gamerender.ahead_take(path) is .Some(b) { if b.len() == size { return .Some(move b) } }
+        let .Some(img) = packed_image(path) else { return .None }
+        return if img.pixels.len() == size { .Some(img.pixels.clone()) } else { .None }
+    }
+    let .Some(file) = gamerender.Metal.data(gamerender.Metal.data_class(),mac.text(path)) else { return .None }
+    if mac.Sys.length(file) != size { return .None }
+    let data = Vec.filled(size,0u8)
+    let _ = mac.Sys.copy_out(mut data,gamerender.Metal.bytes(file),mac.size(size))
+    .Some(move data)
+}

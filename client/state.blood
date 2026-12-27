@@ -68,18 +68,10 @@ pub fn Settings.new(nick: str, secret: str) -> Settings {
 pub fn Settings.is_muted(s: Settings, uid: str) -> bool { for l in s.loud { if l.uid == uid { return l.muted } }; false }
 pub fn Settings.db_of(s: Settings, uid: str) -> f32 { for l in s.loud { if l.uid == uid { return l.db } }; 0.0 }
 
-// The settings of the first version, for who one was and where one went.
-@derive(std.Json) priv struct OldIdentity { secret: str, nick: str }
-@derive(std.Json) priv struct OldMark { label: str, address: str, lan: str, key: str }
-@derive(std.Json) priv struct OldSettings { identities: Vec<OldIdentity>, marks: Vec<OldMark> }
-/// Reads settings, of this version or the one before.
+/// Reads settings; none from a text without an identity.
 pub fn read_settings(text: str) -> Option<Settings> {
-    if (try std.json.decode<Settings>(text)).ok() is .Some(s) { if s.secret.len() == 64 { return .Some(s) } }
-    let old: OldSettings = std.json.decode(text) catch { _ => return .None }
-    if old.identities.is_empty() || old.identities[0].secret.len() != 64 { return .None }
-    let s = Settings.new(old.identities[0].nick, old.identities[0].secret)
-    for m in old.marks { s.marks.push(Mark { name: if m.label.is_empty() { m.address.clone() } else { m.label.clone() }, address: m.address.clone(), lan: m.lan.clone(), key: m.key.clone(), code: "" }) }
-    .Some(s)
+    let s: Settings = std.json.decode(text) catch { _ => return .None }
+    if s.secret.len() == 64 { .Some(s) } else { .None }
 }
 
 // ---- Chat ----
@@ -152,16 +144,14 @@ pub struct Conn {
     pub viewers: Vec<(u16, wire.Shown)>
     pub retry: u64
     pub tries: u32
-    /// Whether what was said here before has been written down, by channel.
-    pub recalled: Vec<u32>
 }
-pub struct Job { pub id: u32, pub name: str, pub path: str, pub up: bool, pub size: u64, pub done: u64, pub over: bool, pub why: str }
+pub struct Job { pub id: u32, pub name: str, pub path: str, pub up: bool, pub size: u64, pub done: u64, pub over: bool }
 
 pub fn Conn.new(id: u32, move mark: Mark, token: str) -> Conn {
     let name = mark.name.clone()
     Conn {
         id, mark, token: token.clone(), stage: .Trying, you: 0, server: wire.Server { name }, channels: [], clients: [], pick: .Server, tabs: [Tab.new(.Activity, "Activity")], tab: 0, talking: [], people: [], files: (0, "", []), jobs: [], ping: 0,
-        ringing: [], rung: [], before_call: 0, back: "", watching: [], viewers: [], retry: 0, tries: 0, recalled: [],
+        ringing: [], rung: [], before_call: 0, back: "", watching: [], viewers: [], retry: 0, tries: 0,
     }
 }
 pub fn Conn.client(c: Conn, id: u16) -> Option<wire.Client> { for p in c.clients { if p.id == id { return .Some(p.clone()) } }; .None }
@@ -331,15 +321,6 @@ pub fn ago(seconds: u64) -> str {
     if seconds < 3600 { return "${seconds / 60} min ago" }
     if seconds < 86400 { return "${seconds / 3600} hr ago" }
     "${of(seconds / 86400, "day")} ago"
-}
-/// A length of time as people say it. It changes once a minute, so that nothing has to be drawn more often.
-pub fn span(seconds: u64) -> str {
-    let m = seconds / 60
-    if m < 1 { return "less than a minute" }
-    if m < 60 { return if m == 1 { "1 minute" } else { "$m minutes" } }
-    let h = m / 60
-    if h < 24 { return "$h hr ${m % 60} min" }
-    if h / 24 == 1 { "1 day ${h % 24} hr" } else { "${h / 24} days" }
 }
 pub fn bytes_text(n: u64) -> str {
     if n < 1000 { return "$n bytes" }

@@ -15,10 +15,6 @@ fn q3_color(p: wire.GamePlayer) -> u32 {
     0xff0000|(green<<8)|blue
 }
 
-fn q3_hud(mut b: std.bytes.Bytes, width: f32, height: f32, p: wire.GamePlayer, tick: u32, extended: bool) {
-    q3_fields(mut b,width,height,p,tick,extended,0)
-}
-
 fn q3_fields(mut b: std.bytes.Bytes, width: f32, height: f32, p: wire.GamePlayer, tick: u32, extended: bool, icons: u8) {
     let x = (width-640.0)*0.5
     let orange: u32 = 0xffb000

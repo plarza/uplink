@@ -21,11 +21,11 @@ Classes change on respawn. Scores are tied to accounts until the last player lea
 
 ## Distribution
 
-The app pins one archive by filename, byte length and SHA-256 digest in the generated client catalog. It checks the download before installing into the profile’s Fun directory. Keep older release tags available for clients pinned to them.
+The app pins one archive by filename, byte length and SHA-256 digest in the generated client catalog. It checks the download before installing into the profile’s Fun directory.
 
 Run `./build.sh server` for the app and both Linux executables. Use matching versions on the Macs and Linux server. Place Games in the server's data directory. The game worker runs from the same executable, sharing a single CPU at nice 16. The simulation runs at 128 Hz and sends snapshots at 32 Hz through Uplink's encrypted UDP connection.
 
-To rebuild the pack, put the original files under ~/Downloads/games and run `./build.sh assets`, then `./build.sh packs`. The second step writes the client catalog. `scripts/server-games.sh` packs the server's maps and refuses maps that belong to another pack.
+To rebuild the pack, put the original files under ~/Downloads/games and run `./build.sh packs`. It converts everything, checks the result and writes the client catalog, see [scripts/archive](../scripts/archive/README.md). `scripts/server-games.sh` packs the server's maps and refuses maps that belong to another pack.
 
 ## Playtesting
 
@@ -39,7 +39,7 @@ All run hidden, with synthetic sound and private profiles, and need Docker.
 |---|---|
 | `scripts/test-fun.py` | One short match in each game, server and both clients compared frame by frame |
 | `scripts/test-q3.py`, `test-cs.py`, `test-et.py`, `test-tfc.py` | Everything in one game |
-| `scripts/test-first.py` | A new user: invitation, download, resume, first match, older versions |
+| `scripts/test-first.py` | A new user: invitation, download, resume, first match, servers whose games do not fit |
 | `scripts/test-network.py` | Up to 150 ms each way and 3% loss |
 | `scripts/test-clip.py`, `test-movers.py` | Walls, doors and lifts on all 83 maps |
 

@@ -52,8 +52,6 @@ def main(root):
     actor = Actor('q3')
     import q3feedback
     q3feedback.export(actor.files,root)
-    from q3liquid import export
-    export(actor.files,root/"files")
     actor.model('models/mapobjects/banner/banner5.md3')
     dest = root/'files/menu/0'
     dest.mkdir(parents=True,exist_ok=True)

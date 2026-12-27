@@ -1,6 +1,6 @@
 """Compile supplied BSP skies into shared, upload-ready RGBA atlases.
 
-uv run --with pillow --with numpy python games/sky.py dist/Games/sky
+sky.py OUT writes OUT/<map>.sky, <map>.params and the atlases they name.
 """
 import hashlib
 import re

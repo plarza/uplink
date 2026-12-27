@@ -29,7 +29,6 @@
             # The maps of the same release, where the server looks for them.
             installPhase = ''
               install -Dm755 $src $out/bin/uplinkd
-            '' + nixpkgs.lib.optionalString (release ? "uplinkd-games.tar.gz") ''
               mkdir -p $out/share/uplink
               tar -xzf ${pkgs.fetchurl {
                 url = "https://github.com/plarza/uplink/releases/download/v${release.version}/uplinkd-games.tar.gz";

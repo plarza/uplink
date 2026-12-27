@@ -32,17 +32,11 @@ priv fn start(open: str) needs { std.sys.Process, std.tasks.Tasks, std.sys.Env, 
     let first = open.clone()
     let user = std.sys.Env.var("USER") ?? "UplinkUser"
     let script = std.sys.Env.var("UPLINK_SCRIPT") ?? ""
-    // A test that is hidden has no windows at all; a ghost has real ones that are never shown.
-    let ghost = std.sys.Env.var("UPLINK_GHOST").is_some() && !script.is_empty()
-    let hidden = !script.is_empty() && !ghost
-    let fake = hidden || ghost
-    // The one real device a test may open: the speakers, with nothing to play.
-    let speakers = std.sys.Env.var("UPLINK_SPEAKERS").is_some()
-    // A test looks for newer versions only where it is told to.
-    let feed = if fake { std.sys.Env.var("UPLINK_FEED") ?? "" } else { "" }
-    let pack_from = if fake { std.sys.Env.var("UPLINK_PACKS") ?? "" } else { "" }
-    let app = if fake { std.sys.Env.var("UPLINK_APP") ?? "" } else { update.home(near) }
-    stage.run(events, jobs, frame, hidden, ghost, std.sys.Env.var("UPLINK_BACKGROUND") == .Some("1"))
+    // A test has no windows, opens no device and looks for no newer version.
+    let hidden = !script.is_empty()
+    let pack_from = if hidden { std.sys.Env.var("UPLINK_PACKS") ?? "" } else { "" }
+    let app = if hidden { "" } else { update.home(near) }
+    stage.run(events, jobs, frame, hidden, std.sys.Env.var("UPLINK_BACKGROUND") == .Some("1"))
     video.connect(videos, audios, video_bell, audio_bell)
     let bells = std.sync.Channel.new<net.Bell>(0)
     let (mic, ears) = (std.sync.Shared.new(audio.Ring.new()), std.sync.Shared.new(audio.Ring.new()))
@@ -50,9 +44,9 @@ priv fn start(open: str) needs { std.sys.Process, std.tasks.Tasks, std.sys.Env, 
     scope {
         let t0 = fork { let l = net.Lines { orders: receiver(nets), audio: audios.sink(), video: videos.sink(), audio_bell, video_bell }; let b = bells.sink(); net.run(l, b); std.sync.Sink.release(move b); l.close() }
         let t1 = fork { let (o, n, b) = (receiver(looks), nets.sink(), bell(bells)); net.lookup(o, n, b); std.sync.Receiver.release(move o); std.sync.Sink.release(move n); net.drop_bell(move b) }
-        let t2 = fork { let l = audio.Lines { orders: receiver(audios), net: nets.sink(), bell: audio_bell, waker: bell(bells) }; let (m, e) = (mic.share(), ears.share()); audio.run(l, m, e, sounds, fake && !speakers); std.sync.Shared.release(move m); std.sync.Shared.release(move e); l.close() }
-        let t3 = fork { let l = video.Lines { orders: receiver(videos), net: nets.sink(), bell: video_bell, waker: bell(bells) }; video.run(l, fake); l.close() }
-        let t5 = fork { if fake && !speakers { let (m, e) = (mic.share(), ears.share()); audio.pretend(m, e, audio_bell); std.sync.Shared.release(move m); std.sync.Shared.release(move e) } }
+        let t2 = fork { let l = audio.Lines { orders: receiver(audios), net: nets.sink(), bell: audio_bell, waker: bell(bells) }; let (m, e) = (mic.share(), ears.share()); audio.run(l, m, e, sounds, hidden); std.sync.Shared.release(move m); std.sync.Shared.release(move e); l.close() }
+        let t3 = fork { let l = video.Lines { orders: receiver(videos), net: nets.sink(), bell: video_bell, waker: bell(bells) }; video.run(l, hidden); l.close() }
+        let t5 = fork { if hidden { let (m, e) = (mic.share(), ears.share()); audio.pretend(m, e, audio_bell); std.sync.Shared.release(move m); std.sync.Shared.release(move e) } }
         let t4 = fork { let l = Lines { events: receiver(events), desk: stage.Desk { jobs: jobs.sink(), frame, hidden }, net: nets.sink(), look: looks.sink(), audio: audios.sink(), audio_bell, video: videos.sink(), video_bell, waker: bell(bells), res: res.clone(), home: home.clone(), open: first.clone(), user: user.clone(), checks: checks.sink(), packs: packs.sink(), app: app.clone() }; ui(l); l.close() }
         let downloads = fork {
             let o = receiver(packs)
@@ -61,9 +55,8 @@ priv fn start(open: str) needs { std.sys.Process, std.tasks.Tasks, std.sys.Env, 
             std.sync.Sink.release(move sink)
             std.sync.Receiver.release(move o)
         }
-        let t7 = fork { let o = receiver(checks); update.watch(o, app, "$home/Update", feed); std.sync.Receiver.release(move o) }
+        let t7 = fork { let o = receiver(checks); update.watch(o, app, "$home/Update"); std.sync.Receiver.release(move o) }
         let t8 = fork { if hidden { gamerender.benchmark(bench_size, false) } }
-        let t6 = fork { if ghost { trial.run(script) } }
         if hidden { trial.run(script) } else { mac.Kit.run(mac.Kit.app(mac.Kit.c_app())) }
         // macOS ends the program from inside the line above; what follows is for the day it does not.
         t4.join_ok()
@@ -71,7 +64,6 @@ priv fn start(open: str) needs { std.sys.Process, std.tasks.Tasks, std.sys.Env, 
         t5.join_ok()
         downloads.join_ok()
         t7.join_ok()
-        t6.join_ok()
         t8.join_ok()
         t3.join_ok()
         t2.join_ok()

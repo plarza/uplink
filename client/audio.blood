@@ -40,7 +40,6 @@ pub enum News {
     Me { talking: bool }
     Level { db: f32 }
     Speaks { conn: u32, who: u16, on: bool }
-    Devices { list: Vec<(str, str, bool)> }
     /// What is wrong with the microphone or, without `mic`, with the speakers. Empty is that all is well again.
     Problem { mic: bool, why: str }
 }

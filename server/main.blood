@@ -73,9 +73,8 @@ priv fn make_key(dir: str) -> str needs { std.sys.Fs, std.sys.Random } {
     if made { token } else { "" }
 }
 
-priv fn invite(a: Args) -> Option<str> needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net } {
-    let .Some(s) = load(a.dir, "") else { return .Some("no server in ${a.dir}; start it once first") }
-    if s.code.is_empty() { return .Some("restart the server first; it was made by an older version") }
+priv fn invite(a: Args) -> Option<str> needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+    let .Some(s) = load(a.dir) else { return .Some("no server in ${a.dir}; start it once first") }
     let at = std.sys.Fs.read_text("${a.dir}/address") catch { _ => "" }
     let parts: Vec<str> = at.trim().split(" ")
     let token = ""
@@ -103,13 +102,13 @@ priv fn run(a: Args) -> Option<str> needs { std.sys.Fs, std.sys.Stdio, std.sys.R
     let made = try { std.sys.Fs.make_dir_all("${a.dir}/keys")?; true } catch { _ => false }
     if !made { return .Some("cannot make ${a.dir}") }
     let first = false
-    let saved = if load(a.dir, random_hex(16)) is .Some(s) { s } else {
+    let saved = if load(a.dir) is .Some(s) { s } else {
         if std.sys.Fs.exists("${a.dir}/server.json") ?? false { return .Some("cannot start with a damaged server.json") }
         first = true
         let secret = random_hex(32)
         if secret.is_empty() { return .Some("the system has no randomness") }
         let host = std.sys.Env.var("HOSTNAME") ?? ""
-        fresh(secret, random_hex(16), if !a.name.is_empty() { a.name } else if host.is_empty() { "Uplink" } else { host }, (std.sys.Clock.wall().ns / 1000000000).to_u64())
+        fresh(secret, random_hex(16), if !a.name.is_empty() { a.name } else if host.is_empty() { "Uplink" } else { host })
     }
     if !a.address.is_empty() { saved.address = if a.address.contains(":") { a.address.clone() } else { "${a.address}:${a.port}" } }
     saved.server.version = wire.RELEASE

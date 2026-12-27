@@ -1,33 +1,10 @@
-"""Bake Studio v10 players alongside goldactors meshes.
+"""Poses of Studio v10 models: sequences read as one matrix per frame and bone."""
 
-motion.bin.lzma decompresses to little-endian int16[4][8][vertex_count][3]. Clip order is
-idle, run, jump, fire. Divide XYZ by 64 for absolute mesh-local positions.
-Loop the first two clips, clamp the others. UVs and materials stay in mesh.bin.
-"""
-
-import lzma
 import struct
-import sys
-from pathlib import Path
 
 import numpy as np
-from goldactors import DIST, GAMES, MODS, PLAYERS, ROOT, load, triangles
 
 FRAMES = 8
-FIRE = {
-    "terror": "ak47",
-    "urban": "carbine",
-    "scout": "mp5",
-    "sniper": "sniper",
-    "soldier": "rpg",
-    "demo": "shotgun",
-    "medic": "medkit",
-    "hvyweapon": "AC",
-    "pyro": "egon",
-    "spy": "knife",
-    "engineer": "shotgun",
-    "civilian": "crowbar",
-}
 
 
 def channel(data, offset, count):
@@ -133,74 +110,3 @@ def skeleton(data, header, position, rotation):
         if parent >= 0:
             matrices[:, i] = matrices[:, parent] @ matrices[:, i]
     return matrices
-
-
-def geometry(data, header):
-    # Skin unique vertices once, then expand in goldactors' sorted material order.
-    points, bones, groups = [], [], {}
-    first = 0
-    for part in range(header[16]):
-        model = struct.unpack_from("<i", data, header[17] + part * 76 + 72)[0]
-        meshes, table, n, indices, vertices = struct.unpack_from(
-            "<5i", data, model + 72
-        )
-        bones.append(np.frombuffer(data, "u1", n, indices))
-        points.append(np.frombuffer(data, "<f4", n * 3, vertices).reshape(n, 3))
-        for mesh in range(meshes):
-            offset, ref = struct.unpack_from("<ii", data, table + mesh * 20 + 4)
-            skin = struct.unpack_from("<H", data, header[15] + ref * 2)[0]
-            corners = np.asarray(list(triangles(data, offset))).reshape(-1, 4)
-            groups.setdefault(skin, []).append(first + corners[:, 0])
-        first += n
-    return (
-        np.concatenate(points),
-        np.concatenate(bones),
-        np.concatenate([v for k in sorted(groups) for v in groups[k]]),
-    )
-
-
-def bake(game, name):
-    folder = ROOT / MODS[GAMES[game]] / "models/player" / name
-    data = (folder / f"{name}.mdl").read_bytes()
-    header = struct.unpack_from("<18i", data, 140)
-    sequences = {}
-    for i in range(header[6]):
-        seq = header[7] + i * 176
-        sequences[data[seq : seq + 32].partition(b"\0")[0].decode().lower()] = seq
-    labels = ["idle1", "run"] if game == 1 else ["idle", "run2"]
-    labels.extend(["jump", "ref_shoot_" + FIRE[name].lower()])
-    points, bones, order = geometry(data, header)
-    rest = np.concatenate([v[:, :3] for _, v in load(game, name, True)])
-    low, high = rest.min(0), rest.max(0)
-    origin = (low + high) / 2
-    origin[2] = low[2]
-    scale = 64 / (high[2] - low[2])
-    clips = []
-    for index, label in enumerate(labels):
-        matrices = skeleton(
-            data, header, *sequence(data, header, sequences[label], index < 2)
-        )
-        xyz = (
-            np.einsum("fnij,nj->fni", matrices[:, bones, :3, :3], points)
-            + matrices[..., :3, 3][:, bones]
-        )[:, order]
-        if index == 0:
-            np.testing.assert_allclose(xyz[0], rest, atol=1e-5)
-        packed = np.rint((xyz - origin) * scale * 64)
-        if not np.all((packed >= -32768) & (packed <= 32767)):
-            raise ValueError(f"{name}/{label} exceeds fixed point range")
-        clips.append(packed.astype("<i2"))
-    return np.stack(clips)
-
-
-def main(dist=DIST):
-    for game, models in PLAYERS.items():
-        for index, name in enumerate(models, 1):
-            path = dist / "Games/actors" / str(game) / f"player{index}/motion.bin.lzma"
-            frames = bake(game, name)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(lzma.compress(frames.tobytes(), preset=0))
-
-
-if __name__ == "__main__":
-    main(Path(sys.argv[1]) if len(sys.argv) > 1 else DIST)

@@ -88,7 +88,7 @@ def model(path):
     data = path.read_bytes()
     header = struct.unpack_from('<18i', data, 140)
     skins, first, table = pages(path)
-    matrices = pose(data, header, False)
+    matrices = pose(data, header)
     images, groups = {}, []
     for part in range(header[16]):
         body, = struct.unpack_from('<i', data, header[17]+76*part+72)

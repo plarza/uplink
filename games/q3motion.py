@@ -1,21 +1,16 @@
-"""uv run --with numpy --with pillow games/q3motion.py dist/Games/actors/0/player1
-
-Motion is frame-major signed 16-bit XYZ in mesh order, at 1/64 map units.
+"""An Arena player and its clips. Motion is frame-major signed 16-bit XYZ in mesh order, at 1/64 map units.
 """
-import argparse
 import lzma
-from pathlib import Path
 
 import numpy as np
 
 from idactors import Actor
 from idworld import read
 
-BASE = 'models/players/sarge/'
 CLIPS = ('LEGS_IDLE', 'LEGS_WALK', 'LEGS_RUN', 'LEGS_JUMP', 'TORSO_ATTACK')
 
 
-def animations(files, base=BASE):
+def animations(files, base):
     cfg = read(files, base + 'animation.cfg').decode('latin1')
     rows = {}
     for line in cfg.splitlines():
@@ -32,15 +27,14 @@ def vertices(actor):
     return np.concatenate([part for group in actor.parts.values() for part in group])
 
 
-def bake(out, mesh, base=BASE):
+def bake(out, base):
     actor = Actor('q3')
     cfg = animations(actor.files, base)
     tag = None
     for part, frame, joint in [('lower',cfg['LEGS_IDLE'][0],'tag_torso'), ('upper',cfg['TORSO_STAND'][0],'tag_head'), ('head',0,None)]:
         skin = actor.skin(base + part + '_default.skin')
         tag = actor.model(base + part + '.md3', frame, skin, tag).get(joint)
-    if mesh is None:
-        actor.write(0, out.name)
+    actor.write(out)
     rest = vertices(actor)
     # Use Actor.write's single player transform throughout, including airborne poses.
     xyz = rest[:, :3]
@@ -49,12 +43,6 @@ def bake(out, mesh, base=BASE):
     center[2] = low[2]
     scale = 56 / (high - low)[2]
     reference = ((xyz - center) * scale).astype('<f4')
-    if mesh:
-        with lzma.open(mesh, 'rb') as stream:
-            existing = np.frombuffer(stream.read(), '<f4').reshape(-1, 8)
-        np.testing.assert_array_equal(existing[:, :3], reference)
-        np.testing.assert_array_equal(existing[:, 3:5], rest[:, 3:])
-
     skins = {part: actor.skin(base + part + '_default.skin')
              for part in ('lower', 'upper', 'head')}
     frames = []
@@ -76,17 +64,8 @@ def bake(out, mesh, base=BASE):
     np.testing.assert_array_equal(data[0], reference)
     if not np.isfinite(data).all():
         raise ValueError('Invalid player vertex')
-    out.mkdir(parents=True, exist_ok=True)
     packed = np.rint(data * 64)
     if packed.min() < -32768 or packed.max() > 32767:
         raise ValueError('Motion exceeds signed vertex range')
     (out / 'motion.bin.lzma').write_bytes(lzma.compress(packed.astype('<i2').tobytes(), preset=0))
     print(f'{len(data)} frames, {len(rest)} vertices, {data.nbytes} bytes')
-
-
-if __name__ == '__main__':
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('output', type=Path)
-    parser.add_argument('--mesh', type=Path, help='Check against an existing mesh.bin.lzma')
-    args = parser.parse_args()
-    bake(args.output, args.mesh)

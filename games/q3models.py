@@ -304,7 +304,7 @@ def blob(job):
 def patched():
     """The 1.32 point release replaces a few effects of the retail discs."""
     files, shaders = (dict(d) for d in archives('q3', False))
-    for path in sorted((Path.home()/'.cache/uplink-fun/src/q3-132').glob('pak*.pk3')):
+    for path in sorted((Path.home()/'.cache/uplink-fun/packer/q3-132').glob('pak*.pk3')):
         z = ZipFile(path)
         for key in z.namelist():
             files[canonical(key)] = z, key

@@ -127,7 +127,7 @@ fn tfc_main(mut k: kit.Kit, mut a: App, v: MenuSpace, font: MenuFont, live: bool
         let big = MenuSpace { x: v.x, y: v.y, sx: v.sx*1.5, sy: v.sy*1.5 }
         tfc_text(mut k,font,big,label,78.0,(y+8.0)/1.5,if on { gfx.ink(0xffe48a) } else { gfx.ink(0xffba00) })
         if k.pressed(r) || (i == focus && k.take_key(kit.RETURN)) {
-            if cmd == "Disconnect" { a.up(.Play { map: wire.NO_MAP }) }
+            if cmd == "Disconnect" { a.play(wire.NO_MAP) }
             else if cmd == "Special" { a.conns[at].game_menu = ARMORY }
             else if cmd == "Class" { a.conns[at].game_menu = ROSTER }
             else if cmd == "OpenPlayerListDialog" { a.conns[at].game_menu = SCORES }
@@ -187,7 +187,7 @@ fn menu_tfc(mut k: kit.Kit, mut a: App, b: gfx.Box) needs { mac.Sys } {
     let live = a.conns[at].arena != wire.NO_MAP
     let page = a.conns[at].game_menu
     let cursor = a.conns[at].menu_cursor
-    let .Some(title) = tfc_font(a,"title") else { menu_fallback(mut k,mut a,b,3); return }
+    let .Some(title) = tfc_font(a,"title") else { return }
     let .Some(body) = tfc_font(a,"body") else { return }
     let .Some(button) = tfc_font(a,"button") else { return }
     let v = menu_space(b,1024.0,768.0,true)
@@ -208,24 +208,6 @@ fn tfc_current(c: Conn, selected: u8) -> u8 {
         for p in c.snapshot.players { if p.id == c.you { return p.role } }
     }
     selected
-}
-
-fn tfc_choice(current: u8, selected: u8) -> str {
-    let name = wire.role_name(3,selected)
-    if current != selected { return "${wire.role_name(3,current)}    /    Next spawn    $name" }
-    "Choose class    /    $name"
-}
-
-fn tfc_summary(role: u8) -> str {
-    let (hp,armor) = wire.tfc_limits(role)
-    let speed = wire.tfc_speed(role,0,0).to_u16()
-    "${wire.role_name(3,role)}    $hp health    $armor armor    $speed speed"
-}
-
-test "TFC picker separates pending selection from active controls" {
-    assert tfc_choice(1,4).contains("Next spawn")
-    assert !tfc_choice(4,4).contains("Next spawn")
-    assert tfc_summary(1).contains("400 speed")
 }
 
 fn tfc_browser(mut k: kit.Kit, mut a: App, v: MenuSpace, title: MenuFont, body: MenuFont) needs { mac.Sys } {

@@ -32,21 +32,13 @@ pub fn Prediction.open(dir: str) -> Prediction needs { mac.Sys, gamerender.Metal
 }
 
 priv fn open_terrain(dir: str) -> Prediction needs { mac.Sys, gamerender.Metal } fails { wire.Bad } {
-    let cls = gamerender.Metal.data_class()
-    if gamerender.Metal.data(cls, mac.text("$dir/collision.bin.lzma")) is .Some(data) {
-        return Prediction.new(decode_asset(data)?)?
-    }
-    let .Some(data) = gamerender.Metal.data(cls, mac.text("$dir/collision.bin")) else {
+    let .Some(data) = gamerender.Metal.data(gamerender.Metal.data_class(),mac.text("$dir/collision.bin.lzma")) else {
         fail wire.Bad { why: "missing collision data in $dir" }
     }
-    let n = mac.Sys.length(data)
-    let out = Vec.filled(n, 0u8)
-    if n > 0 { let _ = mac.Sys.copy_out(mut out, gamerender.Metal.bytes(data), mac.size(n)) }
-    Prediction.new(out)?
+    Prediction.new(decode_asset(data)?)?
 }
 
-// Apple's LZMA decoder may return zero for a short output buffer. Use the
-// stream's actual size for models, maps and collision, then check the result.
+/// A shape, or a resource expanded when the download was unpacked.
 pub fn decode_asset(data: mac.Obj) -> Vec<u8> needs { mac.Sys, gamerender.Metal } fails { wire.Bad } {
     let length = mac.Sys.length(data)
     let packed = Vec.filled(length, 0u8)
@@ -55,46 +47,6 @@ pub fn decode_asset(data: mac.Obj) -> Vec<u8> needs { mac.Sys, gamerender.Metal 
         let .Some(shape) = gamerender.shape_bytes(data,packed) else { fail wire.Bad { why: "invalid packed geometry" } }
         return move shape
     }
-    // UTR1: expanded once, when the download was unpacked.
-    if length > 4 && std.bytes.load_u32_le(packed,0) == 0x31525455 { return restore_asset(packed[4..].to_vec())? }
-    let size = collision_size(packed)?
-    let out = Vec.filled(size+1, 0u8)
-    let n = gamerender.Metal.decode(mut out, mac.size(size+1), gamerender.Metal.bytes(data), mac.size(length), 0, 0x306).to_u64()
-    if n != size { fail wire.Bad { why: "invalid compressed asset" } }
-    out.truncate(n)
-    restore_asset(move out)?
-}
-
-// XZ's backward size counts four-byte words minus one. The index records
-// each block's compressed and uncompressed lengths as base-128 integers.
-priv fn index_number(data: [u8], mut pos: u64, end: u64) -> u64 fails { wire.Bad } {
-    let value: u64 = 0
-    let shift: u64 = 0
-    while pos < end && shift < 63 {
-        let byte = data[pos]
-        pos += 1
-        value |= (byte & 127).to_u64() << shift
-        if byte < 128 { return value }
-        shift += 7
-    }
-    fail wire.Bad { why: "invalid XZ index number" }
-}
-
-priv fn collision_size(data: [u8]) -> u64 fails { wire.Bad } {
-    let n = data.len()
-    if n < 32 || data[n-2] != 89 || data[n-1] != 90 { fail wire.Bad { why: "missing XZ footer" } }
-    let length = (std.bytes.load_u32_le(data,n-8).to_u64()+1)*4
-    if length < 8 || length > n-24 { fail wire.Bad { why: "invalid XZ index size" } }
-    let pos = n-12-length
-    let end = n-16
-    if data[pos] != 0 { fail wire.Bad { why: "missing XZ index" } }
-    pos += 1
-    let count = index_number(data,mut pos,end)?
-    let size: u64 = 0
-    for _ in 0..count {
-        let _ = index_number(data,mut pos,end)?
-        size += index_number(data,mut pos,end)?
-        if size > 536870912 { fail wire.Bad { why: "oversized asset stream" } }
-    }
-    size
+    let .Some(out) = resource(packed) else { fail wire.Bad { why: "invalid resource" } }
+    move out
 }

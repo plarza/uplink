@@ -318,7 +318,7 @@ class Trial:
             self.start('server', ['docker', 'logs', '-f', self.cid])
             self.wait('server invite', lambda: self.invite)
             # Unpack once, then clone separate writable caches for both profiles.
-            ready = seed(tmp / NAMES[0], cold=bool(os.getenv("UPLINK_TEST_DOWNLOAD")))
+            ready = seed(tmp / NAMES[0])
             self.prepare(tmp / 'Games', ready / 'Games')
             if games.is_relative_to(tmp):
                 # As a release has it: the server compares this pack with the players'.

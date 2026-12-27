@@ -1,9 +1,5 @@
 namespace gamerender
 
-// cg_popupmessages.c and the centre print: who died of what, down the left, and
-// whom you killed, in the middle. The letters are the original's two fonts.
-priv const PLAIN: u64 = 95
-
 /// CG_Obituary.
 fn et_obituary(victim: str, killer: str, cause: u8) -> str {
     let scoped = cause >= 64 && cause < 96

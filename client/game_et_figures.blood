@@ -110,7 +110,7 @@ priv fn EtTrack.play(mut t: EtTrack, r: EtRig, id: u8, dt: f32, rate: f32, again
 struct EtSoldier {
     id: u16, seen: bool = true, pose: Pose, weapon: u8 = 0, ammo: u16 = 0, alive: bool = true
     legs: EtTrack = EtTrack {}, torso: EtTrack = EtTrack {}
-    act: u8 = 0, left: f32 = 0.0, hop: u8 = 0, reloading: bool = false
+    act: u8 = 0, left: f32 = 0.0, reloading: bool = false
     spent: u16 = 0, lit: f64 = -1.0, fire: f32 = 0.0
     leg_yaw: f32 = 0.0, body_yaw: f32 = 0.0, body_pitch: f32 = 0.0, turning: bool = false
 }
@@ -122,14 +122,7 @@ struct EtSoldiers { scorch: f32 = 0.0, prints: Vec<EtPrint> = [], look: EtLook =
 struct EtFallen { p: wire.GamePlayer, born: f64, z: f32 }
 
 fn EtSoldiers.load(mut s: EtSoldiers, dir: str) needs { mac.Sys, Metal } {
-    let path = "$dir/../et/anim.bin"
-    let bytes: Vec<u8> = []
-    if Metal.data(Metal.data_class(),mac.text("$path.lzma")) is .Some(file) { bytes = uplink.decode_asset(file) catch { _ => return } }
-    else if Metal.data(Metal.data_class(),mac.text(path)) is .Some(file) {
-        let n = mac.Sys.length(file)
-        bytes = Vec.filled(n,0u8)
-        let _ = mac.Sys.copy_out(mut bytes,Metal.bytes(file),mac.size(n))
-    } else { return }
+    let .Some(bytes) = uplink.et_file("$dir/../et/anim.bin") else { return }
     s.rig = (try EtRig.new(move bytes)).ok()
 }
 
@@ -200,7 +193,6 @@ priv fn flip(m: [f32;9]) -> [f32;9] { [m[0],m[3],m[6],m[1],m[4],m[7],m[2],m[5],m
 // from the bind pose. The last is the head with its own turn.
 priv fn EtRig.pose(r: EtRig, legs: [f32], torso: [f32], twist: [f32;9], nod: [f32;9], mut out: Vec<f32>) {
     let at: [(f32,f32,f32);53] = [(0.0,0.0,0.0);53]
-    let turned: [(f32,f32,f32);53] = [(0.0,0.0,0.0);53]
     let pivot: (f32,f32,f32) = (0.0,0.0,0.0)
     out.clear()
     for i in 0..ET_BONES {

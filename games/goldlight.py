@@ -168,7 +168,6 @@ def encode(data, half=True):
 
 def main(out):
     """OUT/<map id>/lighting.lzma for every GoldSrc map in maps.tsv."""
-    import lzma
     from concurrent.futures import ProcessPoolExecutor
     with ProcessPoolExecutor(2) as pool:
         for name, size, packed in pool.map(one, [(out, *r) for r in maps()]):

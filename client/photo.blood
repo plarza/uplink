@@ -54,20 +54,3 @@ pub fn shrink(b: [u8]) -> Option<Vec<u8>> needs { mac.Sys, mac.Kit, Img } {
     let _ = mac.Sys.copy_out(mut out, Img.bytes(d), mac.size(n))
     .Some(out)
 }
-
-pub fn preview(gpu: mac.Obj, b: [u8]) -> Option<mac.Obj> needs { mac.Sys, mac.Kit, Img } {
-    let pool = mac.Sys.pool_push()
-    defer mac.Sys.pool_pop(pool)
-    let .Some(r) = Img.rep(mac.Kit.c_bitmap(), Img.data(Img.c_data(), b, b.len())) else { return .None }
-    let .Some(i) = Img.image(r) else { return .None }
-    let space = mac.Sys.space_named(mac.text("kCGColorSpaceSRGB"))
-    let .Some(c) = mac.Sys.bitmap(.None,mac.size(256),mac.size(128),mac.size(8),mac.size(1024),.Some(space),1) else { return .None }
-    defer mac.Sys.release(c)
-    Img.draw(c,mac.Rect { x: 0.0,y: 0.0,w: 256.0,h: 128.0 },i)
-    let px = Vec.filled(131072,0u8)
-    let _ = mac.Sys.copy_out(mut px,mac.Sys.pixels(c),mac.size(131072))
-    let d = mac.Sys.describe_texture(mac.Sys.c_texture(),70,256,128,false)
-    let .Some(t) = mac.Sys.texture(gpu,d) else { return .None }
-    mac.Sys.fill(t,mac.Region { x: 0,y: 0,z: 0,w: 256,h: 128,d: 1 },0,px,1024)
-    .Some(t)
-}

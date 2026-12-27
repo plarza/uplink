@@ -11,7 +11,7 @@ import numpy as np
 from PIL import Image
 import effects
 import tfcrig
-from goldsprites import decals, export, sprite
+from goldsprites import decals, sprite
 
 ROOT = Path.home() / "Downloads/games/tfc"
 CLASSES = "scout sniper soldier demoman medic hwguy pyro spy engineer civilian randompc".split()
@@ -192,7 +192,6 @@ def build(root, dest):
     overlay(root, dest)
     combat(root, dest)
     tfcrig.bake(dest/"files/actors/3")
-    (dest/"drop.txt").write_text("actors/3/player*\nactors/3/held*\n")
     mod, base = root / "tfc", root / "valve"
     out = dest / "files/menu/3"
     out.mkdir(parents=True, exist_ok=True)
@@ -261,4 +260,3 @@ def build(root, dest):
 
 if __name__ == "__main__":
     build(ROOT, Path(sys.argv[1]))
-    export(ROOT, Path(sys.argv[1]))

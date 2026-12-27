@@ -4,7 +4,7 @@
 For each of the 83 maps: 1024 shots from its spawn points and 1024 places, standing and
 crouched, answered by the original map file and by our terrain. Doors and curved surfaces
 are ours alone here, as are fixed brush entities, so ours may be shut where the file is open.
-uv run --with numpy --with pillow python scripts/test-clip.py [--games dist/server/Games]
+uv run --with numpy --with pillow --with embreex python scripts/test-clip.py [--games dist/server/Games]
 """
 import argparse
 from concurrent.futures import ProcessPoolExecutor

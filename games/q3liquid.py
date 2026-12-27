@@ -26,15 +26,3 @@ def sidecar(name,*folders):
     for folder in folders:
         if out: (Path(folder)/'q3-liquid.bin').write_bytes(out)
     return len(out)
-
-def export(root):
-    for line in Path(__file__).with_name('maps.tsv').read_text().splitlines():
-        index,game,name=line.split()[:3]
-        if game!='q3': continue
-        folder=root/index
-        folder.mkdir(exist_ok=True,parents=True)
-        print(index,name,sidecar(name,folder))
-
-if __name__=='__main__':
-    import sys
-    export(Path(sys.argv[1]))

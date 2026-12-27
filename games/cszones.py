@@ -4,19 +4,13 @@ import struct
 from pathlib import Path
 
 
-def bsp(path):
-    if not path.parent.name.isdecimal():
-        return None
-    rows = Path(__file__).with_name("maps.tsv").read_text().splitlines()
-    name = next((s.split()[2] for s in rows if s.split()[0] == path.parent.name), None)
-    if not name:
-        return None
-    for mod in ("cs16/cstrike", "retail/cs16/client-v25/cstrike") if int(path.parent.name) < 768 else ("tfc/tfc",):
+def bsp(game,name):
+    for mod in ("cs16/cstrike", "retail/cs16/client-v25/cstrike") if game == "cs" else ("tfc/tfc",):
         file = Path.home()/"Downloads/games"/mod/"maps"/(name+".bsp")
         if file.exists():
             raw = memoryview(file.read_bytes())
             return [raw[i:i+n] for i,n in struct.iter_unpack("<ii",raw[4:124])]
-    return None
+    raise FileNotFoundError(f"{game} {name}.bsp")
 
 
 def volume(data,kind,lo,hi,planes=()):
@@ -56,12 +50,11 @@ def liquid(data,lumps,model,origin,forced=0):
         volume(data,1 if content == -3 else -content-7,lo,hi,planes)
 
 
-def encode_zones(path):
+def encode_zones(game,name,entities):
     data = bytearray()
-    lumps = bsp(path)
-    if lumps:
-        liquid(data,lumps,0,(0,0,0))
-    for ent in json.loads(path.read_bytes()):
+    lumps = bsp(game,name)
+    liquid(data,lumps,0,(0,0,0))
+    for ent in json.loads(entities.read_bytes()):
         kind = ent.get("classname")
         skin = int(ent.get("skin") or 0)
         wet = kind == "func_water" or (kind == "func_door" and (skin == -3 or -14 <= skin <= -9))
@@ -70,7 +63,7 @@ def encode_zones(path):
         if not ent.get("mins") or not ent.get("maxs"):
             continue
         lo,hi = (tuple(map(float,ent[k].split())) for k in ("mins","maxs"))
-        if wet and lumps and ent.get("model","").startswith("*"):
+        if wet and ent.get("model","").startswith("*"):
             start = len(data)
             origin = tuple(map(float,ent.get("origin","0 0 0").split()))
             liquid(data,lumps,int(ent["model"][1:]),origin,skin if -14 <= skin <= -9 else -3)
@@ -80,12 +73,10 @@ def encode_zones(path):
     return data
 
 
-def surfaces(path):
-    lumps = bsp(path)
-    if not lumps:
-        return b""
+def surfaces(game,name):
+    lumps = bsp(game,name)
     tags = {}
-    tfc = int(path.parent.name) >= 768
+    tfc = game == "tfc"
     for mod in ("tfc/valve",) if tfc else ("cs16/valve","cs16/cstrike"):
         for line in (Path.home()/f"Downloads/games/{mod}/sound/materials.txt").read_bytes().splitlines():
             fields = line.split()
@@ -95,10 +86,10 @@ def surfaces(path):
     kinds = []
     for i in range(struct.unpack_from("<i",textures)[0]):
         pos = struct.unpack_from("<i",textures,4+i*4)[0]
-        name = bytes(textures[pos:pos+16]).split(b"\0")[0].lower()
-        if name[:1] in (b"+",b"-"):
-            name = name[2:]
-        kinds.append(tags.get(name.lstrip(b"{!~ ")[:12],b"C"))
+        texture = bytes(textures[pos:pos+16]).split(b"\0")[0].lower()
+        if texture[:1] in (b"+",b"-"):
+            texture = texture[2:]
+        kinds.append(tags.get(texture.lstrip(b"{!~ ")[:12],b"C"))
     info = [k for k, in struct.iter_unpack("<32xi4x",lumps[6])]
     edges = list(struct.iter_unpack("<HH",lumps[12]))
     points = list(struct.iter_unpack("<3f",lumps[3]))

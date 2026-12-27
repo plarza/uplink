@@ -24,10 +24,10 @@ pub struct Kept { pub channel: u32, pub line: wire.Past }
 pub struct Letter { pub to: str, pub line: wire.Past }
 
 /// A new server, ready to talk on.
-pub fn fresh(secret: str, code: str, name: str, now: u64) -> Saved {
+pub fn fresh(secret: str, code: str, name: str) -> Saved {
     Saved {
         secret: secret.clone(), code: code.clone(), address: "",
-        server: wire.Server { name: name.clone(), welcome: "Welcome to [b]${name}[/b]!", created: now },
+        server: wire.Server { name: name.clone(), welcome: "Welcome to [b]${name}[/b]!" },
         channels: [
             wire.Channel { id: 1, room: wire.Room { name: "Lobby", default: true } },
             wire.Channel { id: 2, room: wire.Room { name: "Away", about: "Nobody hears you in here.", silent: true } },
@@ -36,24 +36,10 @@ pub fn fresh(secret: str, code: str, name: str, now: u64) -> Saved {
     }
 }
 
-// The first version had groups where this one has roles.
-@derive(std.Json) priv struct OldServer { name: str, welcome: str }
-@derive(std.Json) priv struct OldRoom { name: str, topic: str }
-@derive(std.Json) priv struct OldChannel { id: u32, room: OldRoom }
-@derive(std.Json) priv struct OldKnown { uid: str, nick: str, groups: Vec<u32>, last: u64 }
-@derive(std.Json) priv struct Old { secret: str, address: str, server: OldServer, channels: Vec<OldChannel>, known: Vec<OldKnown> }
-priv const OLD_ADMINS: u32 = 6
-
-/// Reads what was saved. `code` is for a file from before there were any.
-pub fn load(dir: str, code: str) -> Option<Saved> needs { std.sys.Fs, std.sys.Stdio } {
+/// Reads what was saved.
+pub fn load(dir: str) -> Option<Saved> needs { std.sys.Fs, std.sys.Stdio } {
     let text = std.sys.Fs.read_text("$dir/server.json") catch { _ => return .None }
-    if (try std.json.decode<Saved>(text)).ok() is .Some(s) { return .Some(s) }
-    let old: Old = std.json.decode(text) catch { _ => { std.sys.Stdio.eprintln("uplinkd: $dir/server.json is damaged; move it away to start again"); return .None } }
-    let s = fresh(old.secret, code, old.server.name, 0)
-    s.address = old.address.clone()
-    s.server.welcome = old.server.welcome.clone()
-    for ch in old.channels { if ch.id > 2 { s.channels.push(wire.Channel { id: ch.id, room: wire.Room { name: ch.room.name.clone(), about: ch.room.topic.clone() } }); s.next = std.num.max(s.next, ch.id + 1) } }
-    for k in old.known { s.known.push(wire.Known { uid: k.uid.clone(), nick: k.nick.clone(), role: if k.groups.contains(OLD_ADMINS) { .Admin } else { .Member }, last: k.last, banned: false, address: "" }) }
+    let s: Saved = std.json.decode(text) catch { _ => { std.sys.Stdio.eprintln("uplinkd: $dir/server.json is damaged; move it away to start again"); return .None } }
     .Some(move s)
 }
 pub fn save(dir: str, s: Saved) needs { std.sys.Fs } fails { std.sys.IoError } {

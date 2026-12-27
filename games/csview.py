@@ -100,6 +100,6 @@ if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as tmp:
         hud.sheet(Path(tmp),1,hud.gold(ROOT/'cs16','cstrike',hud.CS,'weapon_'))
         raw = Path(tmp)/'1.rgba'
-        compact.compress((raw,target/'1.rgba.lzma',None,4))
+        (target/'1.rgba.lzma').write_bytes(compact.encode(raw.read_bytes()))
     for n, model in enumerate(GUNS[1],1):
         bake(Path(sys.argv[1])/'actors/1', n, model[2:])

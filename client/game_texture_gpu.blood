@@ -236,7 +236,6 @@ priv fn draw_textures(mut r: Renderer, rows: mac.Obj, frozen: [u8]) needs { mac.
         let file = mac.Sys.at(row,1)
         if mac.Sys.length(file) < 40 { continue }
         let _ = mac.Sys.copy_out(mut head,Metal.bytes(file),mac.size(20))
-        if std.bytes.load_u32_be(head,4) == 0x66747970 { continue }
         let .Some(z) = utx.shape(head[(if utx.tagged(head) { 4u64 } else { 0 })..]) else { continue }
         if z.w < 16 || z.h < 16 { continue }
         let pitch = (z.w+7)/8*8

@@ -115,49 +115,6 @@ fn digits(mut b: std.bytes.Bytes, value: u16, right: f32, y: f32, w: f32, h: f32
     }
 }
 
-priv fn gold_hud(mut b: std.bytes.Bytes, width: f32, p: wire.GamePlayer, tf: bool) {
-    let color: u32 = if tf { 0xffa000 } else { 0xffb000 }
-    let hp: u32 = if p.health <= 25 { 0xff2020 } else { color }
-    let cross: f32 = if tf { 32.0 } else { 24.0 }
-    let suit: f32 = if tf { 40.0 } else { 24.0 }
-    sprite(mut b, 10, 8.0, -24.0 - cross * 0.5, cross, cross, hp, 1.0, 1.0)
-    digits(mut b, p.health, 12.0 + cross + 60.0, -36.0, 20.0, 24.0, hp)
-    sprite(mut b, 13, 88.0 + cross, -44.0, 2.0, 40.0, color, 1.0, 0.5)
-    let x = 104.0 + cross
-    sprite(mut b, 11, x, -24.0 - suit * 0.5, suit, suit, color, 1.0, 1.0)
-    if p.armor > 0 {
-        sprite(mut b, 12, x, -24.0 - suit * 0.5, suit, suit, color, std.f32.min(1.0, p.armor.to_f32() / 100.0), 1.0)
-    }
-    digits(mut b, p.armor, x + suit + 64.0, -36.0, 20.0, 24.0, color)
-    if p.weapon > 1 && p.weapon <= 28 && !(tf && (p.weapon == 15 || p.weapon == 17 || p.weapon == 18)) {
-        let ammo: u32 = if p.flags & 2048 != 0 { 0xffffff } else if p.ammo == 0 { 0xff2020 } else { color }
-        digits(mut b, p.ammo, width - 40.0, -36.0, 20.0, 24.0, ammo)
-        sprite(mut b, 16 + p.weapon.to_u32(), width - 32.0, -36.0, 24.0, 24.0, ammo, 1.0, 1.0)
-    }
-    if p.flags & 128 != 0 { sprite(mut b, 14, 8.0, -112.0, 64.0, 64.0, 0xff4000, 1.0, 1.0) }
-    if p.flags & 32768 != 0 { sprite(mut b, 15, 72.0, -112.0, 64.0, 64.0, 0x80ff40, 1.0, 1.0) }
-}
-
-priv fn territory_hud(mut b: std.bytes.Bytes, width: f32, p: wire.GamePlayer) {
-    let hp: u32 = if p.health <= 25 { 0xff3030 } else { 0xffffff }
-    sprite(mut b, 63, 8.0, -104.0, 12.0, 96.0, 0x101010, 1.0, 0.8)
-    sprite(mut b, 63, 10.0, -102.0, 8.0, 92.0, 0xe03530, std.f32.min(1.0, p.health.to_f32() / 100.0), 0.9)
-    sprite(mut b, 10, 24.0, -32.0, 24.0, 24.0, hp, 1.0, 1.0)
-    digits(mut b, p.health, 96.0, -32.0, 16.0, 24.0, hp)
-    if p.role >= 1 && p.role <= 5 {
-        sprite(mut b, 48 + p.role.to_u32(), 28.0, -88.0, 48.0, 48.0, 0xffffff, 1.0, 1.0)
-    }
-    if p.armor > 0 {
-        sprite(mut b, 11, 104.0, -32.0, 24.0, 24.0, 0x90c0ff, 1.0, 1.0)
-        digits(mut b, p.armor, 176.0, -32.0, 16.0, 24.0, 0x90c0ff)
-    }
-    if p.weapon > 0 && p.weapon <= 24 {
-        let tint: u32 = if p.flags & 2048 != 0 { 0xffb000 } else { 0xffffff }
-        sprite(mut b, 16 + p.weapon.to_u32(), width - 112.0, -84.0, 96.0, 48.0, tint, 1.0, 1.0)
-        if p.weapon != 1 { digits(mut b, p.ammo, width - 16.0, -36.0, 20.0, 28.0, tint) }
-    }
-}
-
 fn draw_hud(hud: Hud, mut b: std.bytes.Bytes, e: mac.Obj, w: f32, h: f32, game: u8, p: wire.GamePlayer, tick: u32, icons: u8, scoped: bool, glow: TfcLamp, look: EtLook, wide: u64 = 0, zoom: f32 = 5.159) needs { mac.Sys, Metal } {
     if p.health == 0 || game > 3 || w <= 0.0 || h <= 0.0 { return }
     let scale = if game == 3 || game == 1 { cs_hud_scale(w,h) } else { std.f32.min(w / 640.0, h / 480.0) }

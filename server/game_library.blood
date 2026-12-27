@@ -26,7 +26,7 @@ pub fn library_fault(roots: [str], map: u16, pack: u64) -> Option<Fault> needs {
     let .Some(root) = library_root(roots, map) else {
         return .Some(Fault { log: "no files for map $map in ${roots[0]}; unpack uplinkd-games.tar.gz of this release there", say: "This server does not have the files for this map" })
     }
-    let text = std.sys.Fs.read_text("$root/pack.txt") catch { _ => return .None }
+    let text = std.sys.Fs.read_text("$root/pack.txt") catch { _ => return .Some(Fault { log: "$root/pack.txt is missing; unpack uplinkd-games.tar.gz of this release again", say: "This server's files for this map are incomplete" }) }
     let first = true
     let own = "$map/"
     for line in text.split("\n") {
@@ -51,16 +51,15 @@ pub fn library_fault(roots: [str], map: u16, pack: u64) -> Option<Fault> needs {
     .None
 }
 
-/// What a player is told when they come: are there maps, and of which pack.
-pub fn library_state(roots: [str]) -> (bool, u64) needs { std.sys.Fs } {
-    if roots.is_empty() { return (true, 0) }
+/// What a player is told when they come: the pack the maps here belong to, or 0 without any.
+pub fn library_pack(roots: [str]) -> u64 needs { std.sys.Fs } {
     for map in 0..1024u64 {
         if !valid_map(map.to_u16()) { continue }
         let .Some(root) = library_root(roots, map.to_u16()) else { continue }
-        let text = std.sys.Fs.read_text("$root/pack.txt") catch { _ => return (true, 0) }
-        return (true, wire.pack_id(text))
+        let text = std.sys.Fs.read_text("$root/pack.txt") catch { _ => return 0 }
+        return wire.pack_id(text)
     }
-    (false, 0)
+    0
 }
 
 /// One line for the log when the server starts.
@@ -72,6 +71,6 @@ pub fn library_line(roots: [str]) -> str needs { std.sys.Fs } {
         if library_root(roots, map.to_u16()) is .Some(root) { count += 1; if from.is_empty() { from = root } }
     }
     if count == 0 { return "uplinkd: no games: there are no maps in ${roots[0]}" }
-    let text = std.sys.Fs.read_text("$from/pack.txt") catch { _ => return "uplinkd: games: $count maps in $from, without pack.txt, so their version is not checked" }
+    let text = std.sys.Fs.read_text("$from/pack.txt") catch { _ => return "uplinkd: no games: $from has $count maps and no pack.txt; unpack uplinkd-games.tar.gz of this release again" }
     "uplinkd: games: $count maps in $from, for pack ${wire.pack_name(wire.pack_id(text))}"
 }

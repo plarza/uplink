@@ -109,8 +109,6 @@ pub fn parse(s: str) -> Vec<Run> {
     plain(s[from..s.len()].clone(), look, url, mut out)
     out
 }
-/// The words alone.
-pub fn strip(s: str) -> str { let o = ""; for r in parse(s) { o.push(r.text) }; o }
 /// Someone's name inside a message, safe from being read as formatting.
 pub fn quote(s: str) -> str { s.replace("[", "\u{ff3b}") }
 

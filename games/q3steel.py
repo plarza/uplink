@@ -44,6 +44,7 @@ def cells(data):
 def main(root):
     files, _ = patched()
     out = root/'files/arena'
+    out.mkdir(parents=True, exist_ok=True)
     total = 0
     for row in Path(__file__).with_name('maps.tsv').read_text().splitlines():
         ident, game, stem = row.split()

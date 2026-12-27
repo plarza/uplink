@@ -24,7 +24,7 @@ spec.loader.exec_module(tf)
 H,G = tf.NAMES
 
 
-def share(home, cold=False):
+def share(home):
     """The pack once unpacked, cloned for every client."""
     ready = Path(os.environ['UPLINK_TEST_PACK'])
     cache = Path(home)/'Fun'

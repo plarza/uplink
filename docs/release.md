@@ -8,4 +8,4 @@
 - Every map is its own lobby with up to 64 players: endless deathmatch, join and leave when you like, and your call goes on
 - Each game has its own menus, characters, weapons, sounds, scoreboard and typed chat
 - Voice no longer skips when the Mac is busy
-- The server and the app must both be 0.4.0 to play. Calls still work with 0.3 versions
+- 0.4.1 drops everything kept for earlier versions. Apps before 0.4.1 cannot join a 0.4.1 server, for calls or games, and are told to update

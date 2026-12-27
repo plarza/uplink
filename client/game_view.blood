@@ -62,9 +62,9 @@ fn likely_map(c: Conn, g: u64) -> u16 {
 }
 
 /// Why this app cannot play on a server, before anything is downloaded for it.
-fn games_closed(ready: bool, pack: u64) -> str {
-    if !ready { return "No game files on this server" }
-    if pack != 0 && pack != wire.pack_id(PACK.2) { return "Other game version: update app and server" }
+fn games_closed(pack: u64) -> str {
+    if pack == 0 { return "No game files on this server" }
+    if pack != wire.pack_id(PACK.2) { return "Other game version: update app and server" }
     ""
 }
 /// Shows it where the games are chosen.
@@ -103,8 +103,12 @@ fn enter_lobby(mut a: App, map: u16) needs { mac.Sys } {
     // A deferred tree join finishes before the server membership reply.
     // Stay in the tree during that gap instead of flashing a title menu.
     if a.conns[at].arena == wire.NO_MAP && a.conns[at].game_menu == 0 { a.conns[at].choosing = false }
-    let skin = a.skins[g]
-    if skin == 1 { a.up(.Play { map }) } else { a.up(.PlayAs { map, skin }) }
+    a.play(map)
+}
+/// Asks the server for a place on a map as the chosen character, or to leave with NO_MAP.
+fn App.play(mut a: App, map: u16) {
+    let skin = if map == wire.NO_MAP { 1u8 } else { a.skins[(map/256).to_u64()] }
+    a.up(.Play { map, skin, pack: wire.pack_id(PACK.2) })
 }
 
 enum FunRow {
@@ -363,28 +367,4 @@ fn game_screen(mut k: kit.Kit, mut a: App, b: gfx.Box) needs { mac.Sys } {
     if g == 1 { menu_cs(mut k,mut a,b); return }
     if g == 2 { menu_et(mut k,mut a,b); return }
     if g == 3 { menu_tfc(mut k,mut a,b); return }
-}
-
-// Only used when a title reports incomplete menu resources. Never silently
-// substitute a different menu, or trap the user inside a live session.
-fn menu_fallback(mut k: kit.Kit, mut a: App, b: gfx.Box, g: u64) needs { mac.Sys } {
-    let at = a.at
-    if a.conns[at].arena == wire.NO_MAP {
-        // What the server said matters more.
-        if a.conns[at].denied.is_empty() { a.conns[at].denied = "Missing menu files for ${TITLES[g]}" }
-        a.conns[at].game_list = true
-        a.conns[at].game_menu = 0
-        a.conns[at].menu_screen = 0
-        k.wake(k.now+1)
-        return
-    }
-    let x = b.x+b.w*0.5
-    let y = b.y+b.h*0.5
-    k.c.fill(b,gfx.ink(0).fade(0.72))
-    let label = "Menu files unavailable. Escape resumes play."
-    let _ = k.mid(label,x-k.l.width(label,kit.BASE)*0.5,y-16.0,kit.BASE,kit.WHITE)
-    let leave = gfx.box(x-64.0,y,128.0,32.0)
-    let _ = k.mid("Leave match",x-k.l.width("Leave match",kit.BOLD)*0.5,y+16.0,kit.BOLD,kit.WHITE)
-    if k.over(leave) { k.cursor = .Hand }
-    if k.click(kit.id("missing menu leave"),leave) { a.up(.Play { map: wire.NO_MAP }) }
 }

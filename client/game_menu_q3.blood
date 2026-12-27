@@ -133,7 +133,7 @@ fn qmain(mut k: kit.Kit, mut a: App, v: MenuSpace, live: bool) {
         qprop(mut k,a,v,label,320.0,y,if live { 0.75 } else { 1.0 },false,i == focus+start)
         if i != focus+start { continue }
         if k.pressed(v.rect(176.0,y,288.0,step)) || k.take_key(kit.RETURN) {
-            if i == 4 && live { a.up(.Play { map: wire.NO_MAP }) }
+            if i == 4 && live { a.play(wire.NO_MAP) }
             else if i == 4 || i == 0 { menu_back(mut a.conns[at]) }
             else if i == 1 { a.conns[at].game_menu = SCORES }
             else if i == 2 { a.conns[at].game_menu = MAPS }

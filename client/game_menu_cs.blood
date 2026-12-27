@@ -238,7 +238,7 @@ fn cs_scores(mut k: kit.Kit, mut a: App, v: MenuSpace) needs { mac.Sys } {
 }
 
 fn menu_cs(mut k: kit.Kit, mut a: App, b: gfx.Box) needs { mac.Sys } {
-    if a.cs_art.fonts.len() != 4 { menu_fallback(mut k,mut a,b,1); return }
+    if a.cs_art.fonts.len() != 4 { return }
     let at = a.at
     let page = a.conns[at].game_menu
     let live = a.conns[at].arena != wire.NO_MAP
@@ -255,7 +255,7 @@ fn menu_cs(mut k: kit.Kit, mut a: App, b: gfx.Box) needs { mac.Sys } {
         cs_bevel(mut k,close,k.over(close),0x4c5844)
         a.cs_art.label(mut k,v,3,"Cancel",426.0,260.0,56.0,0xffffff)
         if k.pressed(close) {
-            a.up(.Play { map: a.conns[at].arena })
+            a.play(a.conns[at].arena)
             a.conns[at].game_menu = MAPS
             k.wake(k.now+1)
         }
@@ -392,7 +392,7 @@ fn menu_cs(mut k: kit.Kit, mut a: App, b: gfx.Box) needs { mac.Sys } {
     if chosen == 254 { return }
     menu_sound(mut a,"fx1_buttonclick")
     if chosen == 255 {
-        if live { a.up(.Play { map: wire.NO_MAP }) } else { menu_back(mut a.conns[at]) }
+        if live { a.play(wire.NO_MAP) } else { menu_back(mut a.conns[at]) }
     } else if chosen == 0 { menu_back(mut a.conns[at]) }
     else if page >= 8 {
         if page == 13 && !wire.cs_owned(owned,chosen) { return }

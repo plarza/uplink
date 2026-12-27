@@ -1,0 +1,42 @@
+namespace uplink
+
+// The client's own decoders as a command, for the pack builder and the test profiles.
+
+/// Each line of the index is the place and length of one picture in the file.
+priv fn pictures(file: str, index: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let bank = std.sys.Fs.read(file) catch { _ => return false }
+    let list = std.sys.Fs.read_text(index) catch { _ => return false }
+    let .Some(t) = utx.tables(bank) else { return false }
+    let ok = true
+    for line in list.lines() {
+        if line.is_empty() { continue }
+        let f: Vec<str> = line.split(" ")
+        let at = std.num.parse_u64(f[0]) ?? bank.len()
+        let n = if f.len() == 2 { std.num.parse_u64(f[1]) ?? 0 } else { 0 }
+        if at > bank.len() || n > bank.len()-at || utx.decode(t,bank[at..at+n]).is_none() { std.sys.Stdio.eprintln("bad picture $line"); ok = false }
+    }
+    ok
+}
+
+priv fn shape(file: str, out: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let src = std.sys.Fs.read(file) catch { _ => return false }
+    let made = if src.len() > 4 && std.bytes.load_u32_le(src,0) == 0x31525455 { resource(src) } else { utx.geometry(src) }
+    let .Some(raw) = move made else { return false }
+    (try std.sys.Fs.write(out,raw)).is_ok()
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let a = std.os.args()
+        if a.len() != 3 {
+            std.sys.Stdio.eprintln("usage: upa --unpack ARCHIVE STAGE | --shape FILE OUT | --pictures FILE INDEX")
+            return 2
+        }
+        let ok = if a[0] == "--unpack" { unpack_archive(a[1],a[2]) }
+            else if a[0] == "--shape" { shape(a[1],a[2]) }
+            else { a[0] == "--pictures" && pictures(a[1],a[2]) }
+        if ok { return 0 }
+        std.sys.Stdio.eprintln("${a[0]} ${a[1]} failed")
+        1
+    }
+}

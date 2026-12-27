@@ -187,22 +187,6 @@ pub fn tfc_vision(before: u32, seq: u32) -> u32 {
 
 pub fn tfc_tube(w: u8) -> bool { w == 2 || w == 3 || (w >= 6 && w <= 8) }
 
-pub fn tfc_tip(role: u8) -> str {
-    match role {
-        1 => "F  Caltrops    G  Concussion    Touch a spy to reveal",
-        2 => "Hold fire to charge    Release to shoot    Right click to zoom",
-        3 => "F  Grenade    G  Nail grenade    Right click to reload",
-        4 => "Right click to detonate pipes    Hold M on the ground to plant a detpack",
-        5 => "Right click for medikit    G  Concussion    Health regenerates",
-        6 => "Hold right click to spin the cannon    G  Cluster grenade",
-        7 => "Right click for flamethrower    G  Napalm",
-        8 => "Right click with knife to hide    G  Gas grenade",
-        9 => "Right click with spanner to build    Strike sentry to repair or upgrade",
-        10 => "Crowbar only",
-        _ => "",
-    }
-}
-
 /// The shared player rig names its ten holds by a Counter-Strike weapon that
 /// uses each. games/tfcrig.py fills those slots, in order, with onehanded,
 /// shotgun, mp5, rpg, egon, autosniper, medkit, knife, crowbar and ac.

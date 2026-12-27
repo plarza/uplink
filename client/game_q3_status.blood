@@ -7,8 +7,6 @@ struct Q3Status {
     pickup: u8 = 0, picked: u32 = 0
     // Awards wait for each other: which, how many so far, and when each is shown.
     medals: Vec<(u8,u32,u32)> = [], won: [u32; 3] = [0; 3], silent: f32 = 0.0
-    // Whoever was last in the crosshair, and a use key with nothing to use.
-    aimed: str = "", aimed_at: u32 = 0, idle: bool = false, idled: u32 = 0
 }
 
 fn Q3Status.award(mut o: Q3Status, code: u8, tick: u32) {
@@ -29,7 +27,6 @@ fn q3_status_models(mut r: Renderer, e: mac.Obj, scene: game_host.Scene, w: f32,
         let code = p.role&63
         if code >= 2 && code <= 32 { r.q3_status.pickup = code; r.q3_status.picked = scene.tick }
         if code >= 33 && code <= 35 { r.q3_status.award(code,scene.tick) }
-        if code == 37 { r.q3_status.idle = true; r.q3_status.idled = scene.tick }
     }
     if p.health == 0 { r.q3_status.hurt = -1.0; if !scene.q3_names.is_empty() { q3_tab_heads(mut r,e,scene,w,h) }; return 0 }
     let now = Metal.sky_time()
@@ -41,19 +38,6 @@ fn q3_status_models(mut r: Renderer, e: mac.Obj, scene: game_host.Scene, w: f32,
     let mask = 0u8
     let .Some(q) = std.mem.replace(mut r.arena,.None) else { return 0 }
     let now0 = q.time
-    // CG_ScanForCrosshairEntity: anybody in the open whom no shell hides.
-    let way = cs_along(scene.eye)
-    let near: f32 = 131072.0
-    let seen = 0u16
-    for f in scene.snapshot.players {
-        if f.id == p.id || f.health == 0 { continue }
-        let d = tfc_pierce((f.x-scene.eye.x,f.y-scene.eye.y,f.z-scene.eye.z),way,if f.flags&2 != 0 { 40.0 } else { 56.0 })
-        if d < near { near = d; seen = if f.flags&32 != 0 { 0 } else { f.id } }
-    }
-    if seen != 0 {
-        let clear = if q.world.terrain is .Some(t) { t.q3_ray([scene.eye.x,scene.eye.y,scene.eye.z],[way.0*near,way.1*near,way.2*near]).0 >= 1.0 } else { false }
-        if clear { r.q3_status.aimed = tfc_called(scene,seen); r.q3_status.aimed_at = scene.tick }
-    }
     for j in 0..3u64 {
         if j == 0 && (p.weapon < 2 || p.weapon > 9) { continue }
         if j == 2 && p.armor == 0 { continue }

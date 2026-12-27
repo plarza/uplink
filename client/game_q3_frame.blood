@@ -103,7 +103,6 @@ fn Arena.events(mut q: Arena, scene: game_host.Scene) needs { Metal } {
                         q.plum = p.z
                         q.fx.push(ArenaLocal { kind: ArenaKind.Plum, x: p.x, y: p.y, z, shader: q.sprite(34), start: q.time, end: q.time+4.0 })
                     }
-                    a.died = q.time
                     a.death = (q.chance()*2.99).to_u64()
                     if p.owned&1099511627776 != 0 { q.gib(p) }
                     if local { q.facing = q3_killer(p,frame) }

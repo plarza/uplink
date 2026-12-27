@@ -98,7 +98,7 @@ fn App.lose(mut a: App, i: u64) {
     let id = a.conns[i].id
     let room = if a.conns[i].before_call != 0 { a.conns[i].before_call } else { a.conns[i].here() }
     if a.conns[i].channel(room) is .Some(ch) { a.conns[i].back = ch.room.name.clone() }
-    for j in mut a.conns[i].jobs { if !j.over { j.over = true; j.why = "connection lost" } }
+    for j in mut a.conns[i].jobs { if !j.over { j.over = true } }
     a.sharing.clear()
     a.sounds.push(.Gone { conn: id, who: .None })
     a.shows.push(.Gone { conn: id })
@@ -187,13 +187,8 @@ fn App.heard(mut a: App, i: u64, move down: wire.Down) {
         .Playing { id: who, map } => a.conns[i].membership(who, map)
         .GameSaid { from, map, text, side, dead } => if a.conns[i].arena == map && a.conns[i].heard.len() < 64 { a.conns[i].heard.push(Heard { from, text: move text, side, dead }) }
         .GameDenied { why, .. } => { a.conns[i].denied = move why; a.conns[i].choosing = true }
-        .Games { ready, pack } => {
-            a.conns[i].closed = games_closed(ready, pack)
-            a.orders.push(.Say { conn: id, up: .Pack { id: wire.pack_id(PACK.2) } })
-        }
-        .Welcome { you: me, server, code, channels, clients } => {
-            // Servers from before the games never say more than this.
-            a.conns[i].closed = "This server needs an update for games"
+        .Welcome { you: me, server, code, channels, clients, pack } => {
+            a.conns[i].closed = games_closed(pack)
             a.conns[i].reset_games()
             a.conns[i].you = me
             a.conns[i].channels = channels
@@ -377,7 +372,7 @@ fn App.heard(mut a: App, i: u64, move down: wire.Down) {
         }
         .JobFailed { job, why } => {
             a.sharing.retain { f => f.0 != job }
-            for n in 0..a.conns[i].jobs.len() { if a.conns[i].jobs[n].id == job { a.conns[i].jobs[n].over = true; a.conns[i].jobs[n].why = why.clone(); let name = a.conns[i].jobs[n].name.clone(); a.write(i, "wrong", "${bold(name)}: ${rich.quote(why)}", WRONG) } }
+            for n in 0..a.conns[i].jobs.len() { if a.conns[i].jobs[n].id == job { a.conns[i].jobs[n].over = true; let name = a.conns[i].jobs[n].name.clone(); a.write(i, "wrong", "${bold(name)}: ${rich.quote(why)}", WRONG) } }
             a.sound("filetransfer_failed")
         }
         .Health { client, health } => { a.pings.retain { p => p.0 != client }; a.pings.push((client, health)); if a.pings.len() > 64 { a.pings.drop_front(32) } }
@@ -547,7 +542,6 @@ pub fn App.sound_news(mut a: App, n: audio.News) {
         .Me { talking } => if a.live() { let you = a.conns[a.at].you; a.conns[a.at].talking.retain { t => t != you }; if talking { a.conns[a.at].talking.push(you) } }
         .Level { db } => a.level = db
         .Speaks { conn, who, on } => if a.conn(conn) is .Some(i) { a.conns[i].talking.retain { t => t != who }; if on { a.conns[i].talking.push(who) } }
-        .Devices { list } => a.devices = list.clone()
         .Problem { mic, why } => {
             if mic { a.no_mic = if why.is_empty() { "" } else { "Microphone unavailable" }; a.tell_status() }
             if !why.is_empty() && a.conns.len() > 0 { a.write(a.at, "wrong", if mic { "Microphone unavailable. Check access in System Settings > Privacy & Security > Microphone." } else { "Speakers unavailable" }, WRONG) }
