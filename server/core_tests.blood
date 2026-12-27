@@ -355,7 +355,7 @@ test "sixty fifth player keeps their previous lobby until a slot opens" {
     }
 }
 
-priv fn route_intent(mut c: Core, i: u64, map: u16, n: u32) {
+priv fn route_intent(mut c: Core, i: u64, map: u16, n: u32) needs { std.sys.Clock } {
     let data = std.bytes.Bytes.new()
     data.push_u16_le(map)
     data.push_u32_le(n)

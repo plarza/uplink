@@ -134,16 +134,23 @@ priv fn run(a: Args) -> Option<str> needs { std.sys.Fs, std.sys.Stdio, std.sys.R
     let why: Option<str> = .None
     let cpu = reserve_cpu()
     let jobs = std.sync.Channel.new<Launch>(256)
+    let desks = std.sync.Channel.new<i32>(4)
+    let place = scribe_place(a.dir)
+    std.sys.Stdio.eprintln(if place is .Some(p) { "uplinkd: transcripts: ${p.1}" } else { "uplinkd: no transcripts: there is no uplinkd-scribe with a model" })
     scope {
         let launches = fork { launcher(jobs, a.dir, cpu, a.trace_matches) }
         let watch = fork { mapper(a, shown, token, quit) }
-        why = serve(mut core, stop, fd4, fd6, jobs)
+        let keeper = fork { scribe_keeper(desks, place) }
+        why = serve(mut core, stop, fd4, fd6, jobs, desks, place.is_some())
         if !jobs.is_closed() { std.sync.Channel.close(jobs) }
+        if !desks.is_closed() { std.sync.Channel.close(desks) }
         std.sync.Channel.close(quit)
         launches.join_ok()
         watch.join_ok()
+        keeper.join_ok()
     }
     std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move desks)
     std.sync.Channel.release(move quit)
     why
 }
@@ -163,7 +170,7 @@ priv fn mapper(a: Args, s: Saved, token: str, quit: std.sync.Channel<bool>) need
     }
 }
 
-priv fn serve(mut core: Core, stop: std.sys.SignalWatcher, fd4: std.os.Fd, fd6: std.os.Fd, jobs: std.sync.Channel<Launch>) -> Option<str> needs { MatchOS, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Signals } {
+priv fn serve(mut core: Core, stop: std.sys.SignalWatcher, fd4: std.os.Fd, fd6: std.os.Fd, jobs: std.sync.Channel<Launch>, desks: std.sync.Channel<i32>, scribes: bool) -> Option<str> needs { MatchOS, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Signals } {
     let poll = std.sys.Poll.open() catch { _ => return .Some("no poller") }
     defer { let _ = try std.sys.Poll.close(mut poll) }
     let read = std.sys.Interest.of(.Readable)
@@ -173,6 +180,7 @@ priv fn serve(mut core: Core, stop: std.sys.SignalWatcher, fd4: std.os.Fd, fd6: 
     let events: Vec<std.sys.PollEvent> = []
     let got = std.bytes.Bytes.with_capacity(65536)
     let games: Vec<Match> = []
+    let scribe = Scribe.new(scribes)
     let packet = std.bytes.Bytes.with_capacity(2048)
     let wait: u64 = 0
     loop {
@@ -182,6 +190,7 @@ priv fn serve(mut core: Core, stop: std.sys.SignalWatcher, fd4: std.os.Fd, fd6: 
         // Only so many at a time, so that everything else has its turn; what is left wakes the next look.
         for e in events {
             if e.token.raw >= 1024 { for m in mut games { if m.map.to_u64() + 1024 == e.token.raw { m.ready = true; break } }; continue }
+            if e.token.raw == 2 { scribe.ready = true; continue }
             if e.token.raw == 1 { stopped = (std.sys.Signals.try_recv(stop) catch { _ => .None }).is_some(); continue }
             // One full lobby per socket before revisiting timers, worker
             // control and the other address family under continuous traffic.
@@ -193,6 +202,8 @@ priv fn serve(mut core: Core, stop: std.sys.SignalWatcher, fd4: std.os.Fd, fd6: 
         }
         if stopped {
             for m in games { m.stop(mut poll) }
+            scribe.stop(mut core, mut poll)
+            std.sync.Channel.close(desks)
             std.sync.Channel.close(jobs)
             core.close(std.sys.Clock.now())
             post(mut core, fd4, fd6)
@@ -210,6 +221,7 @@ priv fn serve(mut core: Core, stop: std.sys.SignalWatcher, fd4: std.os.Fd, fd6: 
         wait = core.tick(turn)
         post(mut core, fd4, fd6)
         matches(mut games, jobs, mut core, mut poll, mut packet, mut wait)
+        scribe.turn(mut core, desks, mut poll, mut wait)
         post(mut core, fd4, fd6)
         // Deadlines were measured before packet encryption and UDP writes.
         if wait != 0 { wait -= std.num.min(wait, wire.since(std.sys.Clock.now(), turn)) }

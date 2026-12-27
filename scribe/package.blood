@@ -1,0 +1,12 @@
+/// The scribe: writes down what people say. A program of its own beside the server, so that nothing it does is ever heard.
+Package {
+    name: "scribe"
+    entry: "scribe.main"
+    deps: [Dep { name: "wire", caps: [.Random] }]
+    caps: [.Clock, .Env, .Fs, .Scheduler, .Stdio, .Random]
+    ffi: Ffi {
+        symbols: ["scribe_open", "scribe_run", "opus_decoder_create", "opus_decoder_destroy", "opus_decode_float", "send", "recv", "poll", "scribe_idle"]
+        macos: Link { libs: ["scribe", "c++"], frameworks: ["Accelerate"], lib_dirs: ["lib/macos"] }
+        linux: Link { libs: ["scribe"] }
+    }
+}

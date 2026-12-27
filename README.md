@@ -19,6 +19,7 @@
 - Light and dark, by itself or as you choose
 - Private calls, camera, direct messages and file sharing
 - Voice isolation, echo cancellation, deafen, global push-to-talk and per-person volume
+- Transcripts of what is said, by name and word for word, written on your own server and kept: read along, scroll back, export
 - Recording, pokes and spoken announcements
 - Encrypted connections
 - [Fun](docs/fun.md): Quake III Arena, Counter-Strike 1.6, Enemy Territory and Team Fortress Classic in the channel list, up to 64 players a map, beside the call
@@ -65,6 +66,8 @@ To invite someone, use the Invite button in the app, or run:
 
 To host games, also unpack [uplinkd-games.tar.gz](https://github.com/plarza/uplink/releases/latest/download/uplinkd-games.tar.gz) (24 MB) in the `--dir` folder.
 
+To write transcripts, put [uplinkd-scribe](https://github.com/plarza/uplink/releases/latest) for your processor beside `uplinkd`, under that name, and [the model](server/scribe.json) in the same folder as `scribe.gguf` (475 MB, English). It needs an x86-64 processor from 2013 or later or a 64-bit ARM one from 2018 or later, takes only time that nothing else wants, and sends nothing anywhere. Four cores of a 2018 desktop processor write ten times as fast as people talk. Admins turn it off for a channel in Edit Channel. Transcripts are in `transcripts` in the `--dir` folder, one file a channel and day.
+
 If your router doesn't support NAT-PMP or UPnP, forward UDP 9987 to the server.
 
 ### NixOS
@@ -76,6 +79,7 @@ services.uplink = {
   enable = true;
   address = "voice.example.com:443";
   share443 = true;
+  transcripts = true; # the default
 };
 ```
 

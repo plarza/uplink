@@ -51,7 +51,8 @@ pub fn build(a: uplink.App, n: u64) -> Vec<kit.Item> {
         2 => tidy([
             (live, kit.item("Find...", "Ctrl+F", "find", .Find)),
             (live && !a.conns[a.at].watching.is_empty(), kit.item(if a.apart { "Return Stream to Main Window" } else { "Pop Out Stream" }, "", "screen_s", .Theatre)),
-            (live && a.conns[a.at].tab >= 2, kit.item("Close Chat", "Ctrl+W", "close", .CloseTab)),
+            (live && a.conns[a.at].transcript().is_some(), kit.item("Export Transcript...", "", "transcript", .Export)),
+            (live && a.conns[a.at].tabs[a.conns[a.at].tab].room == .Private, kit.item("Close Chat", "Ctrl+W", "close", .CloseTab)),
             (live && !a.conns[a.at].watching.is_empty() && !a.apart, kit.item("Details over Stream", "", "", .Details).ticked(a.set.details)),
             (true, kit.rule()),
             (true, kit.more("Appearance", "", looks(a))),

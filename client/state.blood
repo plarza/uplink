@@ -90,9 +90,10 @@ pub fn read_settings(text: str) -> Option<Settings> {
 
 // ---- Chat ----
 
-pub struct Line { pub icon: str, pub clock: str, pub runs: Vec<rich.Run>, pub ink: gfx.Ink, wide: f32, rows: Vec<Vec<rich.Part>> }
-@derive(Copy, Eq) pub enum Room { Activity, Channel, Private }
-pub struct Tab { pub room: Room, pub uid: str, pub title: str, pub lines: Vec<Line>, pub unread: u32, pub draft: str, pub sent: Vec<str>, pub back: u64, pub stick: bool }
+/// `at` and `key` are for the transcript: when it was said, and which unfinished thing it is.
+pub struct Line { pub icon: str, pub clock: str, pub runs: Vec<rich.Run>, pub ink: gfx.Ink, wide: f32, rows: Vec<Vec<rich.Part>>, at: u64 = 0, key: u64 = 0 }
+@derive(Copy, Eq) pub enum Room { Activity, Channel, Transcript, Private }
+pub struct Tab { pub room: Room, pub uid: str, pub title: str, pub lines: Vec<Line>, pub unread: u32, pub draft: str, pub sent: Vec<str>, pub back: u64, pub stick: bool, grew: u64 = 0 }
 pub fn Tab.new(room: Room, title: str) -> Tab { Tab { room, uid: "", title: title.clone(), lines: [], unread: 0, draft: "", sent: [], back: 0, stick: true } }
 
 // ---- One server ----
@@ -143,6 +144,8 @@ pub struct Conn {
     pub pick: Pick
     pub tabs: Vec<Tab>
     pub tab: u64
+    /// Where the transcript goes on before what is here, whether that was asked for, and whether the server knows it is open.
+    older: str = "", asking: bool = false, along: bool = false, was_reading: bool = false
     /// Who is talking now.
     pub talking: Vec<u16>
     pub people: Vec<wire.Known>
@@ -272,6 +275,8 @@ pub struct App {
     pub caret_back: u64
     /// The file being saved or sent: connection, channel, path and size.
     pub want_file: (u32, u32, str, u64)
+    /// The transcript being saved.
+    pub export: Option<Export> = .None
     /// Files being sent that the channel is told of once they are there: job, channel, name and size.
     pub sharing: Vec<(u32, u32, str, u64)>
     /// A key wanted for a shortcut, and the one that was pressed.
@@ -307,7 +312,7 @@ pub struct App {
 /// Chat text being selected, from one place to another: line, then letter.
 @derive(Copy, Eq) pub struct Select { pub from: (u64, u64), pub to: (u64, u64), pub on: bool }
 
-@derive(Copy, Eq) pub enum Kind { Main, Theatre, Connect, Settings, RoomEdit, ServerEdit, People, Files, Share, Invite, Ring, Poked, Prompt, Confirm, Guide, About }
+@derive(Copy, Eq) pub enum Kind { Main, Theatre, Connect, Settings, RoomEdit, ServerEdit, People, Files, Share, Invite, Export, Ring, Poked, Prompt, Confirm, Guide, About }
 /// What a dialog holds until it is confirmed: words, numbers and ticks, in the order its drawing uses them.
 pub struct Sheet { pub kind: Kind, pub title: str, pub conn: u32, pub s: Vec<str>, pub n: Vec<u64>, pub b: Vec<bool>, pub f: Vec<f32>, pub cmd: act.Cmd, pub fresh: bool, pub done: bool, pub mark: u32 }
 pub fn sheet(kind: Kind, title: str) -> Sheet { Sheet { kind, title: title.clone(), conn: 0, s: [], n: [], b: [], f: [], cmd: .None, fresh: true, done: false, mark: 0 } }

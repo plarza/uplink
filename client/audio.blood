@@ -956,7 +956,8 @@ priv fn stop_tape(move t: Tape) needs { std.sys.Fs } {
 
 pub fn Lines.close(move l: Lines) { let Lines { orders, net: n, waker, .. } = move l; std.sync.Receiver.release(move orders); std.sync.Sink.release(move n); net.drop_bell(move waker) }
 /// Plays the devices' part in a test, 128 frames at a time as they would, on a thread of its own.
-pub fn pretend(mic: std.sync.Shared<Ring>, ears: std.sync.Shared<Ring>, bell: mac.Obj, mouth_bell: mac.Obj) needs { Core, mac.Low, std.sys.Clock, std.sys.Stdio } {
+/// With `speech`, 16 bits at 48 kHz, the microphone hears that once instead of a hum.
+pub fn pretend(mic: std.sync.Shared<Ring>, ears: std.sync.Shared<Ring>, bell: mac.Obj, mouth_bell: mac.Obj, speech: Vec<u8>) needs { Core, mac.Low, std.sys.Clock, std.sys.Stdio } {
     real_time(2048)
     let base = Timebase { numer: 1, denom: 1 }
     let _ = Core.timebase(mut base)
@@ -965,6 +966,7 @@ pub fn pretend(mic: std.sync.Shared<Ring>, ears: std.sync.Shared<Ring>, bell: ma
     let tone: Vec<f32> = []
     for i in 0..300u64 { tone.push(trial.voice(i)) }
     let asked: u64 = 0
+    let spoken: u64 = 0
     // A gap is the app's own only if this pretend device has itself been on
     // time for a while. Waking late, it wants several blocks in one go, which
     // no real device does and no mixer could have kept ready.
@@ -985,7 +987,8 @@ pub fn pretend(mic: std.sync.Shared<Ring>, ears: std.sync.Shared<Ring>, bell: ma
         if state % 16 == 0 { stood = std.sys.Clock.now() / 1000 * 48 / 1000 / 128 }
         let now = std.sys.Clock.now()
         if state % 16 == 2 {
-            for i in 0..128u64 { m[i] = if trial.speaks(at) { tone[(stood * 128 + i) % 300] } else { 0.0 } }
+            if !speech.is_empty() { for i in 0..128u64 { m[i] = if spoken * 2 + 1 < speech.len() { std.bytes.load_u16_le(speech, spoken * 2).to_i16().to_f32() / 32768.0 } else { 0.0 }; spoken += 1 } }
+            else { for i in 0..128u64 { m[i] = if trial.speaks(at) { tone[(stood * 128 + i) % 300] } else { 0.0 } } }
             push_ring(mic, m)
             let _ = mac.Low.signal(mouth_bell)
         }

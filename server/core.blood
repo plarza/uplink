@@ -33,6 +33,8 @@ pub struct Peer {
     jobs: Vec<Job>
     said: f64
     said_at: u64
+    /// Whether they have the transcript open.
+    along: bool = false
     /// When they last said something in a match.
     spoke: u64 = 0
     gone: bool
@@ -54,6 +56,12 @@ pub struct Core {
     pub says: Vec<GameLine> = []
     /// Where the maps are. Empty in tests, which need none.
     pub library: Vec<str>
+    /// What is on its way to the scribe, and whose voices it knows.
+    pub notes: Vec<std.bytes.Bytes> = []
+    pub scribe: bool = false
+    vocals: Vec<Vocal> = []
+    next_vocal: u32 = 1
+    along: bool = false
     dirty: bool
     saved_at: u64
     scratch: std.bytes.Bytes
@@ -245,6 +253,7 @@ fn Core.enter(mut c: Core, i: u64, hello: wire.Hello) needs { std.sys.Clock, std
         if !c.peers[j].gone && map != wire.NO_MAP { c.tell(i, .Playing { id: c.peers[j].client.id, map }) }
     }
     c.recall(i)
+    c.recite(i)
     let mine: Vec<wire.Past> = []
     for m in c.saved.letters { if m.to == uid { mine.push(m.line.clone()) } }
     if !mine.is_empty() { c.saved.letters.retain { m => m.to != uid }; c.tell(i, .Past { lines: mine, letters: true }) }
@@ -274,8 +283,10 @@ fn Core.leave(mut c: Core, i: u64, why: wire.Why, by: str, reason: str) needs { 
     let channel = c.peers[i].client.channel
     c.stop_ringing(i)
     c.clear_game(i)
+    c.hush(i)
     c.tell_all(.Went { id, why, by: by.clone(), reason: reason.clone() })
     c.peers[i].gone = true
+    c.mind_along()
     if c.known(c.peers[i].client.uid) is .Some(k) { c.saved.known[k].last = unix(); c.dirty = true }
     for p in mut c.peers { p.watching.retain { w => w.0 != id } }
     note("client disconnected '${c.peers[i].client.nick}': ${if reason.is_empty() { "leaving" } else { reason }}")
@@ -310,7 +321,7 @@ fn Core.drop_room(mut c: Core, id: u32, by: str) needs { std.sys.Stdio, std.sys.
     note("channel '$name' deleted")
 }
 
-fn Core.move_to(mut c: Core, j: u64, channel: u32, why: wire.Why, by: str) needs { std.sys.Stdio, std.sys.Fs } {
+fn Core.move_to(mut c: Core, j: u64, channel: u32, why: wire.Why, by: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
     let was = c.peers[j].client.channel
     if was == channel { return }
     let id = c.peers[j].client.id
@@ -320,6 +331,8 @@ fn Core.move_to(mut c: Core, j: u64, channel: u32, why: wire.Why, by: str) needs
     c.peers[j].watching.clear()
     for p in mut c.peers { if p.client.channel != channel { p.watching.retain { w => w.0 != id } } }
     c.recall(j)
+    c.hush(j)
+    c.recite(j)
     c.sweep(was)
 }
 
@@ -440,6 +453,7 @@ fn Core.handle(mut c: Core, i: u64, move up: wire.Up) needs { std.sys.Clock, std
                 if c.peers[j].gone || c.peers[j].client.uid != who || c.peers[j].client.role == role { continue }
                 c.peers[j].client.role = role
                 c.refresh(j)
+                c.recite(j)
                 let (server, code) = (c.saved.server.clone(), if role.is(.Member) { c.saved.code.clone() } else { "" })
                 c.tell(j, .ServerIs { server, code })
             }
@@ -552,6 +566,15 @@ fn Core.handle(mut c: Core, i: u64, move up: wire.Up) needs { std.sys.Clock, std
         }
         .DropFile { channel, path } => if !path.trim().is_empty() && path != "/" && c.ask(i, .Admin) { if c.place(channel, path) is .Some(p) { let _ = try std.sys.Fs.remove_tree(p) }; c.files(i, channel, std.path.parent(path) ?? "") }
         .MakeFolder { channel, path } => if c.ask(i, .Member) { if c.place(channel, path) is .Some(p) { let _ = try std.sys.Fs.make_dir_all(p) }; c.files(i, channel, std.path.parent(path) ?? "") }
+        .Transcript { channel, before } => if c.reads(i, channel) { c.recite_more(i, channel, before) }
+        .ReadAlong { on } => { c.peers[i].along = on; c.mind_along() }
+        .TranscriptDays { channel } => if c.reads(i, channel) { let days = transcript_days(c.dir, channel); c.tell(i, .TranscriptDays { channel, days }) }
+        .TakeTranscript { job, channel, day } => {
+            if !c.reads(i, channel) || !day_name(day) || c.peers[i].jobs.len() >= 64 { c.tell(i, .JobFailed { job, why: "transcript not found" }); return }
+            let path = transcript_file(c.dir, channel, day)
+            let st = std.sys.Fs.stat(path) catch { _ => { c.tell(i, .JobFailed { job, why: "transcript not found" }); return } }
+            c.peers[i].jobs.push(Job { id: job, path, up: false, size: st.len, at: 0, started: false })
+        }
         .Health { client } => {
             let .Some(j) = c.at(client) else { return }
             let l = c.peers[j].link
@@ -699,7 +722,7 @@ fn Core.pass(mut c: Core, j: u64, kind: u8, data: [u8]) {
 
 fn kind_of(k: u8) -> wire.Shown { if k == 1 { .Camera } else { .Screen } }
 
-fn Core.media(mut c: Core, i: u64, move m: wire.Media, now: u64) {
+fn Core.media(mut c: Core, i: u64, move m: wire.Media, now: u64) needs { std.sys.Clock } {
     if c.peers[i].gone { return }
     let me = c.peers[i].client.id
     let data = move m.data
@@ -707,7 +730,9 @@ fn Core.media(mut c: Core, i: u64, move m: wire.Media, now: u64) {
         let .Some(h) = wire.get_voice(data) else { return }
         data.put_u16_le(0, me)
         let channel = c.peers[i].client.channel
-        for ch in c.saved.channels { if ch.id == channel && ch.room.silent && h.flags & wire.V_STREAM == 0 { return } }
+        let noted = false
+        for ch in c.saved.channels { if ch.id == channel && h.flags & wire.V_STREAM == 0 { if ch.room.silent { return }; noted = ch.room.transcript && !ch.call } }
+        if noted && c.scribe { c.voice_noted(i, h, data.view_range(wire.VOICE_HEAD, data.len())) }
         // A stream's own sound goes only to those watching it.
         let own = h.flags & wire.V_STREAM != 0
         c.prepare(wire.F_VOICE, data)

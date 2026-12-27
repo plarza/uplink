@@ -1,0 +1,64 @@
+/// What the server and its scribe say to each other over the socket between them, one thing a message.
+/// The server passes on every voice as it came; the scribe answers with what was said.
+namespace wire
+
+/// Someone's voice in one channel, as the scribe knows it. The server keeps whose it is.
+@derive(Copy, Eq) pub struct Heard { pub stream: u32, pub at: u64, pub seq: u16, pub last: bool }
+priv const VOICE: u8 = 1
+priv const END: u8 = 2
+priv const ALONG: u8 = 3
+priv const WORDS: u8 = 4
+priv const VOICE_LEN: u64 = 16
+
+pub enum ToScribe {
+    /// A packet of `stream`, heard `at` milliseconds since 1970. The sound follows the first `from` bytes.
+    Voice { head: Heard, from: u64 }
+    /// Nothing more comes from this one.
+    End { stream: u32 }
+    /// Whether anyone reads along, and wants the words before a sentence is over.
+    Along { on: bool }
+}
+pub fn put_heard(mut b: std.bytes.Bytes, h: Heard, sound: [u8]) {
+    b.clear()
+    b.push_byte(VOICE); b.push_byte(if h.last { 1 } else { 0 }); b.push_u16_le(h.seq); b.push_u32_le(h.stream); b.push_u64_le(h.at)
+    b.push_bytes(sound)
+}
+pub fn put_end(mut b: std.bytes.Bytes, stream: u32) { b.clear(); b.push_byte(END); b.push_u32_le(stream) }
+pub fn put_along(mut b: std.bytes.Bytes, on: bool) { b.clear(); b.push_byte(ALONG); b.push_byte(if on { 1 } else { 0 }) }
+pub fn to_scribe(b: [u8]) -> Option<ToScribe> {
+    if b.len() == 0 { return .None }
+    match b[0] {
+        VOICE => if b.len() > VOICE_LEN { .Some(.Voice { head: Heard { stream: std.bytes.load_u32_le(b, 4), at: std.bytes.load_u64_le(b, 8), seq: std.bytes.load_u16_le(b, 2), last: b[1] == 1 }, from: VOICE_LEN }) } else { .None }
+        END => if b.len() >= 5 { .Some(.End { stream: std.bytes.load_u32_le(b, 1) }) } else { .None }
+        ALONG => if b.len() >= 2 { .Some(.Along { on: b[1] == 1 }) } else { .None }
+        _ => .None
+    }
+}
+
+/// What was said: the `n`th thing of a stream, from `at` for `ms` milliseconds. Until it is `done` it may still change.
+@derive(Eq) pub struct Words { pub stream: u32, pub n: u32, pub at: u64, pub ms: u32, pub done: bool, pub text: str }
+/// More than anyone says in one breath.
+pub const WORDS_MOST: u64 = 4096
+pub fn put_words(mut b: std.bytes.Bytes, w: Words) {
+    b.clear()
+    b.push_byte(WORDS); b.push_byte(if w.done { 1 } else { 0 }); b.push_u32_le(w.stream); b.push_u32_le(w.n); b.push_u64_le(w.at); b.push_u32_le(w.ms)
+    b.push_str(if w.text.len() <= WORDS_MOST { w.text.clone() } else { w.text[0..w.text.floor_char_boundary(WORDS_MOST)].clone() })
+}
+pub fn get_words(b: [u8]) -> Option<Words> {
+    if b.len() < 22 || b[0] != WORDS { return .None }
+    .Some(Words { stream: std.bytes.load_u32_le(b, 2), n: std.bytes.load_u32_le(b, 6), at: std.bytes.load_u64_le(b, 10), ms: std.bytes.load_u32_le(b, 18), done: b[1] == 1, text: std.text.from_utf8_lossy(b[22..b.len()]) })
+}
+
+test "what goes between the server and its scribe comes back as it was" {
+    let b = std.bytes.Bytes.new()
+    let h = Heard { stream: 70000, at: 1800000000123, seq: 65535, last: true }
+    put_heard(mut b, h, [7, 8, 9])
+    assert to_scribe(b) is .Some(.Voice { head, from }) && head == h && b.view_of()[from..b.len()] == [7u8, 8, 9]
+    put_end(mut b, 5)
+    assert to_scribe(b) is .Some(.End { stream }) && stream == 5
+    put_along(mut b, true)
+    assert to_scribe(b) is .Some(.Along { on }) && on
+    let w = Words { stream: 3, n: 9, at: 1800000000123, ms: 640, done: true, text: "Grüß dich." }
+    put_words(mut b, w)
+    assert get_words(b) == .Some(w.clone()) && to_scribe(b).is_none() && get_words([4, 1]).is_none()
+}

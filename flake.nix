@@ -8,6 +8,8 @@
     let
       # Written by scripts/release.sh.
       release = builtins.fromJSON (builtins.readFile ./server/release.json);
+      # What the scribe listens with. It changes far less often than the programs, so it is not part of a release.
+      model = builtins.fromJSON (builtins.readFile ./server/scribe.json);
       each = nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-linux" ];
     in
     {
@@ -15,10 +17,27 @@
         system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
-          program = { x86_64-linux = "uplinkd-linux-x86_64"; aarch64-linux = "uplinkd-linux-arm64"; }.${system};
+          cpu = { x86_64-linux = "x86_64"; aarch64-linux = "arm64"; }.${system};
+          program = "uplinkd-linux-${cpu}";
+          scribe = "uplinkd-scribe-linux-${cpu}";
         in
         {
-          default = pkgs.stdenvNoCC.mkDerivation {
+          # The server with what it needs to write transcripts: another program, and a model of 475 MB.
+          default = pkgs.symlinkJoin {
+            name = "uplinkd-${release.version}";
+            paths = [ self.packages.${system}.server ];
+            postBuild = ''
+              rm $out/bin/uplinkd
+              install -m755 ${self.packages.${system}.server}/bin/uplinkd $out/bin/uplinkd
+              install -m755 ${pkgs.fetchurl {
+                url = "https://github.com/plarza/uplink/releases/download/v${release.version}/${scribe}";
+                sha256 = release.${scribe};
+              }} $out/bin/uplinkd-scribe
+              ln -s ${pkgs.fetchurl { name = "scribe.gguf"; url = model.url; sha256 = model.model; }} $out/share/uplink/scribe.gguf
+            '';
+            meta.mainProgram = "uplinkd";
+          };
+          server = pkgs.stdenvNoCC.mkDerivation {
             pname = "uplinkd";
             inherit (release) version;
             src = pkgs.fetchurl {

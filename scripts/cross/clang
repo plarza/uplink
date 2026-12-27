@@ -2,5 +2,5 @@
 # Apple's clang makes Linux objects but cannot link them; Zig's copy of LLD can.
 here=$(cd "$(dirname "$0")" && pwd)
 for a in "$@"; do [ "$a" = -c ] && exec /usr/bin/clang "$@"; done
-case "$*" in *linux*) exec /usr/bin/clang --ld-path="$here/ld.lld" -B"$UPLINK_GCC" -L"$UPLINK_GCC" "$@" ;; esac
+case "$*" in *linux*) exec /usr/bin/clang --ld-path="$here/ld.lld" -B"$UPLINK_GCC" -L"$UPLINK_GCC" ${UPLINK_SCRIBE:+-L"$UPLINK_SCRIBE"} "$@" ;; esac
 exec /usr/bin/clang "$@"

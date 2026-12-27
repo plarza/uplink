@@ -464,6 +464,12 @@ priv fn picked(mut a: App, id: u32, path: str) needs { std.sys.Fs, mac.Sys, mac.
                 
             }
         }
+        5 => if a.export is .Some(e) {
+            let (conn, channel) = (e.conn, e.channel)
+            let _ = try std.sys.Fs.remove("$path.part")
+            if std.mem.replace(mut a.export, .None) is .Some(x) { let y = move x; y.path = path.clone(); a.export = .Some(move y) }
+            a.orders.push(.Say { conn, up: .TranscriptDays { channel } })
+        }
         4 => { let _ = send_file(mut a, a.want_file.0, a.want_file.1, a.want_file.2.clone(), path) }
         _ => {}
     }
@@ -718,12 +724,13 @@ priv fn play(l: Lines, mut gpu: gfx.Gpu, mut k: kit.Kit, mut a: App, mut wins: V
         "pick" => if a.live() { for p in a.conns[a.at].clients.clone() { if p.nick == rest { a.conns[a.at].pick = .Client { id: p.id } } } }
         "call" => if a.live() { for p in a.conns[a.at].clients.clone() { if p.nick == rest { a.act(.Call { client: p.id }) } } }
         "answer" => if a.live() { for r in a.conns[a.at].rung.clone() { a.up(.Answer { client: r.0, yes: true }) } }
-        "open" => { let c: act.Cmd = match w[1] { "settings" => .Settings { page: if w.len() > 2 { std.num.parse_u64(w[2]) ?? 0 } else { 0 } }, "connect" => .Connect, "room" => .NewRoom, "editroom" => .EditRoom { channel: 1 }, "share" => .Screen, "files" => .Files { channel: 1 }, "people" => .People, "server" => .EditServer, "invite" => .Invite, "about" => .About, "guide" => .Guide, "nick" => .Nick, "code" => .NewCode, "find" => .Find, "theatre" => .Theatre, _ => .None }; a.act(c) }
+        "open" => { let c: act.Cmd = match w[1] { "settings" => .Settings { page: if w.len() > 2 { std.num.parse_u64(w[2]) ?? 0 } else { 0 } }, "connect" => .Connect, "room" => .NewRoom, "editroom" => .EditRoom { channel: 1 }, "share" => .Screen, "files" => .Files { channel: 1 }, "people" => .People, "server" => .EditServer, "invite" => .Invite, "about" => .About, "guide" => .Guide, "nick" => .Nick, "code" => .NewCode, "find" => .Find, "theatre" => .Theatre, "export" => .Export, _ => .None }; a.act(c) }
         "close" => for s in mut a.sheets { s.done = true }
         "tab" => if a.live() { a.conns[a.at].tab = std.num.parse_u64(w[1]) ?? 0; a.conns[a.at].tabs[a.conns[a.at].tab].unread = 0 }
         "room" => if a.live() { a.conns[a.at].pick = .Channel { id: (std.num.parse_u64(w[1]) ?? 1).to_u32() } }
         "host" => if a.live() { a.conns[a.at].pick = .Server }
         "up" => a.up(match w[1] { "music" => .MakeRoom { room: wire.Room { name: "Music", music: true } }, "office" => .MakeRoom { room: wire.Room { name: "Office", who: .Admin } }, _ => .People })
+        "form" => for s in mut a.sheets { if s.kind == .Export { s.n[1] = std.num.parse_u64(w[1]) ?? 0 } }
         "page" => for s in mut a.sheets { if !s.n.is_empty() { s.n[0] = std.num.parse_u64(w[1]) ?? 0 } }
         "size" => { wins[0].w = (std.num.parse_f64(w[1]) ?? 698.0).to_f32(); wins[0].h = (std.num.parse_f64(w[2]) ?? 865.0).to_f32() }
         "sounds" => a.sounds.push(.Report)

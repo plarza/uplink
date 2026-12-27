@@ -1,0 +1,145 @@
+/// What people say aloud, in writing. The scribe is a program of its own that hears every voice; here is whose each one is,
+/// what was said is kept, and who may read it is told. One file a channel and day, a line for each thing said, for ever.
+namespace uplinkd
+
+/// A voice as the scribe knows it: one person in one channel.
+struct Vocal { stream: u32, cid: u32, channel: u32, uid: str, nick: str, over: u64 }
+priv const PAGE: u64 = 128
+
+pub fn day_name(s: str) -> bool { if s.len() != 10 { return false }; for i in 0..10u64 { let b = s.byte(i); if if i == 4 || i == 7 { b != '-' } else { b < '0' || b > '9' } { return false } }; true }
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+fn day_of(ms: u64) -> str {
+    let d = std.time.civil_from_days((ms / 86400000).to_i64())
+    "${d.year}-${two(d.month.to_u64())}-${two(d.day.to_u64())}"
+}
+fn transcript_file(dir: str, channel: u32, day: str) -> str { "$dir/transcripts/$channel/$day.jsonl" }
+fn transcript_days(dir: str, channel: u32) -> Vec<wire.FileRow> needs { std.sys.Fs } {
+    let rows: Vec<wire.FileRow> = []
+    let list = std.sys.Fs.list("$dir/transcripts/$channel") catch { _ => return rows }
+    for e in list {
+        if !e.name.ends_with(".jsonl") { continue }
+        let name = e.name[0..e.name.len() - 6].clone()
+        if !day_name(name) { continue }
+        let st = std.sys.Fs.stat("$dir/transcripts/$channel/${e.name}") catch { _ => continue }
+        rows.push(wire.FileRow { name, folder: false, size: st.len, at: (st.modified.ns / 1000000000).to_u64() })
+    }
+    rows.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    rows
+}
+
+/// Members read the transcripts of the channels they may go into.
+fn Core.reads(c: Core, i: u64, channel: u32) -> bool {
+    let .Some(r) = c.room(channel) else { return false }
+    let role = c.peers[i].client.role
+    role.is(.Member) && role.is(c.saved.channels[r].room.who) && !c.saved.channels[r].call
+}
+
+/// Passes a packet on to the scribe.
+fn Core.voice_noted(mut c: Core, i: u64, h: wire.VoiceHead, sound: [u8]) needs { std.sys.Clock } {
+    let (cid, channel) = (c.peers[i].cid, c.peers[i].client.channel)
+    let k = c.vocals.find_index({ v => v.cid == cid && v.over == 0 && v.channel == channel })
+    if k.is_none() {
+        c.hush(i)
+        c.vocals.push(Vocal { stream: c.next_vocal, cid, channel, uid: c.peers[i].client.uid.clone(), nick: "", over: 0 })
+        c.next_vocal = c.next_vocal.wrapping_add(1)
+        k = .Some(c.vocals.len() - 1)
+    }
+    let .Some(v) = k else { return }
+    if c.vocals[v].nick != c.peers[i].client.nick { c.vocals[v].nick = c.peers[i].client.nick.clone() }
+    let b = std.bytes.Bytes.with_capacity(sound.len() + 16)
+    wire.put_heard(mut b, wire.Heard { stream: c.vocals[v].stream, at: (std.sys.Clock.wall().ns / 1000000).to_u64(), seq: h.seq, last: h.flags & wire.V_LAST != 0 }, sound)
+    c.notes.push(move b)
+}
+/// Someone left the channel they were talking in. What they said there may still be on its way.
+fn Core.hush(mut c: Core, i: u64) needs { std.sys.Clock } {
+    let cid = c.peers[i].cid
+    let now = std.sys.Clock.now()
+    for v in mut c.vocals { if v.cid == cid && v.over == 0 { v.over = std.num.max(now, 1); let b = std.bytes.Bytes.new(); wire.put_end(mut b, v.stream); c.notes.push(move b) } }
+    c.vocals.retain { v => v.over == 0 || wire.since(now, v.over) < 3600 * SEC }
+}
+/// Tells the scribe when the first person starts to read along, and when the last one stops.
+fn Core.mind_along(mut c: Core) {
+    let on = c.peers.view_of().any({ p => p.along && !p.gone })
+    if on == c.along { return }
+    c.along = on
+    let b = std.bytes.Bytes.new()
+    wire.put_along(mut b, on)
+    c.notes.push(move b)
+}
+/// The scribe has just started, and knows nobody.
+pub fn Core.scribe_up(mut c: Core) { c.scribe = true; c.vocals.clear(); c.notes.clear(); c.along = false; c.mind_along() }
+pub fn Core.scribe_down(mut c: Core) { c.scribe = false; c.notes.clear() }
+
+/// The scribe has written something down.
+pub fn Core.written(mut c: Core, w: wire.Words) needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(v) = c.vocals.find_index({ x => x.stream == w.stream }) else { return }
+    let (channel, uid, nick) = (c.vocals[v].channel, c.vocals[v].uid.clone(), c.vocals[v].nick.clone())
+    let line = wire.Spoken { at: w.at, ms: w.ms, uid, nick, text: w.text.clone() }
+    if w.done && !w.text.is_empty() {
+        let day = day_of(w.at)
+        let ok = try {
+            std.sys.Fs.make_dir_all("${c.dir}/transcripts/$channel")?
+            let fd = std.sys.Fs.open(transcript_file(c.dir, channel, day), .Append)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, std.bytes.of_str("${std.json.encode(line)}\n"))?
+            true
+        } catch { _ => false }
+        if !ok { note("uplinkd: cannot write in ${c.dir}/transcripts") }
+    }
+    let b = wire.pack(wire.Down.Spoken { channel, key: (w.stream.to_u64() << 32) | w.n.to_u64(), line, done: w.done })
+    for j in 0..c.peers.len() {
+        if c.peers[j].gone || c.peers[j].client.channel != channel || !(c.peers[j].along || (w.done && !w.text.is_empty())) || !c.reads(j, channel) { continue }
+        c.peers[j].link.send(wire.RAIL_TALK, b)
+    }
+}
+
+/// Up to a page of what was said before `before`: a day, and how many of its lines come earlier. Empty is the end of it all.
+fn transcript_page(dir: str, channel: u32, before: str) -> (Vec<wire.Spoken>, str) needs { std.sys.Fs } {
+    let days = transcript_days(dir, channel)
+    let at = days.len()
+    let most: u64 = std.u64.MAX
+    if !before.is_empty() {
+        let p: Vec<str> = before.split("/")
+        if p.len() != 2 { return ([], "") }
+        at = 0
+        while at < days.len() && std.text.cmp(days[at].name, p[0]) != .Greater { at += 1 }
+        most = std.num.parse_u64(p[1]) ?? 0
+    }
+    let back: Vec<wire.Spoken> = []
+    while at > 0 {
+        let day = days[at - 1].name.clone()
+        let text = std.sys.Fs.read_text(transcript_file(dir, channel, day)) catch { _ => "" }
+        // Only the lines that are wanted are looked into, from the end of the day.
+        let ends = text.len()
+        let count: u64 = 0
+        for b in std.bytes.of_str(text) { if b == '\n' { count += 1 } }
+        let k = count
+        let end = ends
+        while k > 0 && back.len() < PAGE {
+            let to = end - 1
+            let from = to
+            while from > 0 && text.byte(from - 1) != '\n' { from -= 1 }
+            k -= 1
+            end = from
+            if k >= most { continue }
+            let line: Option<wire.Spoken> = (try std.json.decode<wire.Spoken>(text[from..to])).ok()
+            if line is .Some(l) { back.push(l) }
+        }
+        if back.len() >= PAGE && (k > 0 || at > 1) { back.reverse(); return (back, if k > 0 { "$day/$k" } else { "${days[at - 2].name}/${std.u64.MAX}" }) }
+        most = std.u64.MAX
+        at -= 1
+    }
+    back.reverse()
+    (back, "")
+}
+/// Gives whoever may read it the end of their channel's transcript.
+fn Core.recite(mut c: Core, i: u64) needs { std.sys.Fs } {
+    let channel = c.peers[i].client.channel
+    if !c.scribe || !c.reads(i, channel) { return }
+    let (lines, before) = transcript_page(c.dir, channel, "")
+    c.tell(i, .Transcript { channel, lines, before, fresh: true })
+}
+fn Core.recite_more(mut c: Core, i: u64, channel: u32, before: str) needs { std.sys.Fs } {
+    let (lines, more) = transcript_page(c.dir, channel, before)
+    c.tell(i, .Transcript { channel, lines, before: more, fresh: false })
+}

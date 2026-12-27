@@ -40,6 +40,14 @@ pub fn shoot(what: str, path: str, w: f32, h: f32) needs { gamerender.Metal, mac
     if more.contains("deaf") { a.act(.Deafen); a.conns[0].clients[0].status = a.status() }
     if more.contains("menu") { k.open_menu(w * 0.2, h * 0.3, menus.build(a, 0)) }
     if more.contains("told") { a.told = true }
+    if more.contains("transcript") {
+        let lines: Vec<wire.Spoken> = []
+        let said = ["So are we doing the new map tonight or what?", "Yeah, give me two minutes, I'm just getting a drink.", "All right. Did you try the dark mode? It looks really good on the big screen.", "I did. The only thing is the chat, I'd make it a bit taller.", "You can drag it. Just grab the line between the channels and the chat."]
+        for n in 0..said.len() { lines.push(wire.Spoken { at: (a.unix - 60 + n * 9) * 1000, ms: 2400, uid: if n % 2 == 0 { "uid1" } else { "uid2" }, nick: if n % 2 == 0 { "Aiden" } else { "Magistar" }, text: said[n].clone() }) }
+        a.transcript_news(0, 1, lines, "", true)
+        a.heard_aloud(0, 1, 5, wire.Spoken { at: a.unix * 1000, ms: 900, uid: "uid2", nick: "Magistar", text: "Oh nice, I didn't even" }, false)
+        a.conns[0].tab = 2
+    }
     if more.contains("chats") { for n in ["Magistar", "Someone with a long name", "Bo"] { a.conns[0].tabs.push(Tab.new(.Private, n)) }; a.conns[0].tabs[3].unread = 2 }
     if name == "fun-tree" || name == "fun-list" || name == "fun-pack" {
         a.conns[0].membership(2,275)
@@ -155,8 +163,8 @@ pub fn shoot(what: str, path: str, w: f32, h: f32) needs { gamerender.Metal, mac
         k.c.dark = a.dark()
         k.begin(w, h, 2.0, 1000000000 + n * 16000000)
         if more.contains("strip") { k.m.input.x = w * 0.7; k.m.input.y = h * 0.7; k.m.glows.insert(kit.sub_id(kit.id("strip"), 0), 1.0) }
-        if name == "settings" || name == "guide" || name == "about" || name == "share" || name == "room" {
-            if a.sheets.is_empty() { a.act(match name { "settings" => .Settings { page: std.num.parse_u64(more[1]) ?? 0 }, "guide" => .Guide, "about" => .About, "share" => .Screen, _ => .NewRoom }) }
+        if name == "settings" || name == "guide" || name == "export" || name == "about" || name == "share" || name == "room" {
+            if a.sheets.is_empty() { a.act(match name { "settings" => .Settings { page: std.num.parse_u64(more[1]) ?? 0 }, "guide" => .Guide, "export" => .Export, "about" => .About, "share" => .Screen, _ => .NewRoom }) }
             let s = std.mem.replace(mut a.sheets[0], sheet(.About, ""))
             dialog(mut k, mut a, mut s)
             a.sheets[0] = move s

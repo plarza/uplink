@@ -8,3 +8,4 @@ shot-*
 result
 __pycache__/
 art/sheet.png
+/scribe/lib/

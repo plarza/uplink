@@ -14,9 +14,14 @@ in
     enable = lib.mkEnableOption "the Uplink voice server";
     package = lib.mkOption {
       type = lib.types.package;
-      default = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+      default = self.packages.${pkgs.stdenv.hostPlatform.system}.${if cfg.transcripts then "default" else "server"};
       defaultText = "the server this repository released last";
       description = "The server to run.";
+    };
+    transcripts = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = "Write down what is said in voice channels, in English. Takes a model of 475 MB, and about 900 MB of memory while people talk, half of it cache.";
     };
     name = lib.mkOption {
       type = lib.types.str;

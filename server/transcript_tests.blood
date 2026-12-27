@@ -1,0 +1,105 @@
+namespace uplinkd
+
+priv fn voiced(mut c: Core, mut b: Bot, seq: u16, now: u64) needs { std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs } {
+    let body = std.bytes.Bytes.new()
+    let at = wire.begin_media(mut body, wire.F_VOICE)
+    wire.put_voice(mut body, wire.VoiceHead { who: 0, seq, flags: 0 })
+    body.push_bytes([1, 2, 3])
+    wire.end_media(mut body, at)
+    let l = std.mem.replace(mut b.link, .None)
+    if move l is .Some(k) { let k2 = move k; let d = std.bytes.Bytes.new(); k2.wrap(body, mut d); c.take(b.addr, d, now); b.link = .Some(move k2) }
+}
+
+test "a voice is written down for the members of its channel, and kept" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Fixed } {
+        let c = new_core()?
+        c.saved.server.guests = true
+        c.scribe_up()
+        let now: u64 = 1000000000
+        let bots = [bot("a", 1001), bot("b", 1002), bot("c", 1003)]
+        join(mut c, mut bots[0], "Ann", "good", "", now)?
+        join(mut c, mut bots[1], "Bob", "good", "", now)?
+        join(mut c, mut bots[2], "Guest", "", "", now)?
+        run_for(mut c, mut bots, mut now, 50)
+        // Members get the transcript as they arrive, empty as it is; a guest is not told there is one.
+        let fresh = [0u64; 3]
+        for i in 0..3u64 { for d in bots[i].heard { if d is .Transcript { fresh: true, .. } { fresh[i] += 1 } } }
+        assert fresh[0] == 1 && fresh[1] == 1 && fresh[2] == 0
+        c.notes.clear()
+        voiced(mut c, mut bots[0], 7, now)
+        run_for(mut c, mut bots, mut now, 20)
+        assert c.notes.len() == 1
+        assert wire.to_scribe(c.notes[0]) is .Some(.Voice { head, .. }) && head.seq == 7
+        let stream = c.vocals[0].stream
+        // Two things said, and one that came to nothing.
+        c.written(wire.Words { stream, n: 0, at: 1800000000000, ms: 900, done: true, text: "Hello there." })
+        c.written(wire.Words { stream, n: 1, at: 1800000002000, ms: 300, done: true, text: "" })
+        run_for(mut c, mut bots, mut now, 50)
+        let got = [0u64; 3]
+        for i in 0..3u64 { for d in bots[i].heard { if d is .Spoken { channel: 1, line, done: true, .. } { if line.nick == "Ann" && line.text == "Hello there." { got[i] += 1 } } } }
+        assert got[0] == 1 && got[1] == 1 && got[2] == 0
+        let (lines, more) = transcript_page(c.dir, 1, "")
+        assert lines.len() == 1 && lines[0].at == 1800000000000 && more == "" && transcript_days(c.dir, 1).len() == 1
+        // Reading along is told to the scribe once, and only readers get unfinished words.
+        c.notes.clear()
+        say(mut bots[1], .ReadAlong { on: true })
+        run_for(mut c, mut bots, mut now, 50)
+        assert c.notes.len() == 1 && wire.to_scribe(c.notes[0]) is .Some(.Along { on: true })
+        c.written(wire.Words { stream, n: 2, at: 1800000009000, ms: 900, done: false, text: "And so" })
+        run_for(mut c, mut bots, mut now, 50)
+        let along = [0u64; 3]
+        for i in 0..3u64 { for d in bots[i].heard { if d is .Spoken { done: false, .. } { along[i] += 1 } } }
+        assert along[0] == 0 && along[1] == 1 && along[2] == 0
+        // Guests get nothing by asking, either.
+        say(mut bots[2], .Transcript { channel: 1, before: "" })
+        say(mut bots[2], .TakeTranscript { job: 9, channel: 1, day: "2027-01-15" })
+        run_for(mut c, mut bots, mut now, 50)
+        let told = false
+        for d in bots[2].heard { if d is .Transcript { .. } { told = true }; if d is .Piece { .. } { told = true } }
+        assert !told
+    }
+}
+
+test "nothing is written down in a channel that says so" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Fixed } {
+        let c = new_core()?
+        c.scribe_up()
+        c.saved.channels[0].room.transcript = false
+        let now: u64 = 1000000000
+        let bots = [bot("a", 1001)]
+        join(mut c, mut bots[0], "Ann", "good", "", now)?
+        c.notes.clear()
+        voiced(mut c, mut bots[0], 7, now)
+        run_for(mut c, mut bots, mut now, 20)
+        assert c.notes.is_empty()
+    }
+}
+
+test "a transcript is read backwards page by page, over days, without a gap" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Fixed } {
+        let c = new_core()?
+        c.vocals.push(Vocal { stream: 1, cid: 1, channel: 1, uid: "u", nick: "Ann", over: 0 })
+        let day: u64 = 86400000
+        for n in 0..300u64 { c.written(wire.Words { stream: 1, n: n.to_u32(), at: 20833 * day + n / 100 * day + n * 1000, ms: 10, done: true, text: "Line $n" }) }
+        assert transcript_days(c.dir, 1).len() == 3 && transcript_days(c.dir, 1)[0].name == "2027-01-15"
+        let all: Vec<str> = []
+        let at = ""
+        let pages: u64 = 0
+        loop {
+            let (lines, more) = transcript_page(c.dir, 1, at)
+            pages += 1
+            let page: Vec<str> = lines.map({ l => l.text.clone() })
+            for x in all { page.push(x.clone()) }
+            all = page
+            if more.is_empty() { break }
+            at = more
+        }
+        assert pages == 3 && all.len() == 300
+        for n in 0..300u64 { assert all[n] == "Line $n" }
+    }
+}
+
+test "the name of a day cannot lead out of its folder" {
+    assert day_name("2026-12-27") && !day_name("../../serv") && !day_name("2026-12-2") && !day_name("")
+    assert day_of(1798329600000) == "2026-12-27" && day_of(1798329599999) == "2026-12-26"
+}

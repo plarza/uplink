@@ -2,9 +2,9 @@
 namespace wire
 
 /// This release of the app and the server.
-pub const RELEASE: str = "0.6.0"
+pub const RELEASE: str = "0.7.0"
 /// The protocol they speak.
-pub const VERSION: u32 = 3
+pub const VERSION: u32 = 4
 pub const PORT: u16 = 9987
 
 /// What someone is on a server. Guests can talk; members can also make channels, share files and invite; admins run the place.
@@ -31,6 +31,8 @@ pub struct Room {
     pub default: bool = false
     /// Who may come in.
     pub who: Role = .Guest
+    /// Whether what is said here is written down, on a server that can.
+    pub transcript: bool = true
 }
 @derive(bind.Pack, std.Json, Eq)
 pub struct Channel {
@@ -108,6 +110,9 @@ pub enum Scope { Server, Channel, Person { uid: str } }
 pub struct Past { pub uid: str, pub nick: str, pub text: str, pub at: u64 }
 @derive(bind.Pack, Eq)
 pub struct FileRow { pub name: str, pub folder: bool, pub size: u64, pub at: u64 }
+/// Something said aloud, as it was written down: when it began and how long it took, in milliseconds.
+@derive(bind.Pack, std.Json, Eq)
+pub struct Spoken { pub at: u64, pub ms: u32, pub uid: str, pub nick: str, pub text: str }
 /// Someone the server has seen, there now or not.
 @derive(bind.Pack, std.Json, Eq)
 pub struct Known { pub uid: str, pub nick: str, pub role: Role, pub last: u64, pub banned: bool, pub address: str }
@@ -155,6 +160,13 @@ pub enum Up {
     Play { map: u16, skin: u8, pack: u64 }
     /// Typed inside a match, `side` with the key for one's own side.
     GameSay { text: str, side: bool }
+    /// More of a channel's transcript, from before the place an answer gave.
+    Transcript { channel: u32, before: str }
+    /// Whether the transcript is being looked at, and the words are wanted while they are being said.
+    ReadAlong { on: bool }
+    /// The days there are transcripts of, and one of them whole, as a file with a line of JSON for each thing said.
+    TranscriptDays { channel: u32 }
+    TakeTranscript { job: u32, channel: u32, day: str }
 }
 
 @derive(bind.Pack, Copy, Eq)
@@ -197,6 +209,12 @@ pub enum Down {
     GameDenied { map: u16, why: str }
     /// Typed by someone in this match, `dead` when they were.
     GameSaid { from: u16, map: u16, text: str, side: bool, dead: bool }
+    /// What was said in a channel, oldest first. With `fresh` it is the end of it, and comes by itself to whoever may read
+    /// it when they arrive. `before` is where there is more, or empty at the beginning.
+    Transcript { channel: u32, lines: Vec<Spoken>, before: str, fresh: bool }
+    /// Said just now. Until it is `done`, what comes with the same `key` replaces it; empty, there was nothing.
+    Spoken { channel: u32, key: u64, line: Spoken, done: bool }
+    TranscriptDays { channel: u32, days: Vec<FileRow> }
 }
 
 /// The first eight bytes of a pack's digest, from its hexadecimal text. 0 is no pack.

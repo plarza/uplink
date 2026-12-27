@@ -1,0 +1,97 @@
+namespace scribe
+
+priv fn tone(ms: u64, loud: f32) -> Vec<f32> { let v: Vec<f32> = []; for i in 0..ms * 16 { v.push(std.f32.sin(i.to_f32() * 0.17) * loud) }; v }
+/// Says `x` from `at` in packets of ten milliseconds.
+priv fn speak(mut v: Voice, x: Vec<f32>, at: u64, mut out: Vec<Piece>) { for i in 0..x.len() / 160 { v.sound(x[i * 160..i * 160 + 160], at + i * 10 + 10, mut out) } }
+
+test "a pause ends what is said, and a breath does not" {
+    let v = Voice.of(1, 0)
+    let out: Vec<Piece> = []
+    speak(mut v, tone(1000, 0.0005), 10000, mut out)
+    speak(mut v, tone(1500, 0.2), 11000, mut out)
+    speak(mut v, tone(300, 0.0005), 12500, mut out)
+    speak(mut v, tone(1200, 0.2), 12800, mut out)
+    assert out.is_empty() && v.open_ended()
+    speak(mut v, tone(700, 0.0005), 14000, mut out)
+    assert out.len() == 1 && !v.open_ended()
+    // From a quarter of a second before the voice to a quarter after it.
+    assert out[0].at >= 10740 && out[0].at <= 10780 && out[0].ms() >= 3440 && out[0].ms() <= 3520
+}
+
+test "a voice that stops being sent is finished by time alone" {
+    provide { Ear.Plain } {
+        let v = Voice.of(1, 0)
+        let out: Vec<Piece> = []
+        speak(mut v, tone(900, 0.2), 5000, mut out)
+        v.pass(6200, false, mut out)
+        assert out.is_empty()
+        v.pass(6600, false, mut out)
+        assert out.len() == 1 && out[0].at == 5000 && out[0].ms() == 900 && out[0].n == 0
+        // What is said later stands at its own time.
+        speak(mut v, tone(500, 0.2), 60000, mut out)
+        v.pass(60501, true, mut out)
+        assert out.len() == 2 && out[1].at == 60000 && out[1].n == 1
+    }
+}
+
+test "someone who never pauses is cut where they are quietest, and nothing is lost" {
+    let v = Voice.of(1, 0)
+    let out: Vec<Piece> = []
+    speak(mut v, tone(17000, 0.2), 0, mut out)
+    speak(mut v, tone(200, 0.002), 17000, mut out)
+    speak(mut v, tone(6000, 0.2), 17200, mut out)
+    assert out.len() == 1 && out[0].ms() >= 17000 && out[0].ms() <= 17200
+    assert v.at == out[0].at + out[0].ms().to_u64() && v.open_ended()
+    assert out[0].pcm.len() + v.pcm.len() == 23200 * 16
+}
+
+test "a pause is taken for the end at once, and what comes of it is the same sound" {
+    provide { Ear.Plain } {
+        // Someone who goes on being heard after they stop.
+        let v = Voice.of(1, 0)
+        v.along = true
+        let out: Vec<Piece> = []
+        speak(mut v, tone(1500, 0.2), 0, mut out)
+        speak(mut v, tone(300, 0.0005), 1500, mut out)
+        assert out.len() == 1 && !out[0].done
+        speak(mut v, tone(400, 0.0005), 1800, mut out)
+        assert out.len() == 2 && out[1].done && out[1].pcm.len() == out[0].pcm.len() && out[1].n == out[0].n
+        // Someone whose voice just stops coming.
+        speak(mut v, tone(900, 0.2), 9000, mut out)
+        v.pass(10200, false, mut out)
+        v.pass(10264, false, mut out)
+        v.pass(10700, false, mut out)
+        assert out.len() == 4 && !out[2].done && out[3].done && out[3].pcm.len() == out[2].pcm.len()
+    }
+}
+
+test "clicks and an empty room are nobody speaking" {
+    let v = Voice.of(1, 0)
+    let out: Vec<Piece> = []
+    speak(mut v, tone(4000, 0.001), 0, mut out)
+    speak(mut v, tone(40, 0.5), 4000, mut out)
+    speak(mut v, tone(4000, 0.001), 4040, mut out)
+    assert out.is_empty() && v.pcm.len() <= 24 * 160
+}
+
+/// Every packet is ten milliseconds as loud as its first byte says; none at all is a hole of silence.
+priv layer Ear.Plain: Ear {
+    fn open() -> u64 { 1 }
+    fn close(d: u64) {}
+    fn hear(d: u64, packet: Option<Vec<u8>>) -> Vec<f32> { let x: f32 = if packet is .Some(b) { b[0].to_f32() / 255.0 } else { 0.0 }; let v: Vec<f32> = []; for i in 0..160u64 { v.push(if i % 2 == 0 { x } else { 0.0 - x }) }; v }
+}
+
+test "packets out of order are put right, and a few lost ones leave their time" {
+    provide { Ear.Plain } {
+        let v = Voice.of(1, 1)
+        let out: Vec<Piece> = []
+        let order: Vec<u16> = [65534, 65535, 1, 0, 2, 3, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+        for s in order { let k = s.wrapping_add(2).to_u64(); v.take(wire.Heard { stream: 1, at: 1000 + k * 10 + 10, seq: s, last: false }, [100], mut out) }
+        v.pass(1000 + 22 * 10 + 700, false, mut out)
+        // Twenty-two packets of time, with three made up and all the others there once.
+        assert out.len() == 1 && out[0].ms() == 220
+        let silent: u64 = 0
+        for i in 0..22u64 { if out[0].pcm[i * 160] == 0.0 { silent += 1 } }
+        assert silent == 3
+    }
+}

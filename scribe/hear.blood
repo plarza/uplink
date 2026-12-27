@@ -1,0 +1,183 @@
+/// One person's voice, from packets to sentences: puts what came late in its place, bridges what was lost, and finds
+/// where one thing said ends and the next begins.
+namespace scribe
+
+/// The engine hears sixteen thousand samples a second; Opus decodes to that by itself.
+pub const RATE: u64 = 16000
+priv const FRAME: u64 = 160
+/// Quiet for this long, in frames of 10 ms, and what was said is over.
+priv const REST: u64 = 64
+/// Kept before and after the voice, so that no first or last sound is cut.
+priv const EDGE: u64 = 24
+/// Nothing said is longer than this; a longer one is cut where it is quietest in its last quarter.
+priv const LONGEST: u64 = 2048
+/// Less voice than this is a click or a breath.
+priv const LEAST: u64 = 10
+
+@repr(C) @derive(Copy) pub struct Err { pub code: i32 }
+pub shareable extern service Opus {
+    fn decoder(rate: i32, channels: i32, mut err: Err) -> u64 = "opus_decoder_create";
+    fn free(d: u64) = "opus_decoder_destroy";
+    fn decode(d: u64, @ptr data: Option<[u8]>, n: i32, @ptr mut pcm: [f32], frame: i32, fec: i32) -> i32 = "opus_decode_float";
+}
+/// Turns packets into sound. Without a packet it makes up ten milliseconds from what went before.
+pub service Ear {
+    fn open() -> u64;
+    fn close(d: u64);
+    fn hear(d: u64, packet: Option<Vec<u8>>) -> Vec<f32>;
+}
+pub layer Ear.Live: Ear needs { Opus } {
+    fn open() -> u64 { let err = Err { code: 0 }; Opus.decoder(RATE.to_i32(), 1, mut err) }
+    fn close(d: u64) { Opus.free(d) }
+    fn hear(d: u64, packet: Option<Vec<u8>>) -> Vec<f32> {
+        let pcm: Vec<f32> = Vec.filled(1920, 0.0f32)
+        let n = if packet is .Some(b) { Opus.decode(d, .Some(b), b.len().to_i32(), mut pcm, 1920, 0) } else { Opus.decode(d, .None, 0, mut pcm, FRAME.to_i32(), 0) }
+        pcm.truncate(std.num.max(n, 0).to_u64())
+        pcm
+    }
+}
+
+/// Something said: whose, which of theirs, when, and its sound.
+pub struct Piece { pub stream: u32, pub n: u32, pub at: u64, pub done: bool, pub pcm: Vec<f32> }
+pub fn Piece.ms(p: Piece) -> u32 { (p.pcm.len() / 16).to_u32() }
+
+pub struct Voice {
+    pub stream: u32
+    d: u64
+    /// Packets that came before their turn: number, whether the voice stops there, sound, and when.
+    early: Vec<(u64, bool, Vec<u8>, u64)>
+    next: u64
+    begun: bool
+    /// Sound not yet looked at as a whole frame.
+    rest: Vec<f32>
+    /// What is being said, or the last moment before anything is.
+    pcm: Vec<f32>
+    loud: Vec<f32>
+    /// When `pcm` begins.
+    at: u64
+    /// When the next sound is due if nothing stops.
+    due: u64
+    speaking: bool
+    voiced: u64
+    quiet: u64
+    /// The room without a voice, in dB, followed slowly upwards and at once downwards.
+    floor: f32
+    pub n: u32
+    /// Samples there were when it was last read along.
+    pub told: u64
+    pub heard: u64
+    /// Whether someone reads along, and how much there was when a pause was last taken for the end.
+    pub along: bool = false
+    guessed: u64 = 0
+}
+pub fn Voice.open(stream: u32) -> Option<Voice> needs { Ear } {
+    let d = Ear.open()
+    if d == 0 { return .None }
+    .Some(Voice.of(stream, d))
+}
+fn Voice.of(stream: u32, d: u64) -> Voice { Voice { stream, d, early: [], next: 0, begun: false, rest: [], pcm: [], loud: [], at: 0, due: 0, speaking: false, voiced: 0, quiet: 0, floor: -60.0, n: 0, told: 0, heard: 0 } }
+pub fn Voice.close(move v: Voice) needs { Ear } { Ear.close(v.d) }
+
+/// Takes in a packet; what was finished by it goes into `out`.
+pub fn Voice.take(mut v: Voice, h: wire.Heard, sound: [u8], mut out: Vec<Piece>) needs { Ear } {
+    // After a long rest the numbers have gone round, and it starts anew.
+    if v.begun && h.at > v.heard + 65536 { while !v.early.is_empty() { v.play(mut out) }; v.begun = false }
+    v.heard = h.at
+    // Numbers are sixteen bits on the line, and go on here.
+    let seq = if v.begun { let d = h.seq.wrapping_sub((v.next & 0xffff).to_u16()); if d < 32768 { v.next + d.to_u64() } else { return } } else { v.begun = true; v.next = h.seq.to_u64() + 65536; v.next }
+    for e in v.early { if e.0 == seq { return } }
+    let i: u64 = 0
+    while i < v.early.len() && v.early[i].0 < seq { i += 1 }
+    let _ = try v.early.insert(i, (seq, h.last, sound.to_vec(), h.at))
+    // One that is missing is waited for until eight have come after it.
+    while !v.early.is_empty() && (v.early[0].0 == v.next || v.early.len() > 8) { v.play(mut out) }
+}
+
+/// Decodes the first packet waiting, and makes up for those before it that never came.
+priv fn Voice.play(mut v: Voice, mut out: Vec<Piece>) needs { Ear } {
+    let (seq, last, sound, at) = v.early[0].clone()
+    v.early.drop_front(1)
+    if seq - v.next <= 8 { for _ in v.next..seq { v.sound(Ear.hear(v.d, .None), at, mut out) } }
+    v.next = seq + 1
+    v.sound(Ear.hear(v.d, .Some(sound)), at, mut out)
+    if last { v.due = 0 }
+}
+
+/// Takes in sound that was heard `at`.
+pub fn Voice.sound(mut v: Voice, x: [f32], at: u64, mut out: Vec<Piece>) {
+    // Nobody sends silence, so what is missing between two packets is a rest.
+    if v.speaking && at > v.end() + 192 {
+        let gap = (at - v.end()) / 10
+        for _ in 0..std.num.min(gap, REST) { if v.speaking { v.frame(Vec.filled(FRAME, 0.0f32), mut out) } }
+    }
+    if !v.speaking && (v.pcm.is_empty() || at > v.end() + 192) { v.pcm.clear(); v.loud.clear(); v.rest.clear(); v.at = at - std.num.min(at, x.len() / 16) }
+    for s in x { v.rest.push(s) }
+    let from: u64 = 0
+    while v.rest.len() - from >= FRAME { let f = v.rest[from..from + FRAME].to_vec(); v.frame(f, mut out); from += FRAME }
+    v.rest.drop_front(from)
+}
+/// When what is here ends.
+fn Voice.end(v: Voice) -> u64 { v.at + (v.pcm.len() + v.rest.len()) / 16 }
+
+fn level(x: [f32]) -> f32 { let sum: f32 = 0.0; for s in x { sum += s * s }; 10.0 * std.f32.log10(sum / x.len().to_f32() + 0.0000000001) }
+
+fn Voice.frame(mut v: Voice, x: Vec<f32>, mut out: Vec<Piece>) {
+    let db = level(x)
+    // Silence made by a gate says nothing about the room.
+    if db > -90.0 { v.floor = std.f32.clamp(if db < v.floor { db } else { v.floor + 0.03 }, -70.0, -40.0) }
+    let voice = db > v.floor + 9.0 && db > -54.0
+    v.pcm.append_copy(x)
+    v.loud.push(db)
+    if !v.speaking {
+        if voice { v.speaking = true; v.voiced = 1; v.quiet = 0; return }
+        // Only the last moment is kept while nobody speaks.
+        if v.loud.len() > EDGE { let n = v.loud.len() - EDGE; v.loud.drop_front(n); v.pcm.drop_front(n * FRAME); v.at += n * 10 }
+        return
+    }
+    if voice { v.voiced += 1; v.quiet = 0 } else { v.quiet += 1 }
+    // If this pause is the end, what there is now is all there will be, so it can be written down while that turns out.
+    if v.quiet == EDGE { v.guess(mut out) }
+    if v.quiet >= REST { v.finish(v.loud.len() - (REST - EDGE), mut out); return }
+    if v.loud.len() >= LONGEST {
+        // Where the last quarter is quietest, over an eighth of a second.
+        let best: (f32, u64) = (1000.0, LONGEST)
+        for i in LONGEST * 3 / 4..LONGEST - 12 { let s: f32 = 0.0; for k in 0..12u64 { s += std.f32.max(v.loud[i + k], -80.0) }; if s / 12.0 < best.0 { best = (s / 12.0, i + 6) } }
+        v.finish(best.1, mut out)
+    }
+}
+
+priv fn Voice.guess(mut v: Voice, mut out: Vec<Piece>) {
+    if !v.along || v.voiced < LEAST || v.guessed == v.pcm.len() { return }
+    v.guessed = v.pcm.len()
+    v.told = v.pcm.len()
+    out.push(Piece { stream: v.stream, n: v.n, at: v.at, done: false, pcm: v.pcm.clone() })
+}
+
+/// What was said ends after `frames`; the rest begins the next.
+fn Voice.finish(mut v: Voice, frames: u64, mut out: Vec<Piece>) {
+    let cut = std.num.min(frames, v.loud.len())
+    let on = v.quiet < REST && cut < v.loud.len()
+    if v.voiced >= LEAST { out.push(Piece { stream: v.stream, n: v.n, at: v.at, done: true, pcm: v.pcm[0..cut * FRAME].to_vec() }); v.n += 1 }
+    v.pcm.drop_front(cut * FRAME)
+    v.loud.drop_front(cut)
+    v.at += cut * 10
+    v.speaking = on
+    v.voiced = if on { LEAST } else { 0 }
+    v.quiet = 0
+    v.told = 0
+    v.guessed = 0
+}
+/// Time goes on though nothing comes: someone who let go of their key, or left, has finished.
+pub fn Voice.pass(mut v: Voice, now: u64, gone: bool, mut out: Vec<Piece>) needs { Ear } {
+    if gone || now > v.heard + 128 { while !v.early.is_empty() { v.play(mut out) } }
+    if v.speaking && now > v.end() + 192 { v.guess(mut out) }
+    if v.speaking && (gone || now > v.end() + REST * 10) { v.finish(v.loud.len(), mut out); v.speaking = false }
+}
+/// Whether something is being said that is not finished.
+pub fn Voice.open_ended(v: Voice) -> bool { v.speaking }
+/// What has been said so far, for someone reading along, once there is `more` of it than last time.
+pub fn Voice.so_far(mut v: Voice, more: u64) -> Option<Piece> {
+    if !v.speaking || v.voiced < LEAST || v.pcm.len() < v.told + more { return .None }
+    v.told = v.pcm.len()
+    .Some(Piece { stream: v.stream, n: v.n, at: v.at, done: false, pcm: v.pcm.clone() })
+}

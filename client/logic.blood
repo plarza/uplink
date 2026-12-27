@@ -100,6 +100,9 @@ fn App.lose(mut a: App, i: u64) {
     if a.conns[i].channel(room) is .Some(ch) { a.conns[i].back = ch.room.name.clone() }
     for j in mut a.conns[i].jobs { if !j.over { j.over = true } }
     a.sharing.clear()
+    a.export = .None
+    a.conns[i].along = false
+    a.conns[i].asking = false
     a.sounds.push(.Gone { conn: id, who: .None })
     a.shows.push(.Gone { conn: id })
     a.films.retain { f => f.0 != id }
@@ -199,6 +202,8 @@ fn App.heard(mut a: App, i: u64, move down: wire.Down) {
             let picked = a.conns[i].pick
             if !(picked is .Channel { id: q } && a.conns[i].channel(q).is_some()) { a.conns[i].pick = .Client { id: me } }
             let room = a.conns[i].room_name(a.conns[i].here())
+            a.close_transcript(i)
+            a.conns[i].along = false
             if a.conns[i].tabs.len() < 2 { a.conns[i].tabs.push(Tab.new(.Channel, room)) } else { a.conns[i].tabs[1].title = room }
             a.conns[i].server = server.clone()
             a.conns[i].mark.name = server.name.clone()
@@ -253,6 +258,7 @@ fn App.heard(mut a: App, i: u64, move down: wire.Down) {
             let call = a.conns[i].channel(channel) is .Some(ch) && ch.call
             a.conns[i].clients[k].channel = channel
             if who == you {
+                a.close_transcript(i)
                 a.conns[i].tabs[1].title = name.clone()
                 a.conns[i].tabs[1].lines.clear()
                 a.conns[i].tabs[1].unread = 0
@@ -362,7 +368,10 @@ fn App.heard(mut a: App, i: u64, move down: wire.Down) {
         }
         .Avatar { uid, png, .. } => a.pictures.push((uid, png))
         .Files { channel, path, rows } => a.conns[i].files = (channel, path, rows)
-        .Piece { job, size, bytes, last } => a.arrived(i, job, size, bytes, last)
+        .Piece { job, size, bytes, last } => if !a.export_piece(i, job, bytes, last) { a.arrived(i, job, size, bytes, last) }
+        .Transcript { channel, lines, before, fresh } => a.transcript_news(i, channel, lines, before, fresh)
+        .Spoken { channel, key, line, done } => a.heard_aloud(i, channel, key, line, done)
+        .TranscriptDays { channel, days } => a.export_days(i, channel, days)
         .Stored { job } => {
             for f in a.sharing.clone() { if f.0 == job { a.up(.Say { scope: .Channel, text: "[url=${rich.file_link(f.1, f.3, f.2)}]${rich.quote(f.2)}[/url] (${bytes_text(f.3)})" }) } }
             a.sharing.retain { f => f.0 != job }
@@ -371,6 +380,7 @@ fn App.heard(mut a: App, i: u64, move down: wire.Down) {
             if a.conns[i].files.0 != 0 { let f = a.conns[i].files.clone(); a.up(.Files { channel: f.0, path: f.1 }) }
         }
         .JobFailed { job, why } => {
+            if a.export_failed(i, job) { return }
             a.sharing.retain { f => f.0 != job }
             for n in 0..a.conns[i].jobs.len() { if a.conns[i].jobs[n].id == job { a.conns[i].jobs[n].over = true; let name = a.conns[i].jobs[n].name.clone(); a.write(i, "wrong", "${bold(name)}: ${rich.quote(why)}", WRONG) } }
             a.sound("filetransfer_failed")
@@ -492,17 +502,18 @@ pub fn App.act(mut a: App, c: act.Cmd) {
         .Find => if a.live() { a.find = .Some(""); a.find_now = true }
         .Guide => a.open(sheet(.Guide, "Icons and Shortcuts"))
         .About => a.open(sheet(.About, "About Uplink"))
-        .CloseTab => if has { let t = a.conns[at].tab; if t >= 2 { let _ = a.conns[at].tabs.try_remove(t); a.conns[at].tab = 1; a.select = .None } }
+        .CloseTab => if has { let t = a.conns[at].tab; if a.conns[at].tabs[t].room == .Private { let _ = a.conns[at].tabs.try_remove(t); a.conns[at].tab = 1; a.select = .None } }
         .Format { with } => if has { let t = a.conns[at].tab; let name = with.split("=")[0].clone(); a.conns[at].tabs[t].draft = "${a.conns[at].tabs[t].draft}[$with][/$name]"; a.focus_chat = true; a.caret_back = name.len() + 3 }
         .Smiley { text } => if has { let t = a.conns[at].tab; a.conns[at].tabs[t].draft.push(text); a.focus_chat = true; a.caret_back = 0 }
+        .Export => if a.live() { if a.conns[at].transcript().is_some() { let s = sheet(.Export, "Export Transcript"); let today = day_text(((a.unix.to_i64() + a.zone) * 1000).to_u64()); s.n = [0, 0, a.conns[at].here().to_u64()]; s.s = [today.clone(), today, a.conns[at].room_name(a.conns[at].here())]; a.open(move s) } }
         .Join { channel } => if a.live() && a.conns[at].here() != channel { a.up(.Join { client: 0, channel }) }
-        .NewRoom => if a.live() { let s = sheet(.RoomEdit, "New Channel"); s.n = [0, 0, 0]; s.s = ["", "", ""]; s.b = [false, false, false]; a.open(move s) }
+        .NewRoom => if a.live() { let s = sheet(.RoomEdit, "New Channel"); s.n = [0, 0, 0]; s.s = ["", "", ""]; s.b = [false, false, false, true]; a.open(move s) }
         .EditRoom { channel } => if has { if a.conns[at].channel(channel) is .Some(ch) {
             let r = ch.room
             let s = sheet(.RoomEdit, "Edit Channel")
             s.n = [channel.to_u64(), if r.silent { 2 } else if r.music { 1 } else { 0 }, r.who.rank().to_u64()]
             s.s = [r.name, r.about, if r.max == 0 { "" } else { "${r.max}" }]
-            s.b = [r.default, r.temporary, r.default]
+            s.b = [r.default, r.temporary, r.default, r.transcript]
             a.open(move s)
         } }
         .DropRoom { channel } => if has { if a.conns[at].channel(channel) is .Some(ch) { a.confirm("Delete Channel", "Delete \"${ch.room.name}\"? Its messages and files will be deleted.", "Delete", c) } }
@@ -590,6 +601,7 @@ pub fn App.tick(mut a: App) -> u64 {
         }
     }
     a.aim_voice()
+    a.mind_reading()
     next
 }
 pub fn sooner(a: u64, b: u64) -> u64 { if a == 0 { b } else if b == 0 { a } else { std.num.min(a, b) } }

@@ -1,0 +1,165 @@
+/// `uplinkd-scribe`: started by the server, which gives it every voice over its first file and takes back the words.
+namespace scribe
+
+priv const HELP: str = "uplinkd-scribe: writes down what is said on an Uplink server. The server starts it by itself.
+
+  uplinkd-scribe --model FILE --read SOUND...   prints what is said in recordings (16 kHz, 16 bits, one channel, no header)
+"
+/// So much sound may wait to be written down: about half an hour. Then the oldest is given up.
+priv const WAITING: u64 = 33554432
+/// How much more there has to be before someone reading along is shown it: a second and a half.
+priv const MORE: u64 = 24000
+
+@repr(C) struct Wait { fd: i32, events: i16, got: i16 }
+pub shareable extern service Engine {
+    fn open(path: std.ffi.CStr, threads: i32) -> u64 = "scribe_open";
+    fn run(session: u64, @ptr pcm: [f32], n: u64, @ptr mut out: [u8], room: u64) -> i64 = "scribe_run";
+    fn idle() = "scribe_idle";
+}
+shareable extern service Line {
+    fn send(fd: i32, @ptr b: [u8], size: u64, flags: i32) -> i64 = "send";
+    fn recv(fd: i32, @ptr mut b: [u8], size: u64, flags: i32) -> i64 fails { std.os.Errno } = "recv";
+    fn wait(mut w: Wait, n: u64, ms: i32) -> i32 = "poll";
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, Engine, Line, Opus, Ear.Live } {
+        let args = std.os.args()
+        let (model, threads): (str, u64) = ("", 4)
+        let files: Vec<str> = []
+        let reading = false
+        let i: u64 = 0
+        while i < args.len() {
+            match args[i] {
+                "--model" => { model = args.get_cloned(i + 1) ?? ""; i += 1 }
+                "--threads" => { threads = std.num.parse_u64(args.get_cloned(i + 1) ?? "") ?? 4; i += 1 }
+                "--read" => reading = true
+                _ => if reading { files.push(args[i].clone()) } else { let _ = try std.sys.Stdio.write_out(HELP); return 2 }
+            }
+            i += 1
+        }
+        if model.is_empty() { let _ = try std.sys.Stdio.write_out(HELP); return 2 }
+        // Voices, games and everything else on the machine come first: this takes only what is left over.
+        if !reading { Engine.idle() }
+        let session = provide { std.mem.Arena } { let path = std.ffi.CStr.from_str(model) catch { _ => return 2 }; Engine.open(path, threads.to_i32()) }
+        if session == 0 { std.sys.Stdio.eprintln("uplinkd-scribe: cannot read the model $model"); return 1 }
+        if reading { return read_files(session, files) }
+        serve(session)
+        0
+    }
+}
+
+/// The words in `pcm`.
+priv fn words(session: u64, pcm: Vec<f32>, mut out: Vec<u8>) -> str needs { Engine } {
+    // A little silence round it, as every recording it learned from had.
+    let x: Vec<f32> = Vec.filled(2560, 0.0f32)
+    x.append_copy(pcm)
+    x.append_copy(Vec.filled(4000, 0.0f32))
+    let (n, room) = (x.len(), out.len())
+    let n = Engine.run(session, x, n, mut out, room)
+    if n <= 0 { return "" }
+    std.text.from_utf8_lossy(out.view_of()[0..std.num.min(n.to_u64(), room)]).trim().clone()
+}
+
+priv fn read_files(session: u64, files: Vec<str>) -> u8 needs { Engine, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let out: Vec<u8> = Vec.filled(16384, 0u8)
+    for f in files {
+        let raw = std.sys.Fs.read(f) catch { _ => { std.sys.Stdio.eprintln("uplinkd-scribe: cannot read $f"); return 1 } }
+        let pcm: Vec<f32> = Vec.with_capacity(raw.len() / 2)
+        for i in 0..raw.len() / 2 { pcm.push(std.bytes.load_u16_le(raw, i * 2).to_i16().to_f32() / 32768.0) }
+        let from = std.sys.Clock.now()
+        let text = words(session, pcm, mut out)
+        let _ = try std.sys.Stdio.write_out("${(std.sys.Clock.now() - from) / 1000000}\t${pcm.len() / 16}\t$f\t$text\n")
+    }
+    0
+}
+
+/// What waits to be written down, and how much sound that is.
+priv struct Desk { pieces: Vec<Piece>, samples: u64, closed: bool, lost: u64 }
+
+priv fn serve(session: u64) needs { Engine, Line, Ear, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    let bell = std.sync.Channel.new<bool>(1)
+    let desk = std.sync.Mutex.new(Desk { pieces: [], samples: 0, closed: false, lost: 0 })
+    defer { let _ = std.sync.Mutex.into_inner(move desk) }
+    let busy = std.sync.Atomic.new(0u64)
+    scope {
+        let hand = fork { write(session, desk, bell, busy) }
+        listen(desk, bell, busy)
+        desk.with({ mut d => d.closed = true })
+        std.sync.Channel.close(bell)
+        hand.join_ok()
+    }
+    std.sync.Channel.release(move bell)
+}
+
+/// Takes in voices until the server is gone. Nothing here waits for the engine.
+priv fn listen(desk: std.sync.Mutex<Desk>, bell: std.sync.Channel<bool>, busy: std.sync.Atomic<u64>) needs { Line, Ear, std.sys.Clock, std.sys.Stdio } {
+    let voices: Vec<Voice> = []
+    let packet = Vec.filled(4096, 0u8)
+    let along = false
+    let out: Vec<Piece> = []
+    let looked: u64 = 0
+    loop {
+        let w = Wait { fd: 0, events: 1, got: 0 }
+        let _ = Line.wait(mut w, 1, if voices.is_empty() { -1 } else { 64 })
+        let now = (std.sys.Clock.wall().ns / 1000000).to_u64()
+        for _ in 0..256u64 {
+            let n = Line.recv(0, mut packet, 4096, 0) catch { e => if e.code == std.os.EAGAIN || e.code == std.os.EINTR { break } else { return } }
+            if n <= 0 { return }
+            let b = packet[0..n.to_u64()].to_vec()
+            match wire.to_scribe(b) {
+                .Some(.Voice { head, from }) => {
+                    let i = voices.find_index({ v => v.stream == head.stream })
+                    if i.is_none() { if Voice.open(head.stream) is .Some(v) { voices.push(move v); i = .Some(voices.len() - 1) } }
+                    if i is .Some(k) { voices[k].take(head, b.view_of()[from..b.len()], mut out) }
+                }
+                .Some(.End { stream }) => if voices.find_index({ v => v.stream == stream }) is .Some(k) { voices[k].pass(now, true, mut out); if voices.try_remove(k) is .Some(v) { v.close() } }
+                .Some(.Along { on }) => along = on
+                .None => {}
+            }
+        }
+        if now >= looked + 64 || now < looked {
+            looked = now
+            for v in mut voices { v.along = along; v.pass(now, false, mut out) }
+            // The words so far are only ever a use for time that nobody else needs.
+            if along && busy.load(.Acquire) == 0 && out.is_empty() { for v in mut voices { if v.so_far(MORE) is .Some(p) { out.push(move p); break } } }
+        }
+        if out.is_empty() { continue }
+        let more = std.mem.replace(mut out, [])
+        let lost = desk.with({ mut d =>
+            for p in move more { d.samples += p.pcm.len(); d.pieces.push(move p) }
+            while d.samples > WAITING && d.pieces.len() > 1 { if d.pieces.try_remove(0) is .Some(p) { d.samples -= p.pcm.len(); d.lost += 1 } }
+            std.mem.replace(mut d.lost, 0)
+        })
+        if lost > 0 { std.sys.Stdio.eprintln("uplinkd-scribe: too much is said at once; $lost sentences were given up") }
+        let _ = bell.try_send(true)
+    }
+}
+
+/// Writes down one piece after the other. A finished one goes before any that is only read along.
+priv fn write(session: u64, desk: std.sync.Mutex<Desk>, bell: std.sync.Channel<bool>, busy: std.sync.Atomic<u64>) needs { Engine, Line, std.sys.Clock } {
+    let out: Vec<u8> = Vec.filled(16384, 0u8)
+    let b = std.bytes.Bytes.new()
+    // What the last unfinished pieces came to: whose, which, how much sound, and the words.
+    let known: Vec<(u32, u32, u64, str)> = []
+    loop {
+        let (piece, closed) = desk.with({ mut d =>
+            // What someone is still saying is out of date once they have finished it, or said more.
+            let i = d.pieces.find_index({ p => p.done })
+            if i.is_none() && !d.pieces.is_empty() { i = .Some(d.pieces.len() - 1) }
+            let p: Option<Piece> = if i is .Some(k) { d.pieces.try_remove(k) } else { .None }
+            if p is .Some(x) { d.samples -= x.pcm.len(); let (s, n) = (x.stream, x.n); let left: u64 = 0; d.pieces.retain { q => q.done || !(q.stream == s && q.n <= n) }; for q in d.pieces { left += q.pcm.len() }; d.samples = left }
+            (move p, d.closed)
+        })
+        let .Some(p) = move piece else { busy.store(0, .Release); if closed { return }; let _ = try bell.recv(); continue }
+        busy.store(1, .Release)
+        let same = known.find_index({ k => k.0 == p.stream && k.1 == p.n && k.2 == p.pcm.len() })
+        let text = if same is .Some(k) { known[k].3.clone() } else { words(session, p.pcm, mut out) }
+        known.retain { k => k.0 != p.stream }
+        if !p.done { known.push((p.stream, p.n, p.pcm.len(), text.clone())); if known.len() > 64 { known.drop_front(32) } }
+        if text.is_empty() && !p.done { continue }
+        wire.put_words(mut b, wire.Words { stream: p.stream, n: p.n, at: p.at, ms: p.ms(), done: p.done, text })
+        // Whole or not at all; a server that has no room for it now is asked again.
+        for _ in 0..64u64 { if Line.send(0, b, b.len(), 0x4000) == b.len().to_i64() { break }; std.sys.Clock.sleep(std.time.millis(16)) }
+    }
+}

@@ -39,13 +39,14 @@ priv fn start(open: str) needs { std.sys.Process, std.tasks.Tasks, std.sys.Env, 
     video.connect(videos, audios, video_bell, audio_bell)
     let bells = std.sync.Channel.new<net.Bell>(0)
     let (mic, ears) = (std.sync.Shared.new(audio.Ring.new()), std.sync.Shared.new(audio.Ring.new()))
+    let speech = if hidden { std.sys.Fs.read(std.sys.Env.var("UPLINK_SPEECH") ?? "") catch { _ => [] } } else { [] }
     let bench_size = gamerender.trial_size()
     scope {
         let t0 = fork { let l = net.Lines { orders: receiver(nets), audio: audios.sink(), video: videos.sink(), audio_bell, video_bell }; let b = bells.sink(); net.run(l, b); std.sync.Sink.release(move b); l.close() }
         let t1 = fork { let (o, n, b) = (receiver(looks), nets.sink(), bell(bells)); net.lookup(o, n, b); std.sync.Receiver.release(move o); std.sync.Sink.release(move n); net.drop_bell(move b) }
         let t2 = fork { let l = audio.Lines { orders: receiver(audios), net: nets.sink(), bell: audio_bell, mouth_bell, waker: bell(bells) }; let (m, e) = (mic.share(), ears.share()); audio.run(l, m, e, res, hidden); std.sync.Shared.release(move m); std.sync.Shared.release(move e); l.close() }
         let t3 = fork { let l = video.Lines { orders: receiver(videos), net: nets.sink(), bell: video_bell, waker: bell(bells) }; video.run(l, hidden); l.close() }
-        let t5 = fork { if hidden { let (m, e) = (mic.share(), ears.share()); audio.pretend(m, e, audio_bell, mouth_bell); std.sync.Shared.release(move m); std.sync.Shared.release(move e) } }
+        let t5 = fork { if hidden { let (m, e) = (mic.share(), ears.share()); audio.pretend(m, e, audio_bell, mouth_bell, speech); std.sync.Shared.release(move m); std.sync.Shared.release(move e) } }
         let t4 = fork { let l = Lines { events: receiver(events), desk: stage.Desk { jobs: jobs.sink(), frame, hidden }, net: nets.sink(), look: looks.sink(), audio: audios.sink(), audio_bell, video: videos.sink(), video_bell, waker: bell(bells), res: res.clone(), home: home.clone(), open: first.clone(), user: user.clone(), checks: checks.sink(), packs: packs.sink(), app: app.clone() }; ui(l); l.close() }
         let downloads = fork {
             let o = receiver(packs)

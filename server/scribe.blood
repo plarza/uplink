@@ -1,0 +1,97 @@
+/// Keeps the scribe running: a program of its own, which takes only the time nobody else on the machine wants. When it
+/// fails it is started again, and the calls go on.
+namespace uplinkd
+
+/// The scribe's program and the model it listens with: beside what the server keeps, or beside the server itself.
+fn scribe_place(dir: str) -> Option<(str, str)> needs { std.sys.Fs, std.sys.Process } {
+    if !std.os.linux() { return .None }
+    let bin = std.path.parent(std.sys.Process.self_path() catch { _ => "" }) ?? ""
+    let program = ""
+    for p in ["$dir/uplinkd-scribe", "$bin/uplinkd-scribe"] { if program.is_empty() && (std.sys.Fs.exists(p) ?? false) { program = p.clone() } }
+    let model = ""
+    for p in ["$dir/scribe.gguf", "$bin/scribe.gguf", "$bin/../share/uplink/scribe.gguf"] { if model.is_empty() && (std.sys.Fs.exists(p) ?? false) { model = p.clone() } }
+    if program.is_empty() || model.is_empty() { .None } else { .Some((program, model)) }
+}
+
+/// Starts the program for every socket it is given, and waits for each to end. Only this thread knows its number.
+fn scribe_keeper(desks: std.sync.Channel<i32>, place: Option<(str, str)>) needs { MatchOS, std.sys.Stdio, std.sys.Process } {
+    let .Some((program, model)) = place else { return }
+    let pid: i32 = 0
+    loop {
+        let next = if pid == 0 { (try desks.recv()).ok() } else { desks.recv_timeout(SEC / 4).ok() }
+        if pid != 0 {
+            let over = desks.is_closed()
+            // Its socket is shut by now; what it was still writing down has a moment, and no more.
+            if over || next.is_some() { let _ = try std.sys.Process.kill(pid.to_u64(), 9) }
+            let status = ChildId { value: 0 }
+            let done = MatchOS.wait(pid, mut status, if over || next.is_some() { 0 } else { 1 }) catch { e => if e.code == std.os.EINTR { 0 } else { -1 } }
+            if done != 0 { pid = 0 }
+        }
+        if next is .Some(fd) { if pid == 0 { pid = spawn_scribe(fd, program, model) } else { let _ = MatchOS.close(fd) } }
+        if desks.is_closed() && desks.len() == 0 && pid == 0 { return }
+    }
+}
+
+priv fn spawn_scribe(fd: i32, program: str, model: str) -> i32 needs { MatchOS, std.sys.Stdio } {
+    defer { let _ = MatchOS.close(fd) }
+    let actions = Actions { words: [0; 16] }
+    if MatchOS.init(mut actions) != 0 { return 0 }
+    defer { let _ = MatchOS.destroy(mut actions) }
+    if MatchOS.dup(mut actions, fd, 0) != 0 { return 0 }
+    provide { std.mem.Arena } {
+        let path = std.ffi.CStr.from_str(program) catch { _ => return 0 }
+        let with = std.ffi.CStr.from_str(model) catch { _ => return 0 }
+        let args: Vec<u64> = [path.as_ptr(), c"--model".as_ptr(), with.as_ptr(), 0]
+        let pid = ChildId { value: 0 }
+        let err = MatchOS.spawn(mut pid, path, actions, 0, args, [0])
+        if err != 0 { std.sys.Stdio.eprintln("uplinkd: the scribe could not start ($err)"); return 0 }
+        pid.value
+    }
+}
+
+/// The server's end of the line to it.
+struct Scribe { fd: i32, ready: bool, able: bool, again: u64, tries: u32, since: u64, got: Vec<u8> }
+fn Scribe.new(able: bool) -> Scribe { Scribe { fd: -1, ready: false, able, again: 0, tries: 0, since: 0, got: Vec.filled(8192, 0u8) } }
+
+fn Scribe.turn(mut s: Scribe, mut core: Core, desks: std.sync.Channel<i32>, mut poll: std.sys.Poller, mut wait: u64) needs { MatchOS, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if !s.able { return }
+    if s.fd < 0 {
+        let now = std.sys.Clock.now()
+        if now < s.again { wait = std.num.min(wait, s.again - now); return }
+        s.open(mut core, desks, mut poll)
+        if s.fd < 0 { return }
+    }
+    if s.ready {
+        s.ready = false
+        for _ in 0..64u64 {
+            let n = read_match(s.fd, mut s.got)
+            if n < 0 { break }
+            if n == 0 { note("uplinkd: the scribe stopped; starting it again"); s.stop(mut core, mut poll); wait = 0; return }
+            if wire.get_words(s.got[0..n.to_u64()]) is .Some(w) { core.written(w); wait = 0 }
+        }
+    }
+    // A voice it has no room for is lost to it, as on any line; nobody in the call waits for it.
+    for b in core.notes { let _ = offer(s.fd, b) }
+    core.notes.clear()
+}
+
+priv fn Scribe.open(mut s: Scribe, mut core: Core, desks: std.sync.Channel<i32>, mut poll: std.sys.Poller) needs { MatchOS, std.sys.Poll, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    // After a good hour a failure is a new one.
+    if s.since != 0 && wire.since(now, s.since) > 3600 * SEC { s.tries = 0 }
+    s.tries = std.num.min(s.tries + 1, 8)
+    s.since = now
+    s.again = now + SEC * (1u64 << s.tries.to_u64())
+    let pair = [0i32; 2]
+    if MatchOS.pair(1, 5 | std.os.SOCK_NONBLOCK | std.os.O_CLOEXEC, 0, mut pair) != 0 { return }
+    std.sys.Poll.register(mut poll, pair[0], std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable)) catch { _ => { let _ = MatchOS.close(pair[0]); let _ = MatchOS.close(pair[1]); return } }
+    if desks.try_send(pair[1]) is .Err(_) { let _ = try std.sys.Poll.deregister(mut poll, pair[0]); let _ = MatchOS.close(pair[0]); let _ = MatchOS.close(pair[1]); return }
+    s.fd = pair[0]
+    s.ready = false
+    core.scribe_up()
+}
+fn Scribe.stop(mut s: Scribe, mut core: Core, mut poll: std.sys.Poller) needs { MatchOS, std.sys.Poll } {
+    if s.fd >= 0 { let _ = try std.sys.Poll.deregister(mut poll, s.fd); let _ = MatchOS.close(s.fd) }
+    s.fd = -1
+    core.scribe_down()
+}

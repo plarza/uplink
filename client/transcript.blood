@@ -1,0 +1,186 @@
+/// The Transcript tab: what is said aloud in this channel, as the server's scribe writes it down, back to the beginning.
+namespace uplink
+
+/// A transcript being saved: which days, in what form, and what has come of it so far.
+pub struct Export {
+    pub conn: u32, pub channel: u32, pub name: str
+    /// From and until when, in milliseconds since 1970, and which of the forms.
+    pub from: u64, pub until: u64, pub form: u64
+    pub path: str = ""
+    /// The days still to fetch, the one on its way, and what has come of it.
+    days: Vec<str> = [], job: u32 = 0, part: Vec<u8> = [], got: Vec<wire.Spoken> = []
+    all: u64 = 0
+}
+pub const FORMS: [(str, str); 4] = [("Text", "txt"), ("Markdown", "md"), ("Subtitles", "srt"), ("JSON", "json")]
+priv const DAY: u64 = 86400000
+
+fn Conn.transcript(c: Conn) -> Option<u64> { c.tabs.find_index({ t => t.room == .Transcript }) }
+/// Whether the transcript is what is on show.
+fn Conn.reading(c: Conn) -> bool { c.stage == .On && c.tab < c.tabs.len() && c.tabs[c.tab].room == .Transcript }
+
+fn App.spoken_line(a: App, l: wire.Spoken, key: u64) -> Line {
+    Line { icon: "mic_s", clock: a.clock(l.at / 1000), runs: rich.parse("[color=#002F5D][b]${rich.quote(l.nick)}[/b][/color]: ${rich.quote(l.text)}${if key == 0 { "" } else { " ..." }}"), ink: if key == 0 { gfx.ink(0x101010) } else { SOFT }, wide: 0.0, rows: [], at: l.at, key }
+}
+
+/// The channel was left, or the line lost: its transcript goes, until the next one comes.
+fn App.close_transcript(mut a: App, i: u64) {
+    let .Some(t) = a.conns[i].transcript() else { return }
+    a.conns[i].was_reading = a.conns[i].tab == t
+    let _ = a.conns[i].tabs.try_remove(t)
+    if a.conns[i].tab == t { a.conns[i].tab = 1 } else if a.conns[i].tab > t { a.conns[i].tab -= 1 }
+    a.conns[i].older = ""
+    a.conns[i].asking = false
+    a.select = .None
+}
+fn App.transcript_news(mut a: App, i: u64, channel: u32, lines: Vec<wire.Spoken>, before: str, fresh: bool) {
+    if channel != a.conns[i].here() || a.conns[i].tabs.len() < 2 { return }
+    if fresh {
+        if a.conns[i].transcript() is .Some(t) { a.conns[i].tabs[t].lines.clear(); a.conns[i].tabs[t].stick = true } else {
+            let _ = try a.conns[i].tabs.insert(2, Tab.new(.Transcript, "Transcript"))
+            if std.mem.replace(mut a.conns[i].was_reading, false) { a.conns[i].tab = 2 } else if a.conns[i].tab >= 2 { a.conns[i].tab += 1 }
+        }
+        a.select = .None
+    }
+    let .Some(t) = a.conns[i].transcript() else { return }
+    a.conns[i].older = before.clone()
+    a.conns[i].asking = false
+    let new: Vec<Line> = []
+    for l in lines { new.push(a.spoken_line(l, 0)) }
+    // Two who spoke at once are written down in the order they finished; they are read in the order they began.
+    new.sort_by { x, y => if x.at < y.at { .Less } else if x.at > y.at { .Greater } else { .Equal } }
+    let n = new.len()
+    let old = std.mem.replace(mut a.conns[i].tabs[t].lines, new)
+    for l in move old { a.conns[i].tabs[t].lines.push(move l) }
+    if !fresh { a.conns[i].tabs[t].grew += n; if a.conns[i].tab == t { if a.select is .Some(s) { a.select = .Some(Select { from: (s.from.0 + n, s.from.1), to: (s.to.0 + n, s.to.1), on: s.on }) } } }
+}
+fn App.heard_aloud(mut a: App, i: u64, channel: u32, key: u64, line: wire.Spoken, done: bool) {
+    if channel != a.conns[i].here() { return }
+    let .Some(t) = a.conns[i].transcript() else { return }
+    let was = a.conns[i].tabs[t].lines.find_index({ l => l.key == key })
+    if was is .Some(k) { let _ = a.conns[i].tabs[t].lines.try_remove(k); if a.select is .Some(s) { if s.from.0 >= k || s.to.0 >= k { a.select = .None } } }
+    if line.text.is_empty() { return }
+    let l = a.spoken_line(line, if done { 0 } else { key })
+    let at = a.conns[i].tabs[t].lines.len()
+    while at > 0 && a.conns[i].tabs[t].lines[at - 1].at > l.at { at -= 1 }
+    if a.select is .Some(s) { if s.from.0 >= at || s.to.0 >= at { a.select = .None } }
+    let _ = try a.conns[i].tabs[t].lines.insert(at, l)
+}
+/// Asks for what was said before what is here, while there is still some way to scroll.
+fn App.read_back(mut a: App, at: u64) {
+    if a.conns[at].asking || a.conns[at].older.is_empty() || a.conns[at].stage != .On { return }
+    a.conns[at].asking = true
+    let (channel, before) = (a.conns[at].here(), a.conns[at].older.clone())
+    a.up(.Transcript { channel, before })
+}
+/// Tells the server when the transcript is opened and closed: words come as they are said only to those who look.
+fn App.mind_reading(mut a: App) {
+    if a.conns.is_empty() { return }
+    let on = a.conns[a.at].reading()
+    if on != a.conns[a.at].along { a.conns[a.at].along = on; if a.live() { a.up(.ReadAlong { on }) } }
+}
+
+// ---- Saving ----
+
+fn App.export_days(mut a: App, i: u64, channel: u32, days: Vec<wire.FileRow>) {
+    let .Some(e) = std.mem.replace(mut a.export, .None) else { return }
+    let x = move e
+    if x.conn == a.conns[i].id && x.channel == channel && !x.path.is_empty() && x.days.is_empty() && x.job == 0 {
+        for d in days { if day_ms(d.name) is .Some(at) { if at + DAY > x.from && at < x.until { x.days.push(d.name.clone()) } } }
+        x.all = x.days.len()
+        a.export = .Some(move x)
+        a.export_next(i)
+    } else { a.export = .Some(move x) }
+}
+fn App.export_next(mut a: App, i: u64) {
+    let .Some(e) = std.mem.replace(mut a.export, .None) else { return }
+    let x = move e
+    if !x.days.is_empty() {
+        x.job = a.next
+        a.next += 1
+        let day = x.days[0].clone()
+        x.days.drop_front(1)
+        x.part.clear()
+        a.up(.TakeTranscript { job: x.job, channel: x.channel, day })
+        a.export = .Some(move x)
+        return
+    }
+    x.got.retain { l => l.at >= x.from && l.at < x.until }
+    x.got.sort_by { p, q => if p.at < q.at { .Less } else if p.at > q.at { .Greater } else { .Equal } }
+    a.writes.push((x.path.clone(), std.bytes.of_str(written_out(x.name, x.got, x.form, a.zone)), true))
+    a.note(i, if x.got.is_empty() { "Nothing was said in that time. The saved transcript is empty" } else { "Transcript of ${bold(x.name)} saved: ${x.got.len()} lines" })
+    a.sound("filetransfer_complete")
+}
+/// A piece of a day; false when it belongs to something else.
+fn App.export_piece(mut a: App, i: u64, job: u32, bytes: Vec<u8>, last: bool) -> bool {
+    let .Some(e) = std.mem.replace(mut a.export, .None) else { return false }
+    let x = move e
+    if x.job != job { a.export = .Some(move x); return false }
+    x.part.append_copy(bytes)
+    if last { for line in std.text.from_utf8_lossy(x.part).lines() { if (try std.json.decode<wire.Spoken>(line)).ok() is .Some(l) { x.got.push(l) } }; x.job = 0 }
+    a.export = .Some(move x)
+    if last { a.export_next(i) }
+    true
+}
+fn App.export_failed(mut a: App, i: u64, job: u32) -> bool {
+    if a.export is .Some(x) { if x.job != job { return false } } else { return false }
+    a.export = .None
+    a.write(i, "wrong", "The transcript could not be saved", WRONG)
+    a.sound("filetransfer_failed")
+    true
+}
+
+/// "2026-12-27" as the milliseconds since 1970 at which it begins in Greenwich.
+pub fn day_ms(s: str) -> Option<u64> {
+    let p: Vec<str> = s.trim().split("-")
+    if p.len() != 3 { return .None }
+    let y = std.num.parse_u64(p[0]) catch { _ => return .None }
+    let m = std.num.parse_u64(p[1]) catch { _ => return .None }
+    let d = std.num.parse_u64(p[2]) catch { _ => return .None }
+    if y < 1970 || y > 9999 || m < 1 || m > 12 || d < 1 || d > 31 { return .None }
+    // Days since 1970, counting years from March so that the leap day is the last.
+    let (yy, mm) = if m > 2 { (y, m - 3) } else { (y - 1, m + 9) }
+    let days = yy * 365 + yy / 4 - yy / 100 + yy / 400 + (mm * 153 + 2) / 5 + d - 1
+    .Some((days - 719468) * DAY)
+}
+fn day_text(ms: u64) -> str { let d = std.time.civil_from_days((ms / DAY).to_i64()); "${d.year}-${two(d.month.to_u64())}-${two(d.day.to_u64())}" }
+fn clock_text(ms: u64) -> str { let t = ms / 1000 % 86400; "${two(t / 3600)}:${two(t / 60 % 60)}:${two(t % 60)}" }
+priv fn stamp(ms: u64) -> str { let r = ms % 1000; "${two(ms / 3600000)}:${two(ms / 60000 % 60)}:${two(ms / 1000 % 60)},${r / 100}${r / 10 % 10}${r % 10}" }
+
+/// The lines as a file in one of the forms, with the times of this place.
+fn written_out(name: str, lines: Vec<wire.Spoken>, form: u64, zone: i64) -> str {
+    let out = ""
+    if form == 3 {
+        out.push("[")
+        for n in 0..lines.len() { let l = lines[n].clone(); out.push(if n == 0 { "\n  " } else { ",\n  " }); out.push("{\"time\":\"${day_text(l.at)}T${clock_text(l.at)}Z\",\"at\":${l.at},\"ms\":${l.ms},\"name\":${std.json.encode(l.nick)},\"text\":${std.json.encode(l.text)}}") }
+        out.push(if lines.is_empty() { "]\n" } else { "\n]\n" })
+        return out
+    }
+    if form == 1 { out.push("# $name\n") }
+    let day = ""
+    for n in 0..lines.len() {
+        let l = lines[n].clone()
+        let at = (l.at.to_i64() + zone * 1000).to_u64()
+        if form == 2 {
+            // Subtitles count from the first thing said.
+            let from = l.at - lines[0].at
+            out.push("${n + 1}\n${stamp(from)} --> ${stamp(from + std.num.max(l.ms.to_u64(), 500))}\n${l.nick}: ${l.text}\n\n")
+            continue
+        }
+        if day_text(at) != day { day = day_text(at); out.push(if form == 1 { "\n## $day\n\n" } else if n == 0 { "$day\n\n" } else { "\n$day\n\n" }) }
+        out.push(if form == 1 { "**${l.nick}** ${clock_text(at)}  \n${l.text}\n\n" } else { "${clock_text(at)}  ${l.nick}: ${l.text}\n" })
+    }
+    out
+}
+
+test "a transcript is written out in every form" {
+    let v: Vec<wire.Spoken> = [wire.Spoken { at: 1798380192250, ms: 1500, uid: "u", nick: "Ann", text: "Say \"hi\"." }, wire.Spoken { at: 1798380195000, ms: 200, uid: "v", nick: "Bob", text: "Hi." }]
+    assert written_out("Lobby", v, 0, 39600) == "2026-12-28\n\n01:03:12  Ann: Say \"hi\".\n01:03:15  Bob: Hi.\n"
+    assert written_out("Lobby", v, 1, 0).starts_with("# Lobby\n\n## 2026-12-27\n\n**Ann** 14:03:12  \nSay \"hi\".\n")
+    assert written_out("Lobby", v, 2, 0) == "1\n00:00:00,000 --> 00:00:01,500\nAnn: Say \"hi\".\n\n2\n00:00:02,750 --> 00:00:03,250\nBob: Hi.\n\n"
+    assert written_out("Lobby", v, 3, 0).contains("\"time\":\"2026-12-27T14:03:12Z\"") && written_out("Lobby", v, 3, 0).contains("\"text\":\"Say \\\"hi\\\".\"")
+    assert written_out("Lobby", [], 3, 0) == "[]\n"
+}
+test "days are found in the calendar" {
+    assert day_ms("2026-12-27") == .Some(1798329600000) && day_ms("1970-01-01") == .Some(0) && day_ms("2024-02-29") == .Some(1709164800000)
+    assert day_ms("27/12") is .None && day_ms("2026-13-01") is .None && day_text(1798329600000) == "2026-12-27"
+}

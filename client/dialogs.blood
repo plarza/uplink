@@ -5,7 +5,7 @@ namespace uplink
 pub fn room_for(k: Kind) -> (f32, f32, bool) {
     match k {
         .Main => (1280.0, 832.0, true), .Theatre => (1280.0, 780.0, true)
-        .Connect => (480.0, 186.0, false), .Settings => (640.0, 520.0, false), .RoomEdit => (500.0, 480.0, false), .ServerEdit => (520.0, 400.0, false)
+        .Connect => (480.0, 186.0, false), .Settings => (640.0, 520.0, false), .RoomEdit => (500.0, 512.0, false), .Export => (440.0, 252.0, false), .ServerEdit => (520.0, 400.0, false)
         .People => (680.0, 460.0, true), .Files => (680.0, 460.0, true), .Share => (440.0, 252.0, false), .Invite => (540.0, 174.0, false)
         .Ring => (400.0, 190.0, false), .Poked => (420.0, 176.0, false), .Prompt => (440.0, 184.0, false), .Confirm => (440.0, 184.0, false), .Guide => (600.0, 552.0, false), .About => (420.0, 320.0, false)
     }
@@ -171,10 +171,43 @@ pub fn dialog(mut k: kit.Kit, mut a: App, mut s: Sheet) needs { mac.Sys } {
             let (d, t) = (s.b[0], s.b[1])
             if k.check("stays", x + lw, y + 294.0, "Delete when empty", mut t, !s.b[0]) { s.b[1] = t }
             if role == .Admin { if k.check("default", x + lw, y + 320.0, "Default channel", mut d, !s.b[2]) { s.b[0] = d; if d { s.b[1] = false; s.n[2] = 0 } } }
+            let w = s.b[3] && s.n[1] != 2
+            if k.check("transcript", x + lw, y + 346.0, "Write a transcript of what is said", mut w, s.n[1] != 2) { s.b[3] = w }
             let r = done_buttons(mut k, b, if s.n[0] == 0 { "Create" } else { "Save" }, !s.s[0].trim().is_empty())
             if r == 1 {
-                let room = wire.Room { name: s.s[0].clone(), about: s.s[1].clone(), temporary: s.b[1], music: s.n[1] == 1, silent: s.n[1] == 2, max: number(s.s[2]), default: s.b[0], who: [wire.Role.Guest, wire.Role.Member, wire.Role.Admin][s.n[2]] }
+                let room = wire.Room { name: s.s[0].clone(), about: s.s[1].clone(), temporary: s.b[1], music: s.n[1] == 1, silent: s.n[1] == 2, max: number(s.s[2]), default: s.b[0], who: [wire.Role.Guest, wire.Role.Member, wire.Role.Admin][s.n[2]], transcript: s.b[3] }
                 if s.n[0] == 0 { a.up(.MakeRoom { room }) } else { a.up(.EditRoom { id: s.n[0].to_u32(), room }) }
+            }
+            if r > 0 { s.done = true }
+        }
+        .Export => {
+            let lw = k.column(["Channel", "Time", "From", "Format"])
+            tag(mut k, "Channel", x, y + 10.0)
+            let name = k.l.fit(s.s[2], kit.BASE, w - lw)
+            tag(mut k, name, x + lw, y + 10.0)
+            tag(mut k, "Time", x, y + 43.0)
+            let _ = k.combo("when", gfx.box(x + lw, y + 30.0, w - lw, 26.0), ["Today", "Last 7 days", "Last 30 days", "Everything", "Choose dates"], mut s.n[0], true)
+            tag(mut k, "Format", x, y + 77.0)
+            let forms: Vec<str> = []
+            for f in FORMS { forms.push("${f.0} (.${f.1})") }
+            let _ = k.combo("form", gfx.box(x + lw, y + 64.0, w - lw, 26.0), forms, mut s.n[1], true)
+            let good = true
+            // Days are this Mac's; what is kept is told by the clock in Greenwich.
+            let here = ((a.unix.to_i64() + a.zone) * 1000).to_u64() / 86400000 * 86400000
+            let (from, until): (u64, u64) = match s.n[0] { 0 => (here, here + 86400000), 1 => (here - 6 * 86400000, here + 86400000), 2 => (here - 29 * 86400000, here + 86400000), 3 => (0, here + 86400000), _ => (0, 0) }
+            if s.n[0] == 4 {
+                tag(mut k, "From", x, y + 112.0)
+                let _ = k.field("from", gfx.box(x + lw, y + 98.0, 124.0, 28.0), mut s.s[0], "YYYY-MM-DD", false, 10)
+                tag(mut k, "to", x + lw + 136.0, y + 112.0)
+                let _ = k.field("until", gfx.box(x + lw + 162.0, y + 98.0, 124.0, 28.0), mut s.s[1], "YYYY-MM-DD", false, 10)
+                if day_ms(s.s[0]) is .Some(f) { if day_ms(s.s[1]) is .Some(t) { from = f; until = t + 86400000 } else { good = false } } else { good = false }
+                if until <= from { good = false }
+            }
+            let r = done_buttons(mut k, b, "Save...", good && has.is_some())
+            if r == 1 {
+                a.export = .Some(Export { conn: s.conn, channel: s.n[2].to_u32(), name: s.s[2].clone(), from: std.num.max(from.to_i64() - a.zone * 1000, 0).to_u64(), until: std.num.max(until.to_i64() - a.zone * 1000, 0).to_u64(), form: s.n[1] })
+                a.picking.push((5, .Export))
+                a.jobs.push(.SaveFile { id: 5, name: "${s.s[2].replace("/", "-")} transcript.${FORMS[s.n[1]].1}" })
             }
             if r > 0 { s.done = true }
         }
