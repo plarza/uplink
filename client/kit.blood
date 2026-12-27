@@ -78,9 +78,10 @@ pub struct Mem {
     pub popup: Option<Popup>
     pub fields: Vec<u64>
     pub glows: Map<u64, f32>
-    tip: (u64, u64, str)
+    /// The tooltip: whose, since when, its words, and the frame its owner was last drawn in.
+    tip: (u64, u64, str, u64)
 }
-pub fn Mem.new() -> Mem { Mem { input: Input.new(), focus: 0, grip: 0, grip_at: (0.0, 0.0), edits: Map.new(), undo: Map.new(), scrolls: Map.new(), popup: .None, fields: [], glows: Map.new(), tip: (0, 0, "") } }
+pub fn Mem.new() -> Mem { Mem { input: Input.new(), focus: 0, grip: 0, grip_at: (0.0, 0.0), edits: Map.new(), undo: Map.new(), scrolls: Map.new(), popup: .None, fields: [], glows: Map.new(), tip: (0, 0, "", 0) } }
 
 pub struct Kit {
     pub c: gfx.Canvas
@@ -172,9 +173,9 @@ pub fn Kit.icon_in(mut k: Kit, name: str, b: gfx.Box, alpha: f32) {
 pub fn Kit.tip(mut k: Kit, id: u64, b: gfx.Box, text: str) {
     if text.is_empty() { return }
     if k.over(b) && !k.m.input.held {
-        if k.m.tip.0 != id { k.m.tip = (id, k.now, text.clone()) } else { k.m.tip.2 = text.clone() }
+        if k.m.tip.0 != id { k.m.tip = (id, k.now, text.clone(), k.now) } else { k.m.tip.2 = text.clone(); k.m.tip.3 = k.now }
         k.wake(k.m.tip.1 + 600000000)
-    } else if k.m.tip.0 == id { k.m.tip = (0, 0, "") }
+    } else if k.m.tip.0 == id { k.m.tip = (0, 0, "", 0) }
 }
 
 // ---- Boxes ----
@@ -701,6 +702,8 @@ pub fn Kit.finish(mut k: Kit) needs { mac.Sys } {
         if p.fresh { k.wake(k.now + 1) }
     } else {
         k.tabs_between()
+        // What it belonged to is no longer on screen.
+        if k.m.tip.3 != k.now { k.m.tip = (0, 0, "", 0) }
         let t = k.m.tip.clone()
         if t.0 != 0 && wire.since(k.now, t.1) >= 600000000 {
             let lines: Vec<str> = t.2.split("\n")
@@ -714,6 +717,8 @@ pub fn Kit.finish(mut k: Kit) needs { mac.Sys } {
             for n in 0..lines.len() { let _ = k.mid(lines[n], x + 7.0, y + 12.0 + n.to_f32() * 17.0, SMALL, gfx.ink(0x575757)) }
         }
     }
+    // Whatever was held has been let go of, even if it is no longer on screen to notice.
+    if !k.m.input.held { k.m.grip = 0 }
 }
 fn level_of(items: Vec<Item>, path: Vec<u64>, depth: u64) -> Vec<Item> {
     let at = items.clone()
