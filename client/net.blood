@@ -86,6 +86,7 @@ pub fn split(place: str) -> (str, u16) {
     let i = place.rfind(":") catch { _ => return (place.clone(), wire.PORT) }
     if place[0..i].contains(":") && !place.contains("]") { return (place.clone(), wire.PORT) }
     let port = std.num.parse_u64(place[i + 1..place.len()].clone()) catch { _ => return (place.clone(), wire.PORT) }
+    if port == 0 || port > 65535 { return (place.clone(), wire.PORT) }
     (place[0..i].clone(), port.to_u16())
 }
 

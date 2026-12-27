@@ -1,0 +1,7 @@
+namespace net
+
+test "a port that cannot be one is not cut down to another" {
+    assert split("host:9987") == ("host", 9987)
+    assert split("host:65535") == ("host", 65535)
+    for bad in ["host:0", "host:65536", "host:70000", "host:99999999999999999999999"] { assert split(bad) == (bad.clone(), wire.PORT) }
+}
