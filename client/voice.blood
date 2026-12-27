@@ -6,6 +6,11 @@ namespace voice
 pub const FRAME: u64 = 480
 /// How many steps of 2.5 ms of lateness are told apart.
 priv const LATE: u64 = 128
+/// How much of what is known about lateness outlives each packet, and how many of them the wait is for.
+priv const KEEP: f64 = 0.999
+priv const NEARLY: f64 = 0.995
+/// How far from the wanted wait, in milliseconds, is near enough. One bend moves it by at most ten.
+priv const SLACK: f64 = 8.0
 
 pub shareable extern service Opus {
     fn encoder(rate: i32, channels: i32, use: i32, mut err: Err) -> Option<mac.Obj> = "opus_encoder_create";
@@ -206,7 +211,6 @@ pub struct Speaker {
     late: Vec<f64>
     lost_run: u64
     burst: u64
-    since: u64
     counted: u64
     heard: u64
     fade: f32
@@ -223,7 +227,7 @@ pub fn Speaker.open(conn: u32, who: u16, stream: bool, stereo: bool) -> Option<S
     // Everything the decoder can do to hide what is missing.
     let _ = Opus.tune_decoder(d, 4010, 0, 0, 0, 0, 0, 0, 10)
     let _ = Opus.tune_decoder(d, 4054, 0, 0, 0, 0, 0, 0, 1)
-    .Some(Speaker { conn, who, stream, stereo, d, queue: [], next: 0, newest: 0, pcm: [], at: 0, playing: false, base: 1.0e18, base_next: 1.0e18, base_count: 0, wait: 20.0, late: Vec.filled(LATE, 0.0f64), lost_run: 0, burst: 0, since: 0, counted: 0, heard: 0, fade: 1.0, gain: 1.0, level: 0.0, hidden: 0, total: 0, work: Vec.filled(5760 * 2, 0.0f32) })
+    .Some(Speaker { conn, who, stream, stereo, d, queue: [], next: 0, newest: 0, pcm: [], at: 0, playing: false, base: 1.0e18, base_next: 1.0e18, base_count: 0, wait: 20.0, late: Vec.filled(LATE, 0.0f64), lost_run: 0, burst: 0, counted: 0, heard: 0, fade: 1.0, gain: 1.0, level: 0.0, hidden: 0, total: 0, work: Vec.filled(5760 * 2, 0.0f32) })
 }
 pub fn Speaker.close(move s: Speaker) needs { Opus } { Opus.free_decoder(s.d) }
 
@@ -240,7 +244,7 @@ pub fn Speaker.take(mut s: Speaker, seq: u16, last: bool, move data: std.bytes.B
     let n = unwrap(seq, s.newest)
     let ms = now.to_f64() / 1000000.0
     // A new burst of speech, or a sender that started over.
-    if !s.playing && s.queue.is_empty() { s.next = n; s.since = now; s.burst = 0 }
+    if !s.playing && s.queue.is_empty() { s.next = n; s.burst = 0 }
     if n + 200 < s.newest || (s.playing && n > s.newest + 200) { s.queue.clear(); s.next = n }
     s.burst += 1
     if n > s.newest || n + 200 < s.newest { s.newest = n }
@@ -257,14 +261,14 @@ pub fn Speaker.take(mut s: Speaker, seq: u16, last: bool, move data: std.bytes.B
     let alone = wire.since(now, s.counted) > 3000000
     if s.burst > 6 && alone {
         s.counted = now
-        // How late packets have been, the last few seconds counting most. The wait is what 97 in 100 of them need.
+        // How late packets have been, the last ten seconds or so counting most. The wait is what nearly all of them need.
         let b = std.num.min(((late - s.base) / 2.5).to_u64(), LATE - 1)
-        for h in mut s.late { h *= 0.996 }
-        s.late[b] += 0.004
+        for h in mut s.late { h *= KEEP }
+        s.late[b] += 1.0 - KEEP
         let (sum, k) = (0.0f64, 0u64)
         let all: f64 = 0.0
         for h in s.late { all += h }
-        while k < LATE - 1 { sum += s.late[k]; if sum >= all * 0.97 { break }; k += 1 }
+        while k < LATE - 1 { sum += s.late[k]; if sum >= all * NEARLY { break }; k += 1 }
         let want = std.f64.max((k + 1).to_f64() * 2.5 + 5.0, 10.0)
         s.wait = if want > s.wait { want } else { std.f64.max(s.wait - 0.25, want) }
     }
@@ -282,6 +286,11 @@ fn Speaker.channels(s: Speaker) -> u64 { if s.stereo { 2 } else { 1 } }
 /// Sound decoded and not played, in milliseconds.
 fn Speaker.ready(s: Speaker) -> f64 { ((s.pcm.len() - s.at) / s.channels()).to_f64() / 48.0 }
 
+/// How long after the most punctual packet would have allowed it what plays now is being played, in milliseconds.
+/// By the sender's clock, not by how much is waiting: when the line stops for a moment and then brings everything at
+/// once, that drains and fills again though nothing about the wait has changed, and time must not be bent for it.
+fn Speaker.behind(s: Speaker, now: u64) -> f64 { now.to_f64() / 1000000.0 - s.base - (s.next.to_f64() * 10.0 - s.ready()) }
+
 /// Decodes the next ten milliseconds, real or reconstructed. False when there is nothing left to say.
 fn Speaker.more(mut s: Speaker, past: Past, now: u64) -> bool needs { Opus } {
     let ch = s.channels()
@@ -295,7 +304,8 @@ fn Speaker.more(mut s: Speaker, past: Past, now: u64) -> bool needs { Opus } {
         s.total += 1
         ended = last
     } else {
-        // Missing. If something after it is here, that may say what it was.
+        // Missing. If something after it is here, that may say what it was. If nothing is, it is late rather than
+        // lost: what fills the wait is made up, and the packet is still played when it comes.
         s.lost_run += 1
         s.hidden += 1
         s.total += 1
@@ -304,13 +314,13 @@ fn Speaker.more(mut s: Speaker, past: Past, now: u64) -> bool needs { Opus } {
             let gap = s.queue[0].0 - s.next
             if past.d is .Some(d) { if past.p is .Some(p) {
                 let end = Err { code: 0 }
-                let have = Opus.parse_past(d, p, s.queue[0].2, s.queue[0].2.len().to_i32(), 48000, 48000, mut end, 0)
+                let have = Opus.parse_past(d, p, s.queue[0].2, s.queue[0].2.len().to_i32(), std.num.min(gap * FRAME, 48000).to_i32(), 48000, mut end, 0)
                 if have > 0 && (gap * FRAME).to_i32() <= have { n = Opus.decode_past(s.d, p, (gap * FRAME).to_i32(), mut s.work, FRAME.to_i32()) }
             } }
             if n <= 0 && gap == 1 { n = Opus.decode(s.d, .Some(s.queue[0].2), s.queue[0].2.len().to_i32(), mut s.work, FRAME.to_i32(), 1) }
         }
         if n <= 0 { n = Opus.decode(s.d, .None, 0, mut s.work, FRAME.to_i32(), 0) }
-        s.next += 1
+        if !s.queue.is_empty() || s.stream { s.next += 1 }
     }
     if n <= 0 { return !ended }
     if s.at > 9600 { s.pcm.drop_front(s.at); s.at = 0 }
@@ -365,23 +375,29 @@ fn Speaker.bend(mut s: Speaker, shorter: bool, must: bool) {
 /// Adds `n` frames of this voice to `mix`, which is stereo. Returns whether it is speaking.
 pub fn Speaker.play(mut s: Speaker, past: Past, mut mix: [f32], n: u64, now: u64) -> bool needs { Opus } {
     let ch = s.channels()
-    let queued = s.queue.len().to_f64() * 10.0
     if !s.playing {
         if s.queue.is_empty() && s.ready() < 1.0 { return false }
         // Speech starts once enough of it is here to ride out what the line usually does.
-        let waited = (wire.since(now, s.since)).to_f64() / 1000000.0
-        if s.queue.is_empty() || queued + 0.5 >= s.wait || waited >= s.wait || s.queue[s.queue.len() - 1].1 { if !s.queue.is_empty() { s.playing = true } } else { return true }
+        if s.queue.is_empty() || s.behind(now) + 0.5 >= s.wait || s.queue[s.queue.len() - 1].1 { if !s.queue.is_empty() { s.playing = true } } else { return true }
     }
-    while s.playing && (s.pcm.len() - s.at) / ch < n + (if s.stream { 0 } else { 0 }) { if !s.more(past, now) { s.playing = false } }
+    // The speakers stood still for a while: what was said meanwhile is over, and now is what counts.
+    if s.playing && !s.stream && !s.queue.is_empty() && s.behind(now) > s.wait + 256.0 {
+        let to = std.f64.max((now.to_f64() / 1000000.0 - s.base - s.wait) / 10.0, 0.0).to_u64()
+        while s.queue.len() > 1 && s.queue[0].0 < to { s.queue.drop_front(1) }
+        s.next = s.queue[0].0
+        s.pcm.clear()
+        s.at = 0
+        s.fade = 0.0
+    }
+    while s.playing && (s.pcm.len() - s.at) / ch < n { if !s.more(past, now) { s.playing = false } }
     // Too far behind, or about to run dry: bend time a little.
     if s.playing && !s.stream {
-        // What is missing takes as long to play as what is here.
-        let behind = s.ready() + (if s.queue.is_empty() { 0.0 } else { (s.queue[s.queue.len() - 1].0 + 1 - std.num.min(s.next, s.queue[s.queue.len() - 1].0 + 1)).to_f64() * 10.0 })
-        let shorter = behind > s.wait + 15.0
-        if shorter || (behind < s.wait - 4.0 && s.lost_run == 0) {
+        let behind = s.behind(now)
+        let shorter = behind > s.wait + SLACK
+        if shorter || (behind < s.wait - SLACK && s.lost_run == 0) {
             // Room to find the voice's period in, from packets that are here already.
             while (s.pcm.len() - s.at) / ch < 960 && !s.queue.is_empty() && s.queue[0].0 <= s.next { if !s.more(past, now) { break } }
-            s.bend(shorter, behind > s.wait + 60.0)
+            s.bend(shorter, behind > s.wait + 64.0)
         }
     }
     let have = std.num.min((s.pcm.len() - s.at) / ch, n)

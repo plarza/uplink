@@ -70,6 +70,34 @@ test "a tenth lost and 30 ms of jitter leaves no holes" {
     }
 }
 
+test "a stall of the speakers is skipped, and a stall of the line is not bent around" {
+    provide { Opus, mac.Sys } {
+        let .Some(e) = Encoder.open(false, false, 96000) else { assert false; return }
+        let enc = move e
+        let .Some(s) = Speaker.open(1, 1, false, false) else { assert false; return }
+        let sp = move s
+        let past = Past.open()
+        let mix: Vec<f32> = Vec.filled(480, 0.0f32)
+        let now: u64 = 1000000000
+        for k in 0..800u64 {
+            let pcm: Vec<f32> = Vec.with_capacity(480)
+            for i in 0..480u64 { pcm.push(hum(k * 480 + i)) }
+            let b = std.bytes.Bytes.new()
+            let _ = enc.encode(pcm, mut b)
+            // Every half second the line holds four packets back and brings them together.
+            let held = if k % 50 < 4 { (4 - k % 50) * 10000000 } else { 0 }
+            sp.take(k.to_u16(), false, move b, now + held)
+            // For a second in the middle nothing is played.
+            if k < 400 || k >= 500 { for _ in 0..2u64 { for x in mut mix { x = 0.0 }; let _ = sp.play(past, mut mix, 240, now) } }
+            now += 10000000
+            if k == 510 { assert sp.behind(now) < sp.wait + 32.0 }
+        }
+        assert sp.playing && std.f64.abs(sp.behind(now) - sp.wait) < 32.0
+        sp.close()
+        enc.close()
+    }
+}
+
 test "a link to a file says the same thing when read back" {
     assert rich.read_file_link(rich.file_link(7, 20000000, "holiday [1] 100%5D.bin")) == .Some((7u32, 20000000u64, "holiday [1] 100%5D.bin"))
     assert rich.read_file_link("uplink-file:7/1/../../etc") == .None
