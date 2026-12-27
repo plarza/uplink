@@ -1,6 +1,6 @@
 {
-  "version": "0.4.2",
-  "uplinkd-linux-x86_64": "cfaf007759428b5f27e0bbf8656249a7fbe46a578f14f2ef3c8580fadf0c20da",
-  "uplinkd-linux-arm64": "036b0d52e7369e4642c4b091488b3ba30e684d38d47c0e7171e5e9724a41afb7",
-  "uplinkd-games.tar.gz": "e9d1e731ea047984b6b8d9697d9839210f628a6d1824cf2d497bebd08a0be064"
+  "version": "0.5.0",
+  "uplinkd-linux-x86_64": "d2c37a813f176c70f96e1cbf5e1b1dbd7e09d78e1b964df139ba21c5fb6ffde6",
+  "uplinkd-linux-arm64": "fc9596dd5764b69d510b67133b7620f94f34efa6deb46d74911514de928af645",
+  "uplinkd-games.tar.gz": "c93ef56d72c50a8b7a697bb9ad5cb671f4469cf951385f007e5327abcde894a3"
 }
