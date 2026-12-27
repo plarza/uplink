@@ -1,0 +1,402 @@
+namespace uplink
+
+fn Conn.reset_games(mut c: Conn) {
+    c.playing.clear()
+    c.arena = wire.NO_MAP
+    c.snapshot = wire.GameFrame {}
+    c.choosing = false
+    c.join_after = wire.NO_MAP
+    c.game_menu = 0
+    c.denied = ""
+    c.typing = .None
+    c.heard.clear()
+}
+fn Conn.membership(mut c: Conn, who: u16, map: u16) {
+    c.playing.retain { p => p.0 != who }
+    if map != wire.NO_MAP { c.playing.push((who, map)) }
+    if who == c.you {
+        c.arena = map
+        c.choosing = false
+        c.denied = ""
+        c.game_menu = 0
+        c.typing = .None
+        c.heard.clear()
+        c.weapon_request = 0
+        c.join_after = wire.NO_MAP
+        c.snapshot = wire.GameFrame {}
+    }
+}
+
+// Only snapshots and input intent cross between the UI and the display link.
+// Neither side waits on the other or holds the slot over a GPU or socket call.
+priv const MATCH_SLOT: std.ffi.CStr = c"uplink.match.slot"
+priv struct MatchSlot {
+    cs: CsKeys = CsKeys {}
+    conn: u32, map: u16, you: u16, dir: str
+    snapshot: wire.GameFrame = wire.GameFrame {}
+    tick: u32 = 0, tick_at: u64 = 0, active: bool = false
+    local: wire.GamePlayer = wire.GamePlayer {}
+    others: Vec<gamerender.Pose> = []
+    cs_notices: Vec<gamerender.CsNotice> = [], mirages: Vec<TfcMirage> = []
+    q3_names: Vec<(u16,str,u32)> = [], q3_noises: Vec<(u8,f32,f32,f32)> = []
+    intent: wire.GameInput = wire.GameInput {}
+    steps: Steps = Steps {}
+    // Chosen in a menu, for the next command.
+    ask: u8 = 0
+    wary: bool = false, et_across: f32 = 20.0, et_peek: bool = false, et_wide: u64 = 0, et_zoom: f32 = 5.159, et_steps: u64 = 0, et_talk: u8 = 0, et_word: u64 = 0, et_said: u8 = 0, et_said_at: u64 = 0, et_sheets: gamerender.EtSheets = gamerender.EtSheets {}, et_rank: u8 = 0, et_levels: u32 = 0, et_climb: EtClimb = EtClimb {}, et_alt: EtAlt = EtAlt {}, guns: wire.Terrain
+    brackets: u64 = 0, tfc_keys: u64 = 0, goggles: bool = false, said: str = ""
+    et_key: u8 = 0, et_choice: u8 = 0, et_chosen: u64 = 0, et_spawn_weapon: u8 = 0, et_z: bool = false, et_low: bool = false
+    // What is said, the calls of the last frame, and the line being typed.
+    speech: Vec<gamerender.Speech> = [], said_clock: SayClock = SayClock {}, calls: Vec<(u16,u8)> = [], radioed: u32 = 0
+    typing: Option<Typing> = .None
+    look: KeyLook = KeyLook {}, left: bool = false, cross: u8 = 0, picture: u32 = 0, picks: Vec<str> = []
+    pending: u16 = 0
+    buttons: u16 = 0
+    trial_input: Option<wire.GameInput> = .None
+}
+/// The display thread leaves its sounds here for the next pass of the app.
+pub fn q3_deposit(move noises: Vec<(u8,f32,f32,f32)>) needs { mac.Sys } {
+    if noises.is_empty() { return }
+    let slot = mac.Sys.kept(mac.Sys.c_object(), MATCH_SLOT)
+    if slot == 0 { return }
+    let _ = std.hot.try_with_box_mut<MatchSlot, ()>(slot, { mut m => for n in noises { if m.q3_noises.len() < 16 { m.q3_noises.push(n) } } })
+}
+
+fn q3_collect() -> Vec<(u8,f32,f32,f32)> needs { mac.Sys } {
+    let slot = mac.Sys.kept(mac.Sys.c_object(), MATCH_SLOT)
+    let out: Vec<(u8,f32,f32,f32)> = []
+    if slot != 0 { let _ = std.hot.try_with_box_mut<MatchSlot, ()>(slot, { mut m => out = std.mem.replace(mut m.q3_noises,[]) }) }
+    move out
+}
+
+// Water, ladders and mounted guns of a map, without its walls.
+fn et_guns(dir: str, map: u16) -> wire.Terrain needs { mac.Sys, gamerender.Metal } {
+    let t = wire.Terrain { faces: [], nodes: [], pads: [] }
+    if map/256 == 2 { if et_file("$dir/et-places.bin") is .Some(data) { let _ = try t.et_places(data) } }
+    move t
+}
+
+priv fn sync_match(mut a: App) needs { mac.Sys, gamerender.Metal } {
+    let root = mac.Sys.c_object()
+    let slot = mac.Sys.kept(root, MATCH_SLOT)
+    if a.conns.is_empty() || a.conns[a.at].arena == wire.NO_MAP {
+        if slot != 0 && std.hot.try_box_take<MatchSlot>(slot).is_some() { mac.Sys.keep(root, MATCH_SLOT, 0, 0) }
+        game_host.playing(0)
+        return
+    }
+    let heard = std.mem.replace(mut a.conns[a.at].heard,[])
+    let c = a.conns[a.at]
+    let id = c.arena
+    game_host.playing((id/256).to_u64()+1)
+    let res = pack_root(a.dir)
+    if slot == 0 {
+        if std.hot.try_box_new_shared<MatchSlot>(MatchSlot { conn: c.id, map: id, you: c.you, dir: "$res/Games/$id", guns: et_guns("$res/Games/$id",id) }) is .Ok(n) { mac.Sys.keep(root, MATCH_SLOT, n, 0); slot = n }
+        else { return }
+    }
+    let send = std.bytes.Bytes.new()
+    let asked = c.weapon_request != 0 || !c.cs_said.is_empty()
+    let worn: Option<bool> = .None
+    let clicks: Vec<audio.Order> = []
+    let _ = std.hot.try_with_box_mut<MatchSlot, ()>(slot, { mut m =>
+        if m.conn != c.id || m.map != id || m.you != c.you {
+            m = MatchSlot { conn: c.id, map: id, you: c.you, dir: "$res/Games/$id", guns: et_guns("$res/Games/$id",id) }
+        }
+        m.trial_input = a.trial_input
+        if m.cs.goggles != m.goggles { m.goggles = m.cs.goggles; worn = .Some(m.goggles) }
+        if c.snapshot.tick != m.tick {
+            m.tick = c.snapshot.tick; m.tick_at = std.perf.now_ns()
+            if id/256 == 3 { tfc_deaths(mut m.cs_notices,c,m.snapshot) }
+            if id/256 == 0 { q3_deaths(mut m.cs_notices,c,m.snapshot) }
+            if id/256 == 2 { et_deaths(mut m.cs_notices,c,m.snapshot) }
+            if id/256 != 2 {
+                m.q3_names.clear()
+                for p in c.snapshot.players {
+                    let ping = if p.id == c.you { c.ping } else { 0u32 }
+                    for h in a.pings { if h.0 == p.id && h.1.ping > 0 { ping = (h.1.ping+500)/1000 } }
+                    m.q3_names.push((p.id,game_name(c,p.id),ping))
+                }
+            }
+            if id/256 == 1 { cs_deaths(mut m.cs_notices,c,m.snapshot); cs_told(mut m.cs_notices,c,m.snapshot,mut m.said) }
+            m.snapshot = c.snapshot.clone()
+            // Checks compare what came over the wire. Only the eye is deceived.
+            if id/256 == 2 { wire.et_faces(mut m.snapshot,c.you) }
+            let faces = m.snapshot.players.clone()
+            let ghosts: Vec<wire.GameShot> = if id/256 == 3 { tfc_mirages(mut m.mirages,c.snapshot,c.you,m.local.seq) } else { [] }
+            for g in ghosts { m.snapshot.shots.push(g) }
+            m.others.clear()
+            for g in ghosts { let _ = gamerender.tfc_stand(mut m.others,g,true) }
+            for p in faces {
+                if p.id == c.you {
+                    if !m.active || (m.local.health == 0 && p.health > 0) { m.intent.yaw = p.yaw; m.intent.pitch = p.pitch }
+                    if id/256 == 2 && (!m.active || (m.local.health == 0 && p.health > 0)) {
+                        m.et_low = p.armor&1 != 0
+                        m.et_spawn_weapon = if p.role == wire.character_role(2,a.skins[2]) { c.et_primary } else { 0 }
+                    }
+                    m.local = p
+                    m.active = true
+                } else if p.health > 0 && p.flags & 32 == 0 {
+                    m.others.push(gamerender.Pose { x: p.x, y: p.y, z: p.z, yaw: p.yaw, pitch: p.pitch, role: if p.skin != 0 { p.skin } else { p.role }, flags: p.flags, speed: p.vx*p.vx+p.vy*p.vy, id: p.id })
+                }
+            }
+            for it in c.snapshot.items {
+                let color: u32 = match it.kind {
+                    64 | 70 => 0x44ff88, 65 | 71 => 0xffc322, 66 => 0x427bff,
+                    67 | 68 | 72 | 73 | 74 => 0xb745ff, 69 => 0xcccccc, _ => 0xff5734,
+                }
+                // Fortress items stand on their origins, and a mesh is centred.
+                let lift: f32 = if c.arena/256 == 3 { gamerender.tfc_lift(it.kind) } else { 0.0 }
+                m.others.push(gamerender.Pose { x: it.x, y: it.y, z: it.z+lift, yaw: if c.arena/256 == 3 || (c.arena/256 == 2 && it.kind < 32) { gamerender.tfc_faces(it.x) } else { 0.0 }, pitch: 0.0, kind: 1, color, role: it.kind })
+            }
+            if id/256 == 2 { et_tell(mut m,c) }
+            for shot in c.snapshot.shots {
+                if shot.weapon == wire.GOLD_SPRAY && (c.arena/256 == 1 || c.arena/256 == 3) { continue }
+                // Battle Sense 4 feels a mine 256 units away.
+                if c.arena/256 == 2 && shot.weapon == wire.ET_SKILL && shot.id == c.you { m.wary = shot.y.to_u32()&7 == 4; m.et_rank = std.num.min(10,shot.z.to_u8()); m.et_levels = shot.y.to_u32() }
+                if c.arena/256 == 2 && (shot.weapon == wire.ET_TALLY || shot.weapon == wire.ET_BEST) { continue }
+                if c.arena/256 == 2 && (shot.weapon == 21 || shot.weapon == 22) {
+                    // A pack on its way to the ground.
+                    m.others.push(gamerender.Pose { x: shot.x, y: shot.y, z: shot.z+8.0, yaw: 0.0, pitch: 0.0, kind: 1, color: 0xcccccc, role: if shot.weapon == 21 { 64 } else { 69 } })
+                    continue
+                }
+                if c.arena/256 == 2 && shot.weapon == 18 && shot.vx == wire.ET_ARMED {
+                    // A buried mine shows its owner a flag, and a covert ops the mine through his binoculars.
+                    let role: u8 = if shot.id == c.you { if m.local.skin > 5 { 83 } else { 82 } } else if m.local.role == 5 && m.local.flags&8 != 0 || m.wary && (shot.x-m.local.x)*(shot.x-m.local.x)+(shot.y-m.local.y)*(shot.y-m.local.y) < 65536.0 { 18 } else { continue }
+                    m.others.push(gamerender.Pose { x: shot.x, y: shot.y, z: shot.z, yaw: 0.0, pitch: 0.0, kind: 2, color: 0, role })
+                    continue
+                }
+                if c.arena/256 == 3 && gamerender.tfc_stand(mut m.others,shot,shot.id == c.you) { continue }
+                m.others.push(gamerender.Pose { x: shot.x, y: shot.y, z: shot.z, yaw: if c.arena/256 == 3 { gamerender.tfc_heading(shot) } else { 0.0 }, pitch: 0.0, kind: 2, color: 0xff9c24,
+                    // A cloud is drawn with the effects. Only its canister is a thing.
+                    role: if c.arena/256 == 1 && shot.id == 0 { wire.CS_HOLE } else if c.arena/256 == 2 && shot.weapon == 28 && shot.id != 0 { 84 } else { shot.weapon } })
+            }
+        }
+        say_sync(mut m,c,heard,mut clicks)
+        m.intent.role = wire.character_role((id/256).to_u8(),a.skins[(id/256).to_u64()])
+        m.intent.skin = a.skins[(id/256).to_u64()]
+        if c.weapon_request != 0 { m.ask = c.weapon_request }
+        if id/256 == 1 && (c.weapon_request == 29 || c.weapon_request == 30) { m.cs.refill(c.weapon_request-28) }
+        if !c.cs_said.is_empty() { m.said = c.cs_said.clone() }
+        m.left = a.set.cs_left; m.cross = a.set.cs_cross
+        m.picture = wire.spray_choice(a.set.cs_logo,a.set.cs_ink)
+        m.steps.parcel(mut send)
+        for name in m.picks { clicks.push(.Tone { name: "cs/$name", key: 0, left: 1.0, right: 1.0, pitch: 1.0 }) }
+        m.picks.clear()
+    })
+    if worn is .Some(on) { a.sounds.push(cs_goggles(on)) }
+    for o in move clicks { a.sounds.push(o) }
+    if !send.is_empty() { a.orders.push(.Game { conn: c.id, map: id, data: move send }) }
+    if asked { a.conns[a.at].weapon_request = 0; a.conns[a.at].cs_said = "" }
+}
+
+pub fn game_frame(sample: game_host.Input) -> Option<game_host.Scene> needs { mac.Sys } {
+    let input = sample
+    let slot = mac.Sys.kept(mac.Sys.c_object(), MATCH_SLOT)
+    if slot == 0 { return .None }
+    let scene: Option<game_host.Scene> = .None
+    let _ = std.hot.try_with_box_mut<MatchSlot, ()>(slot, { mut m =>
+        if m.active {
+            let p = m.local
+            let game = (m.map / 256).to_u8()
+            // The number of the command being made now.
+            m.intent.seq = m.steps.seq.wrapping_add(1)
+            m.buttons = 0
+            // The square brackets step through the guns like the wheel, a press at a time.
+            let brackets = input.keys&((1u64<<33)|(1u64<<30))
+            if input.captured && brackets&~m.brackets != 0 { input.wheel += if brackets&~m.brackets&(1u64<<33) != 0 { 1.0 } else { -1.0 } }
+            m.brackets = brackets
+            let (left,up) = m.look.turn(game,input,std.perf.now_ns())
+            if input.captured {
+                let gain: f32 = if game == 0 && input.buttons&2 != 0 { 0.125/2.75 } else if game == 1 { 0.125/wire.cs_projection(p.weapon,m.intent.buttons) } else if game == 2 && m.et_alt.on && wire.et_zoom(p.weapon) > 1.0 { 0.125*et_ease(if p.weapon == 11 { 55.0 } else { m.et_across }) } else if game == 2 && m.et_peek { 0.125*m.et_across/150.0 } else if game == 3 && p.weapon == 10 && p.flags&4096 != 0 { 0.03125 } else { 0.125 }
+                let aside = key_strafe(game,input)
+                m.intent.yaw += left-(if aside { 0.0 } else { input.dx * gain })
+                m.intent.pitch = std.f32.clamp(m.intent.pitch + up - input.dy * gain, -89.0, 89.0)
+                if game != 2 && input.down(119) { m.intent.pitch = 0.0 }
+                let looking = (game == 1 || game == 3) && input.down(114)
+                if game == 2 {
+                    let (up,left) = m.et_climb.push(p,m.intent.buttons,std.perf.now_ns(),(m.et_levels>>12)&7 >= 3,(m.et_levels>>18)&7 >= 3)
+                    m.intent.pitch = std.f32.clamp(m.intent.pitch+up,-89.0,89.0)
+                    m.intent.yaw += left
+                }
+                if input.down(13) || (input.down(126) && !looking) { m.buttons |= 1 }
+                if input.down(1) || (input.down(125) && !looking) { m.buttons |= 2 }
+                if input.down(0) || (aside && input.down(123)) { m.buttons |= 4 }
+                if input.down(2) || (aside && input.down(124)) { m.buttons |= 8 }
+                if input.down(49) { m.buttons |= 16 }
+                if (input.down(8) && game != 1) || (input.down(59) && game != 2) { m.buttons |= 32 }
+                // Enter fires and the backslash is the second trigger in the GoldSrc games.
+                let gold = game == 1 || game == 3
+                if input.buttons & 1 != 0 || (gold && (input.down(36) || input.down(76))) { m.buttons |= 64 }
+                if input.buttons & 2 != 0 || (gold && input.down(42)) { m.buttons |= 128 }
+                if input.down(15) { m.buttons |= 256 }
+                // ' and / swim up and down in Counter-Strike.
+                if game == 1 && input.down(39) { m.buttons |= 4096 }
+                if game == 1 && input.down(44) { m.buttons |= 8192 }
+                if input.down(56) { m.buttons |= 512 }
+                if game == 2 {
+                    // X as the original has it, and Z beside it.
+                    let flat = input.down(6) || input.down(7)
+                    if flat && !m.et_z { m.et_low = !m.et_low }
+                    m.et_z = flat
+                    if input.down(49) { m.et_low = false }
+                    if m.et_low { m.buttons |= 1024 }
+                    if input.down(12) { m.buttons |= 2048 }
+                    if input.down(14) { m.buttons |= 4096 }
+                    // Both leans cancel out. Caps Lock walks, for as long as it is lit.
+                    if wire.et_walks(m.buttons) { m.buttons &= ~wire.ET_WALK }
+                    if input.down(57) { m.buttons |= wire.ET_WALK }
+                    if input.down(3) { m.buttons |= 8192 }
+                    if input.down(11) || input.down(28) { m.buttons |= 16384 }
+                    m.buttons = m.et_alt.press(p,m.buttons,m.intent.yaw,m.intent.pitch)
+                    let (side,up) = m.et_alt.reach(p,m.intent.yaw,m.intent.pitch,std.perf.now_ns())
+                    m.intent.yaw = side; m.intent.pitch = up
+                    if p.weapon == wire.ET_MOUNTED && p.health > 0 {
+                        // PM_UpdateViewAngles stops the view where the gun stops.
+                        if m.guns.et_manned(uplink.authoritative(p)) is .Some(k) {
+                            let (yaw,pitch) = m.guns.mounts[k].hold(m.intent.yaw,m.intent.pitch)
+                            m.intent.yaw = yaw; m.intent.pitch = pitch
+                        }
+                    }
+                }
+                if game == 0 && input.buttons&4 != 0 { m.buttons |= 2048 }
+                if game == 0 && input.down(36) { m.buttons |= 1024 }
+                // E: buttons, and the doors that wait to be asked.
+                if (game == 1 || game == 3) && input.down(14) { m.buttons |= 16384 }
+            }
+            if game == 1 {
+                if input.captured { m.buttons = m.cs.aim(p,cs_motion(m.buttons)) }
+                let buttons = m.buttons
+                let selected = m.cs.select(input,p,mut buttons)
+                m.buttons = buttons
+                if !m.cs.click.is_empty() && m.picks.len() < 16 { m.picks.push(m.cs.click.clone()) }
+                if selected == 31 && wire.cs_slot(p.weapon) > 2 { m.said = "This weapon cannot be dropped" }
+                else if selected != 0 { m.intent.weapon = selected }
+            } else if input.captured && game == 3 {
+                tfc_controls(input,p,mut m.buttons,mut m.intent.weapon)
+                let edge = input.keys & ~m.tfc_keys
+                m.tfc_keys = input.keys
+                let order = tfc_order(edge,p)
+                if order != 0 { m.intent.weapon = order }
+            } else if input.captured {
+                let keys: [u16; 10] = [18,19,20,21,23,22,26,28,25,29]
+                let key: u8 = 0
+                for n in 0..10u64 { if input.down(keys[n]) { key = n.to_u8()+1 } }
+                if game == 0 {
+                    if key != 0 && key != m.et_key { m.intent.weapon = key }
+                    m.et_key = key
+                    if input.wheel != 0.0 { m.intent.weapon = wire.q3_cycle(p,input.wheel < 0.0) }
+                } else if game == 2 {
+                    // The choice counts at once, the gun in hand comes down first. The keys
+                    // and the wheel rest 150 ms after each (cg_weaponCycleDelay).
+                    let clock = std.perf.now_ns()
+                    let held = p
+                    if m.et_choice != 0 && clock-m.et_chosen < 1024000000 && wire.et_owns(p,m.et_choice) { held.weapon = m.et_choice }
+                    let turn = if key != 0 && key != m.et_key { wire.et_select(held,key) }
+                        else if input.wheel != 0.0 && !m.et_peek { wire.et_cycle(held,input.wheel > 0.0) } else { 0u8 }
+                    if turn != 0 && clock-m.et_chosen >= 150000000 { m.intent.weapon = turn; m.et_choice = turn; m.et_chosen = clock }
+                    m.et_key = key
+                    // CG_ZoomIn_f and CG_ZoomOut_f: the wheel, + and -, two degrees a step.
+                    let glass = gamerender.et_peering(p,wire.GameInput { buttons: m.buttons }) || (m.et_alt.on && (p.weapon == 10 || p.weapon == 13))
+                    if glass && !m.et_peek { m.et_across = 20.0 }
+                    m.et_peek = glass
+                    let steps = input.keys & ~m.et_steps
+                    m.et_steps = input.keys
+                    if glass {
+                        let nearer = input.wheel > 0.0 || steps&(1u64<<24) != 0
+                        let wider = input.wheel < 0.0 || steps&(1u64<<27) != 0
+                        m.et_across = std.f32.clamp(m.et_across+(if nearer { -2.0 } else { 0.0 })+(if wider { 2.0 } else { 0.0 }),4.0,20.0)
+                    }
+                    // CG_AdjustAutomapZoom: the compass takes in more with a comma, less with a full stop.
+                    if m.et_talk == 0 && steps&(1u64<<47) != 0 { m.et_zoom = std.f32.min(7.43,m.et_zoom*1.2) }
+                    if m.et_talk == 0 && steps&(1u64<<43) != 0 { m.et_zoom = std.f32.max(1.0,m.et_zoom/1.2) }
+                    // V, then a letter. The menu has the keyboard while it is up, the mouse stays in the game.
+                    if steps&(1u64<<9) != 0 { m.et_talk = if m.et_talk == 0 { 1 } else { 0 } }
+                    else if m.et_talk != 0 {
+                        for code in 0u16..64 {
+                            if steps&(1u64<<code.to_u64()) == 0 { continue }
+                            let pick = gamerender.et_pick(m.et_talk,code)
+                            if pick != 0 { m.et_word = 1u64<<code.to_u64() }
+                            if pick == 14 { m.et_talk = 2; break }
+                            if pick != 0 { m.et_said = wire.ET_ASK+pick-1; m.et_said_at = std.perf.now_ns(); m.et_talk = 0; break }
+                        }
+                    }
+                    // The letter does nothing else until it is let go.
+                    m.et_word &= input.keys
+                    if m.et_talk != 0 || m.et_word != 0 { m.buttons &= 192 }
+                    if m.et_said != 0 {
+                        if std.perf.now_ns()-m.et_said_at < 125000000 { m.intent.weapon = m.et_said } else { m.et_said = 0; m.intent.weapon = 0 }
+                    }
+                    // The command map stays out for as long as G is down.
+                    let pull = input.down(5) && m.et_talk == 0 && m.et_word == 0
+                    if pull != (m.et_wide%2 == 1) { let now = std.perf.now_ns(); m.et_wide = if pull { now|1 } else { now&~1 } }
+                } else if key != 0 { m.intent.weapon = key }
+                if game != 0 && game != 2 && input.wheel != 0.0 {
+                    for n in 1..32u64 {
+                        let w = (p.weapon.to_u64() + (if input.wheel > 0.0 { n } else { 32 - n })) % 32
+                        if w != 0 && p.owned & (1u64 << w) != 0 && !wire.weapon_name(game, w.to_u8()).is_empty() { m.intent.weapon = w.to_u8(); break }
+                    }
+                }
+            }
+            if !input.captured { m.et_key = 0; m.pending = 0; m.intent.weapon = 0 }
+            if game == 2 {
+                // Alt and Control show statistics.
+                let (own,best) = (input.captured && (input.down(58) || input.down(61)),input.captured && (input.down(59) || input.down(62)))
+                if m.trial_input is .Some(cmd) { own = cmd.weapon == wire.ET_ASK_TALLY; best = cmd.weapon == wire.ET_ASK_BEST }
+                let ask = m.et_sheets.hold(own,best,std.perf.now_ns())
+                if ask != 0 { m.et_said = ask; m.et_said_at = std.perf.now_ns() }
+            }
+            if m.trial_input is .Some(cmd) {
+                m.intent.yaw = cmd.yaw
+                m.intent.pitch = cmd.pitch
+                m.buttons = cmd.buttons
+                m.intent.weapon = cmd.weapon
+            }
+            if game == 1 { m.pending = cs_pending(m.pending,m.buttons,p.weapon) }
+            else { m.pending |= m.buttons }
+            let body = wire.Body { x: p.x, y: p.y, z: p.z, duck: p.flags & 2 != 0 }
+            let eye = gamerender.Pose { x: p.x, y: p.y, z: body.eye(game), yaw: m.intent.yaw, pitch: m.intent.pitch }
+            if game == 1 && p.health == 0 { eye.z = p.z+28.0; eye.roll = 80.0 }
+            else if game == 1 { eye.z = p.z+m.cs.height(p,std.perf.now_ns()); eye.pitch += wire.cs_pitch(p); eye.yaw += wire.cs_yaw(p) }
+            // Time cut into commands. What was tapped or chosen goes with the next of them.
+            let at = std.perf.now_ns()
+            m.intent.seen = drawn_tick(m.tick,at-std.num.min(at,m.tick_at))
+            if m.intent.weapon == 0 && game == 2 { m.intent.weapon = m.et_spawn_weapon }
+            if m.ask != 0 { m.intent.weapon = m.ask }
+            let (made,phase) = m.steps.run(at,p.seq,m.buttons,m.pending,m.intent)
+            if made > 0 {
+                // A spray says which picture where a shot says what its owner saw.
+                if m.intent.weapon == wire.GOLD_SPRAY && (game == 1 || game == 3) { m.steps.list[m.steps.list.len()-made].seen = m.picture }
+                m.intent.buttons = m.buttons | m.pending
+                m.pending = 0; m.intent.weapon = 0; m.ask = 0; m.et_spawn_weapon = 0
+            }
+            m.intent.seq = m.steps.seq.wrapping_add(1)
+            let cmd = m.intent
+            cmd.buttons = m.buttons
+            let typing: Option<(bool,str)> = .None
+            if m.typing is .Some(t) { typing = .Some((t.side,"${t.text}${t.marked}")) }
+            scene = .Some(game_host.Scene {
+                et_across: m.et_across, et_wide: m.et_wide, et_zoom: m.et_zoom, et_talk: m.et_talk, et_rank: m.et_rank, et_levels: m.et_levels,
+                et_sheets: if m.et_sheets.shown() { m.et_sheets.clone() } else { gamerender.EtSheets {} },
+                speech: m.speech.clone(), typing, cs_radio: if game == 1 { m.cs.radio } else { 0 }, cs_goggles: game == 1 && m.cs.goggles && p.health > 0, cs_left: m.left, cs_cross: m.cross, cs_marked: if game == 1 { m.cs.marked } else { 0 }, cs_stock: m.cs.stock, q3_names: m.q3_names.clone(), cs_notices: m.cs_notices.clone(), snapshot: m.snapshot.clone(), tick: m.tick, player: p, cmd, steps: m.steps.list.clone(), phase, at, game, dir: m.dir.clone(), eye, players: m.others.clone(), weapon: p.weapon.to_u32() })
+        }
+    })
+    scene
+}
+
+/// Statistics that came in stand until the next are asked for.
+priv fn et_tell(mut m: MatchSlot, c: Conn) needs { mac.Sys } {
+    let (own,best) = (false,false)
+    for a in c.snapshot.shots { if a.weapon == wire.ET_TALLY && a.id == c.you { own = true } else if a.weapon == wire.ET_BEST { best = true } }
+    if own { m.et_sheets.own.clear() }
+    if best { m.et_sheets.best.clear() }
+    if !own && !best { return }
+    for a in c.snapshot.shots {
+        if a.weapon == wire.ET_TALLY && a.id == c.you { m.et_sheets.own.push(a) }
+        else if a.weapon == wire.ET_BEST { m.et_sheets.best.push((a,game_name(c,a.id))) }
+    }
+}
+
+// CG_CalcFov: a mouse slows with the height of the view, 75 degrees being the usual.
+priv fn et_ease(across: f32) -> f32 {
+    let a = across.to_f64()*0.008726646259971648
+    (2.0*std.f64.atan2(0.75*std.f64.sin(a),std.f64.cos(a))*57.29577951308232/75.0).to_f32()
+}

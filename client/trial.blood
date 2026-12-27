@@ -5,7 +5,26 @@ namespace trial
 pub shareable extern service Exit { fn now(code: i32) = "exit"; }
 
 /// Feeds the script to the app a line at a time. `wait N` pauses for N milliseconds.
-pub fn run(path: str) needs { std.sys.Fs, std.sys.Clock, mac.Sys } {
+pub fn run(path: str) needs { std.sys.Fs, std.sys.Clock, mac.Sys, std.sys.Stdio } {
+    if path == "-" {
+        let buf = std.bytes.Bytes.new()
+        let line = std.bytes.Bytes.new()
+        loop {
+            buf.clear()
+            let n = std.sys.Stdio.read_in(mut buf) catch { _ => break }
+            if n == 0 { break }
+            for b in buf.view_of() {
+                if b == 10 {
+                    let s = std.text.from_utf8_lossy(line)
+                    stage.tell(.Script { line: s.clone() })
+                    if s == "quit" { return }
+                    line.clear()
+                } else { line.push_byte(b) }
+            }
+        }
+        stage.tell(.Script { line: "quit" })
+        return
+    }
     let text = std.sys.Fs.read_text(path) catch { _ => "quit" }
     for line in text.lines() {
         let s = line.trim()
@@ -20,7 +39,7 @@ pub fn speaks(now: u64) -> bool { now / 500000000 % 2 == 0 }
 pub fn voice(i: u64) -> f32 { let t = (i % 300).to_f64() / 48000.0; ((std.f64.sin(6.283185307 * 160.0 * t) + 0.5 * std.f64.sin(6.283185307 * 320.0 * t) + 0.3 * std.f64.sin(6.283185307 * 640.0 * t)) * 0.2).to_f32() }
 
 /// What a test heard.
-pub struct Ear { pub quiet: bool, pub times: Vec<u64>, pub loud: u64, pub total: u64, pub missed: u64 }
+pub struct Ear { pub late: u64 = 0, pub gap: u64 = 0, pub worst_gap: u64 = 0, pub epoch: u64 = 0, pub quiet: bool, pub times: Vec<u64>, pub loud: u64, pub total: u64, pub missed: u64 }
 pub fn Ear.new() -> Ear { Ear { quiet: true, times: [], loud: 0, total: 0, missed: 0 } }
 /// Takes in a piece of sound that the speakers would be playing now.
 pub fn Ear.hear(mut e: Ear, x: [f32], now: u64) {
@@ -29,7 +48,7 @@ pub fn Ear.hear(mut e: Ear, x: [f32], now: u64) {
     let on = sum / x.len().to_f32() > 0.0004
     e.total += 1
     if on { e.loud += 1 }
-    if on && e.quiet && speaks(now) { e.times.push((now % 500000000) / 1000) }
+    if on && speaks(now) && now / 1000000000 > e.epoch { e.epoch = now / 1000000000; e.times.push((now % 500000000) / 1000) }
     e.quiet = !on
 }
 /// Nothing came to play. When something was meant to, that is a hole.
@@ -82,3 +101,5 @@ pub fn age(i: mac.Obj, now: u64) -> u64 needs { mac.Sys, video.Cap, std.Unsafe }
     for b in 0..32u64 { if row[b * 16 + 8] > 125 { stamp |= 1u32 << b.to_u32() } }
     (now / 1000).to_u32().wrapping_sub(stamp).to_u64()
 }
+
+pub fn p99(v: Vec<u64>) -> u64 { if v.is_empty() { return 0 }; let s = v.clone(); s.sort(); s[s.len() * 99 / 100] }

@@ -1,0 +1,32 @@
+namespace uplinkd
+
+// Generated from Studio event 5004 by games/cssound.py. Age is in server ticks.
+fn cs_reload_event(w: u8, age: u64) -> u16 {
+    match w {
+        2 => if age >= 284 { 3 } else { if age >= 138 { 2 } else { if age >= 59 { 1 } else { 0 } } },
+        3 => if age >= 197 { 2 } else { if age >= 45 { 1 } else { 0 } },
+        4 => if age >= 304 { 3 } else { if age >= 183 { 2 } else { if age >= 86 { 1 } else { 0 } } },
+        5 => if age >= 226 { 2 } else { if age >= 111 { 1 } else { 0 } },
+        6 => if age >= 145 { 2 } else { if age >= 60 { 1 } else { 0 } },
+        7 => if age >= 259 { 3 } else { if age >= 155 { 2 } else { if age >= 51 { 1 } else { 0 } } },
+        8 => 1,
+        10 => if age >= 227 { 3 } else { if age >= 176 { 2 } else { if age >= 59 { 1 } else { 0 } } },
+        11 => if age >= 296 { 3 } else { if age >= 179 { 2 } else { if age >= 88 { 1 } else { 0 } } },
+        12 => if age >= 320 { 3 } else { if age >= 175 { 2 } else { if age >= 64 { 1 } else { 0 } } },
+        13 => if age >= 533 { 6 } else { if age >= 478 { 5 } else { if age >= 350 { 4 } else { if age >= 311 { 3 } else { if age >= 188 { 2 } else { if age >= 26 { 1 } else { 0 } } } } } },
+        14 => if age >= 318 { 3 } else { if age >= 201 { 2 } else { if age >= 80 { 1 } else { 0 } } },
+        15 => if age >= 164 { 2 } else { if age >= 61 { 1 } else { 0 } },
+        16 => if age >= 346 { 4 } else { if age >= 240 { 3 } else { if age >= 112 { 2 } else { if age >= 54 { 1 } else { 0 } } } },
+        17 => if age >= 334 { 3 } else { if age >= 229 { 2 } else { if age >= 89 { 1 } else { 0 } } },
+        18 => 1,
+        19 => if age >= 238 { 3 } else { if age >= 172 { 2 } else { if age >= 55 { 1 } else { 0 } } },
+        20 => if age >= 277 { 3 } else { if age >= 201 { 2 } else { if age >= 64 { 1 } else { 0 } } },
+        21 => if age >= 158 { 2 } else { if age >= 55 { 1 } else { 0 } },
+        22 => if age >= 311 { 3 } else { if age >= 211 { 2 } else { if age >= 55 { 1 } else { 0 } } },
+        23 => if age >= 358 { 4 } else { if age >= 282 { 3 } else { if age >= 160 { 2 } else { if age >= 32 { 1 } else { 0 } } } },
+        24 => if age >= 495 { 4 } else { if age >= 363 { 3 } else { if age >= 230 { 2 } else { if age >= 68 { 1 } else { 0 } } } },
+        25 => if age >= 375 { 3 } else { if age >= 210 { 2 } else { if age >= 101 { 1 } else { 0 } } },
+        26 => if age >= 457 { 5 } else { if age >= 371 { 4 } else { if age >= 286 { 3 } else { if age >= 196 { 2 } else { if age >= 107 { 1 } else { 0 } } } } },
+        _ => 0,
+    }
+}

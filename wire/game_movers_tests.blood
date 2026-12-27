@@ -1,0 +1,45 @@
+namespace wire
+
+fn mover_fixture(kind: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(0x31564d55); b.push_u32_le(1); b.push_u32_le(kind); b.push_u32_le(9)
+    b.push_u32_le(0); b.push_u32_le(0xffffffff)
+    for v in [-32.0f32,-32.0,-8.0,32.0,32.0,0.0,0.0,0.0,128.0,0.0,0.0,0.0,0.0,0.0,0.0,128.0,1.0,16.0,2.0,0.0] {
+        b.push_u32_le(v.to_bits())
+    }
+    b.into_vec()
+}
+
+test "moving brush lift carries a body through ascent and descent with a solid deck" {
+    let t = Terrain.new([])?
+    t.load_movers(mover_fixture(2))?
+    let b = Body { x: 0.0, y: 0.0, z: 0.0, ground: true }
+    for sign in [1.0f32,-1.0] {
+        t.movers[0].state.rate = sign*t.movers[0].step
+        for _ in 0..128 {
+            t.movers[0].advance()
+            t.carry(mut b,0)
+            assert std.f32.abs(b.z-t.movers[0].state.phase*128.0) < 0.0078125
+            assert t.ray(0.0,0.0,b.z+8.0,0.0,0.0,-16.0) >= 0.5
+        }
+    }
+    assert std.f32.abs(b.z) < 0.0078125
+    t.movers[0].state.broken = true
+    assert t.ray(0.0,0.0,8.0,0.0,0.0,-16.0) == 1.0
+}
+
+test "moving brush snapshot is self contained and rejects truncated data" {
+    let f = GameFrame { tick: 128, movers: [MoverState { id: 7, phase: 0.25, rate: -0.125 },MoverState { id: 8, phase: 0.0, broken: true }] }
+    let packet = encode_frame(f)
+    let .Some(state) = decode_frame(packet) else { assert false; return }
+    assert state.movers.len() == 2 && state.movers[1].broken
+    assert state.movers[0].phase == 0.25 && state.movers[0].rate == -0.125
+    for n in 0..packet.len() { assert decode_frame(packet[0..n]).is_none() }
+}
+
+test "moving brush trace reports no static leaf" {
+    let t = Terrain.new([])?
+    t.load_movers(mover_fixture(2))?
+    let hit = t.sweep(xyz(0.0,0.0,8.0),xyz(0.0,0.0,-32.0),0.0,0.0)
+    assert hit.f == 0.25 && hit.leaf == std.u64.MAX && hit.brush_exit > hit.f
+}

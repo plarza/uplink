@@ -1,0 +1,37 @@
+namespace uplink
+
+// The games' own fonts are sheets of a few hundred Latin letters. A name in any
+// script is spelled out in those: é is e, Дмитрий is Dmitrij, 小明 is xiao ming.
+// Only the drawing changes. The person keeps their name everywhere else.
+priv const SPELLED: std.ffi.CStr = c"uplink.game.names"
+
+fn latin(name: str) -> bool {
+    for i in 0..name.len() { let b = name.byte(i); if b < 32 || b > 126 { return false } }
+    true
+}
+
+/// A name as the original fonts can draw it. Never empty.
+fn game_spelling(name: str) -> str needs { mac.Sys } {
+    if name.len() > 0 && latin(name) { return name.clone() }
+    let owner = mac.Sys.c_letters()
+    let table = mac.Sys.kept(owner,SPELLED)
+    if table == 0 {
+        let made = mac.Sys.new(mac.Sys.c_dict())
+        mac.Sys.keep(owner,SPELLED,made.id(),0x301)
+        mac.Sys.release(made)
+        table = mac.Sys.kept(owner,SPELLED)
+    }
+    let key = mac.text(name)
+    if mac.Sys.get(mac.from_id(table),key) is .Some(t) { return mac.read_text(t) }
+    let s = mac.Sys.letters(owner,key)
+    let _ = mac.Sys.spell(s,0,mac.text("Any-Latin; Latin-ASCII; [^\\u0020-\\u007e] Remove"),false)
+    let out = mac.read_text(s).trim()
+    if out.is_empty() { out = "Player" }
+    mac.Sys.put(mac.from_id(table),mac.text(out),key)
+    out
+}
+
+/// What the menus, scoreboards and kill messages of all four games call someone.
+fn game_name(c: Conn, id: u16) -> str needs { mac.Sys } {
+    if c.at(id) is .Some(i) { game_spelling(c.clients[i].nick) } else { "#$id" }
+}

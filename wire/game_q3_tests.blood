@@ -1,0 +1,102 @@
+namespace wire
+
+test "q3 flight follows pitch and coasts without gravity" {
+    let t = Terrain.new([])?
+    let b = Body { x: 0.0, y: 0.0, z: 0.0 }
+    t.q3_flight(mut b,GameInput {},320.0)
+    assert b.vz == 0.0
+    for _ in 0..32 { t.q3_flight(mut b,GameInput { pitch: 90.0, buttons: 1 },320.0) }
+    assert b.vz == 320.0 && std.f32.abs(b.x) < 0.001
+    t.q3_flight(mut b,GameInput {},320.0)
+    assert b.vz == 312.5
+}
+
+test "q3 walking cancels opposing keys and scales takeoff input" {
+    let t = Terrain.new([])?
+    let b = Body { x: 0.0, y: 0.0, z: 0.0 }
+    t.q3_move(mut b,GameInput { buttons: 15 },320.0,false)
+    assert b.vx == 0.0 && b.vy == 0.0
+    t.q3_move(mut b,GameInput { buttons: 17 },320.0,false)
+    // Whole units per 8 ms frame: 1.81 becomes 2, then 2.56 becomes 3.
+    assert b.vx == 2.0/1.024
+    t.q3_move(mut b,GameInput { buttons: 17 },320.0,false)
+    assert std.f32.abs(b.vx-5.0/1.024) < 0.0001
+    for _ in 0..128 { t.q3_move(mut b,GameInput { buttons: 513 },320.0,false) }
+    assert std.f32.abs(b.vx-133.0/1.024) < 0.001
+}
+
+test "q3 wheel excludes empty guns and gauntlet and wraps" {
+    let p = GamePlayer { owned: 6|32|128|(1u64<<13), weapon: 2 }
+    assert q3_cycle(p,true) == 7 && q3_cycle(p,false) == 7
+    p.weapon = 7
+    assert q3_cycle(p,true) == 2
+}
+
+test "q3 jump rises as high as at 125 frames a second" {
+    let d = std.bytes.Bytes.new()
+    d.push_u32_le(6)
+    let planes: [f32; 24] = [-1.0,0.0,0.0,1024.0, 1.0,0.0,0.0,1024.0, 0.0,-1.0,0.0,1024.0, 0.0,1.0,0.0,1024.0, 0.0,0.0,-1.0,64.0, 0.0,0.0,1.0,0.0]
+    for x in planes { d.push_u32_le(x.to_bits()) }
+    let t = Terrain.new(d)?
+    let b = Body { x: 0.0, y: 0.0, z: 0.0, ground: true }
+    let top: f32 = 0.0
+    for _ in 0..64 { t.q3_move(mut b,GameInput { buttons: 16 },320.0,false); top = std.f32.max(top,b.z) }
+    assert top > 48.0 && top < 49.0
+}
+
+test "q3 crouch uses the same ground cap while walking" {
+    let d = std.bytes.Bytes.new()
+    d.push_u32_le(6)
+    let planes: [f32; 24] = [-1.0,0.0,0.0,1024.0, 1.0,0.0,0.0,1024.0, 0.0,-1.0,0.0,1024.0, 0.0,1.0,0.0,1024.0, 0.0,0.0,-1.0,64.0, 0.0,0.0,1.0,0.0]
+    for x in planes { d.push_u32_le(x.to_bits()) }
+    let t = Terrain.new(d)?
+    let b = Body { x: 0.0, y: 0.0, z: 0.0, ground: true }
+    for _ in 0..128 { t.q3_move(mut b,GameInput { buttons: 545 },320.0,false) }
+    assert b.vx == 80.0 && b.duck && b.ground
+}
+
+test "q3 water samples feet waist and eyes and swims with drag" {
+    let t = Terrain.new([])?
+    let sides: Vec<LiquidPlane> = [LiquidPlane { n: xyz(0.0,0.0,1.0), d: 0.0 }]
+    t.liquids.push(LiquidBrush { kind: 32, sides: move sides })
+    let b = Body { x: 0.0, y: 0.0, z: 0.0 }
+    assert t.q3_depth(b).0 == 0
+    b.z = -8.0; assert t.q3_depth(b).0 == 1
+    b.z = -32.0; assert t.q3_depth(b).0 == 2
+    b.z = -40.0; b.duck = true; assert t.q3_depth(b).0 == 3
+    b.z = -64.0
+    t.q3_move(mut b,GameInput {},320.0,false)
+    assert b.vz == -1.875
+    for _ in 0..128 { t.q3_move(mut b,GameInput { buttons: 1 },320.0,false) }
+    assert b.vx == 160.0
+}
+
+test "q3 impulse preserves ground speed until friction resumes" {
+    let d = std.bytes.Bytes.new()
+    d.push_u32_le(6)
+    for n in [-1.0f32,0.0,0.0,1024.0, 1.0,0.0,0.0,1024.0, 0.0,-1.0,0.0,1024.0, 0.0,1.0,0.0,1024.0, 0.0,0.0,-1.0,64.0, 0.0,0.0,1.0,0.0] { d.push_u32_le(n.to_bits()) }
+    let t = Terrain.new(d)?
+    let b = Body { x: 0.0, y: 0.0, z: 0.0, vx: 320.0, ground: true, q3_impulse: 8 }
+    for _ in 0..8 { t.q3_move(mut b,GameInput {},320.0,false) }
+    assert b.vx == 320.0 && b.q3_impulse == 0
+    t.q3_move(mut b,GameInput {},320.0,false)
+    assert std.f32.abs(b.vx-(320.0-15.0/1.024)) < 0.001
+}
+
+test "q3 swimmer facing a pool edge jumps out onto the ledge but not up a tall wall" {
+    for top in [8.0f32,64.0] {
+        let d = std.bytes.Bytes.new()
+        d.push_u32_le(6)
+        for n in [-1.0f32,0.0,0.0,-32.0, 1.0,0.0,0.0,512.0, 0.0,-1.0,0.0,512.0, 0.0,1.0,0.0,512.0, 0.0,0.0,-1.0,256.0, 0.0,0.0,1.0,top] { d.push_u32_le(n.to_bits()) }
+        let t = Terrain.new(d.view_of())?
+        let sides: Vec<LiquidPlane> = [LiquidPlane { n: xyz(0.0,0.0,1.0), d: 0.0 }]
+        t.liquids.push(LiquidBrush { kind: 32, sides: move sides })
+        let b = Body { x: 14.0, y: 0.0, z: -32.0 }
+        let highest = b.z
+        for _ in 0..96 {
+            t.q3_move(mut b,GameInput { buttons: 1 },320.0,false)
+            highest = std.f32.max(highest,b.z)
+        }
+        if top == 8.0 { assert highest > 8.0 && b.x > 17.0 } else { assert highest < 0.0 && b.x < 17.5 }
+    }
+}

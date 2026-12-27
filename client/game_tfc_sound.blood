@@ -1,0 +1,442 @@
+namespace uplink
+
+// Every call below is one EV_PlaySound or EMIT_SOUND of the retail game: the
+// same file, channel, volume, attenuation and pitch. Entities hold a channel,
+// so a gun's next shot cuts its last. Full volume is your own ear.
+@derive(Copy) struct TfcDue { tick: u32, id: u16, what: u8 }
+@derive(Copy) struct TfcWalk { id: u16, next: u32 = 0, left: bool = false, pain: u32 = 0, wade: u32 = 0, under: u32 = 0 }
+struct TfcRoom {
+    map: u16 = wire.NO_MAP, tick: u32 = 0, asked: bool = false, quiet: bool = true, seed: u32 = 0x2545f491
+    world: Option<wire.Terrain> = .None, due: Vec<TfcDue> = [], people: Vec<TfcWalk> = [], ground: Vec<u8> = []
+}
+@derive(Copy) struct TfcEar { id: u16, x: f32, y: f32, z: f32, sin: f32, cos: f32 }
+
+fn tfc_ear(p: wire.GamePlayer) -> TfcEar {
+    let yaw = p.yaw.to_f64()*0.017453292519943295
+    TfcEar { id: p.id, x: p.x, y: p.y, z: p.z+64.0, sin: std.f64.sin(yaw).to_f32(), cos: std.f64.cos(yaw).to_f32() }
+}
+
+/// SND_Spatialize: linear to nothing at 1000/attenuation units, and the far
+/// ear loses what the near one gains.
+fn TfcEar.gains(e: TfcEar, x: f32, y: f32, z: f32, volume: f32, fade: f32) -> (f32,f32) {
+    let (dx,dy,dz) = (x-e.x,y-e.y,z-e.z)
+    let d = std.f32.sqrt(dx*dx+dy*dy+dz*dz)
+    let near = volume*(1.0-d*fade/1000.0)
+    if near <= 0.0 { return (0.0,0.0) }
+    let side = (dx*e.sin-dy*e.cos)/std.f32.max(1.0,d)
+    (std.f32.min(1.0,near*(1.0-side)),std.f32.min(1.0,near*(1.0+side)))
+}
+
+fn TfcRoom.roll(mut r: TfcRoom, n: u32) -> u32 {
+    r.seed ^= r.seed<<13; r.seed ^= r.seed>>17; r.seed ^= r.seed<<5
+    (r.seed>>8)%n
+}
+fn TfcRoom.walk(mut r: TfcRoom, id: u16) -> u64 {
+    for i in 0..r.people.len() { if r.people[i].id == id { return i } }
+    r.people.push(TfcWalk { id })
+    r.people.len()-1
+}
+
+priv fn tfc_key(id: u16, channel: u32) -> u32 { if channel == 0 { 0 } else { id.to_u32()*8+channel } }
+
+/// A sound somewhere in the world.
+fn tfc_at(mut orders: Vec<audio.Order>, e: TfcEar, name: str, key: u32, a: (f32,f32,f32), volume: f32, fade: f32, pitch: f32) {
+    let (left,right) = e.gains(a.0,a.1,a.2,volume,fade)
+    if left+right > 0.004 { orders.push(.Tone { name: "tfc/$name", key, left, right, pitch }) }
+    else if key != 0 { orders.push(.Tone { name: "", key, left: 0.0, right: 0.0, pitch: 1.0 }) }
+}
+/// A sound a player makes. Your own is never dimmed.
+fn tfc_by(mut orders: Vec<audio.Order>, e: TfcEar, p: wire.GamePlayer, name: str, channel: u32, volume: f32, pitch: f32) {
+    let key = tfc_key(p.id,channel)
+    if p.id == e.id { orders.push(.Tone { name: "tfc/$name", key, left: volume, right: volume, pitch }) }
+    else { tfc_at(mut orders,e,name,key,(p.x,p.y,p.z+36.0),volume,0.8,pitch) }
+}
+fn tfc_hush(mut orders: Vec<audio.Order>, id: u16, channel: u32) {
+    orders.push(.Tone { name: "", key: tfc_key(id,channel), left: 0.0, right: 0.0, pitch: 1.0 })
+}
+
+/// Where a level shot from this player ends, and whether a wall stopped it.
+priv fn TfcRoom.wall(r: TfcRoom, p: wire.GamePlayer, reach: f32) -> Option<(f32,f32,f32)> {
+    let .Some(t) = r.world else { return .None }
+    let (yaw,pitch) = (p.yaw.to_f64()*0.017453292519943295,p.pitch.to_f64()*0.017453292519943295)
+    let c = std.f64.cos(pitch)
+    let (dx,dy,dz) = ((c*std.f64.cos(yaw)).to_f32()*reach,(c*std.f64.sin(yaw)).to_f32()*reach,std.f64.sin(pitch).to_f32()*reach)
+    let z = wire.Body { x: p.x, y: p.y, z: p.z, duck: p.flags&2 != 0 }.eye(3)
+    let f = t.ray(p.x,p.y,z,dx,dy,dz)
+    if f >= 1.0 { return .None }
+    .Some((p.x+dx*f,p.y+dy*f,z+dz*f))
+}
+
+/// EV_TFC_PlayTextureSound on concrete, then a ricochet half of the time.
+priv fn TfcRoom.chip(mut r: TfcRoom, mut orders: Vec<audio.Order>, e: TfcEar, a: (f32,f32,f32), thud: bool) {
+    if thud { tfc_at(mut orders,e,"player/pl_step${1+r.roll(2)}",0,a,0.8,0.8,1.0) }
+    if r.roll(2) == 0 { tfc_at(mut orders,e,"weapons/ric${1+r.roll(5)}",0,a,1.0,0.8,1.0) }
+}
+
+priv fn TfcRoom.blast(mut r: TfcRoom, mut orders: Vec<audio.Order>, e: TfcEar, a: (f32,f32,f32)) {
+    tfc_at(mut orders,e,"weapons/explode${3+r.roll(3)}",0,a,1.0,0.3,1.0)
+    tfc_at(mut orders,e,"weapons/debris${1+r.roll(3)}",0,a,0.55,0.8,1.0)
+}
+
+/// PlayStepSound: four recordings of each ground, two for each foot, and a
+/// fifth tile. Every fourth wading step is silent.
+priv fn TfcRoom.step(mut r: TfcRoom, mut orders: Vec<audio.Order>, e: TfcEar, p: wire.GamePlayer, kind: str, volume: f32) {
+    let i = r.walk(p.id)
+    r.people[i].left = !r.people[i].left
+    if kind == "wade" {
+        r.people[i].wade = (r.people[i].wade+1)%4
+        if r.people[i].wade == 1 { return }
+    }
+    let foot: u32 = if r.people[i].left { 1 } else { 2 }
+    let n: u32 = if kind == "tile" && r.roll(5) == 0 { 5 } else { foot+2*r.roll(2) }
+    tfc_by(mut orders,e,p,"player/pl_$kind$n",4,volume,1.0)
+}
+
+priv fn tfc_body(p: wire.GamePlayer) -> wire.Body { wire.Body { x: p.x, y: p.y, z: p.z, duck: p.flags&2 != 0 } }
+
+/// Feet and water: PM_UpdateStepSound, PM_Jump, PM_CheckFalling and WaterMove.
+priv fn TfcRoom.legs(mut r: TfcRoom, mut orders: Vec<audio.Order>, e: TfcEar, q: wire.GamePlayer, p: wire.GamePlayer, tick: u32, ticks: u32) {
+    let i = r.walk(p.id)
+    let (depth,climbs): (u8,bool) = if r.world is .Some(t) { (t.tfc_depth(tfc_body(p)),p.flags&1 == 0 && t.tfc_rungs(tfc_body(p))) } else { (0,false) }
+    let speed = std.f32.sqrt(p.vx*p.vx+p.vy*p.vy+p.vz*p.vz)
+    let lands = q.flags&1 == 0 && p.flags&1 != 0
+    let leaps = q.flags&1 != 0 && p.flags&1 == 0 && p.vz > 100.0 && !climbs
+    let due = tick >= r.people[i].next && ((p.flags&1 != 0 && p.flags&2 == 0 && speed > 220.0) || (depth == 2 && p.flags&1 != 0 && speed > 120.0) || (climbs && speed > 60.0))
+    let fall = -q.vz
+    if lands && depth == 0 && fall > 580.0 { tfc_by(mut orders,e,p,if fall > 650.0 && p.health == 0 { "common/bodysplat" } else { "player/pl_fallpain3" },2,1.0,1.0) }
+    if leaps || due || (lands && fall >= 350.0) {
+        let ground = cs_step_kind(cs_ground(r.ground,p.x,p.y,p.z,true))
+        if leaps { r.step(mut orders,e,p,ground,1.0) }
+        else if lands && fall >= 350.0 { r.step(mut orders,e,p,ground,if depth > 0 { 0.5 } else if fall > 580.0 { 1.0 } else { 0.85 }) }
+        else {
+            // A rung every 350 ms, a stroke of the legs every 600, a step every 300.
+            let (kind,volume,wait): (str,f32,u32) = if climbs { ("ladder",0.35,45) } else if depth >= 2 { ("wade",0.65,77) }
+                else if depth == 1 { ("slosh",0.5,38) } else { let loud: f32 = if ground == "dirt" { 0.55 } else if ground == "duct" { 0.7 } else { 0.5 }; (ground.clone(),loud,38) }
+            r.people[i].next = tick+wait
+            r.step(mut orders,e,p,kind,volume)
+        }
+    }
+    // Twelve seconds of air, gasped for afterwards. Bubbles all the while.
+    if depth == 3 { r.people[i].under += ticks }
+    else {
+        if r.people[i].under > 384 { tfc_by(mut orders,e,p,if r.people[i].under > 1536 { "player/pl_wade1" } else { "player/pl_wade2" },2,1.0,1.0) }
+        r.people[i].under = 0
+    }
+    if depth > 0 {
+        for _ in 0..ticks {
+            if r.roll(32) != 0 || 12-std.num.min(12,r.people[i].under/128) > r.roll(12) { continue }
+            tfc_by(mut orders,e,p,"player/pl_swim${1+r.roll(4)}",4,0.8,1.0)
+        }
+    }
+}
+
+priv fn TfcRoom.shoot(mut r: TfcRoom, mut orders: Vec<audio.Order>, e: TfcEar, q: wire.GamePlayer, p: wire.GamePlayer, old: wire.GameFrame, now: wire.GameFrame) {
+    let w = p.weapon
+    let loose = 0.93+r.roll(32).to_f32()*0.01
+    let soft = 0.95+r.roll(6).to_f32()*0.01
+    match w {
+        1 | 15 | 17 | 18 => {
+            // Did the swing hurt somebody within reach, or knock on a wall?
+            let flesh = false
+            for v in now.players {
+                if v.id == p.id { continue }
+                let (dx,dy) = (v.x-p.x,v.y-p.y)
+                if dx*dx+dy*dy > 6400.0 { continue }
+                for u in old.players { if u.id == v.id && (v.health < u.health || v.armor < u.armor) { flesh = true } }
+            }
+            if flesh && w == 18 { tfc_by(mut orders,e,p,"items/medshot4",3,1.0,1.0) }
+            else if flesh { tfc_by(mut orders,e,p,"weapons/cbar_hitbod${1+r.roll(3)}",1,1.0,1.0) }
+            else if r.wall(p,48.0).is_some() { tfc_by(mut orders,e,p,"weapons/cbar_hit${1+r.roll(2)}",1,1.0,1.0) }
+            else { tfc_by(mut orders,e,p,"weapons/cbar_miss1",1,1.0,1.0) }
+        }
+        2 => { tfc_by(mut orders,e,p,"weapons/sbarrel1",1,soft,loose); r.due.push(TfcDue { tick: now.tick+64, id: p.id, what: 1 }) }
+        3 => { tfc_by(mut orders,e,p,"weapons/shotgn2",1,soft,loose); r.due.push(TfcDue { tick: now.tick+90, id: p.id, what: 1 }) }
+        4 => tfc_by(mut orders,e,p,"weapons/airgun_1",1,soft,loose),
+        5 => tfc_by(mut orders,e,p,"weapons/spike2",1,soft,loose),
+        6 => { tfc_by(mut orders,e,p,"weapons/rocketfire1",1,0.9,1.0); tfc_by(mut orders,e,p,"weapons/glauncher",3,0.7,1.0) }
+        7 | 8 => tfc_by(mut orders,e,p,"weapons/glauncher",3,0.7,1.0),
+        10 | 11 => {
+            tfc_by(mut orders,e,p,if w == 10 { "ambience/rifle1" } else { "weapons/sniper" },1,0.9,1.0)
+            if r.wall(p,8192.0) is .Some(a) { r.chip(mut orders,e,a,true) }
+        }
+        12 => tfc_by(mut orders,e,p,"weapons/flmfire2",1,0.9,1.0),
+        13 => tfc_by(mut orders,e,p,"weapons/sgun1",1,0.9,1.0),
+        14 => tfc_by(mut orders,e,p,"weapons/dartgun",1,0.9,1.0),
+        16 => tfc_by(mut orders,e,p,"weapons/railgun",1,0.9,1.0),
+        _ => {}
+    }
+}
+
+priv fn TfcRoom.person(mut r: TfcRoom, mut orders: Vec<audio.Order>, e: TfcEar, q: wire.GamePlayer, p: wire.GamePlayer, old: wire.GameFrame, now: wire.GameFrame) {
+    if q.health == 0 {
+        // Every arrival is announced by one of two teleport sounds.
+        if p.health != 0 { tfc_by(mut orders,e,p,"misc/r_tele${3+r.roll(2)}",2,1.0,1.0) }
+        return
+    }
+    let i = r.walk(p.id)
+    if p.health == 0 {
+        tfc_by(mut orders,e,p,"player/death${1+r.roll(4)}",2,1.0,1.0)
+        for c in [1u32,3,4] { tfc_hush(mut orders,p.id,c) }
+        return
+    }
+    let feign = p.role == 8 && p.skin == 11
+    if feign && q.skin != 11 && p.owned&(1u64<<27) == 0 { tfc_by(mut orders,e,p,"player/death${1+r.roll(4)}",2,1.0,1.0) }
+    if (p.health < q.health || p.armor < q.armor) && now.tick.wrapping_sub(r.people[i].pain) >= 64 {
+        r.people[i].pain = now.tick
+        // An axe, a knife or a spanner has a cry of its own.
+        let struck = now.players.view_of().any({ a => a.id != p.id && a.flags&4 != 0 && (a.weapon == 1 || a.weapon == 15 || a.weapon == 17) &&
+            std.f32.abs(a.x-p.x) < 80.0 && std.f32.abs(a.y-p.y) < 80.0 && std.f32.abs(a.z-p.z) < 80.0 })
+        tfc_by(mut orders,e,p,if struck { "player/axhit1" } else { "player/pain${1+r.roll(6)}" },2,1.0,1.0)
+    }
+    if p.flags&128 != 0 && q.flags&128 == 0 {
+        tfc_by(mut orders,e,p,"ambience/flameburst1",2,1.0,1.0)
+        // The flames themselves carry farther than anything else a player does.
+        if p.id == e.id { tfc_by(mut orders,e,p,"ambience/fire1",7,1.0,1.0) }
+        else { tfc_at(mut orders,e,"ambience/fire1",tfc_key(p.id,7),(p.x,p.y,p.z+36.0),1.0,0.5,1.0) }
+    }
+    if p.weapon == q.weapon && (p.ammo > q.ammo+2 || p.armor > q.armor) {
+        for a in now.shots {
+            if a.weapon == 28 && std.f32.abs(a.x-p.x) < 48.0 && std.f32.abs(a.y-p.y) < 48.0 { tfc_by(mut orders,e,p,"items/ammopickup2",3,1.0,1.0); break }
+        }
+    }
+    if p.flags&128 == 0 && q.flags&128 != 0 { tfc_hush(mut orders,p.id,7) }
+    if p.flags&8 != 0 && q.flags&8 == 0 { tfc_by(mut orders,e,p,"speech/saveme${1+r.roll(2)}",1,1.0,1.0) }
+    if p.id == e.id && p.owned&1 != 0 {
+        match wire.tfc_vision(q.seq,p.seq) {
+            0 => tfc_by(mut orders,e,p,"weapons/cbar_hit1",0,1.0,1.0),
+            1 => tfc_by(mut orders,e,p,"weapons/cbar_hitbod1",0,1.0,1.0),
+            2 => r.blast(mut orders,e,(p.x,p.y,p.z+36.0)),
+            6 => tfc_by(mut orders,e,p,"weapons/sbarrel1",0,1.0,1.0),
+            _ => {}
+        }
+    }
+    if ((q.owned>>40)&511) == 0 && ((p.owned>>40)&511) != 0 {
+        tfc_by(mut orders,e,p,"weapons/ax1",1,0.9,1.0)
+        if p.id == e.id { tfc_by(mut orders,e,p,"weapons/timer",6,1.0,1.0) }
+    }
+    if ((q.owned>>40)&511) != 0 && ((p.owned>>40)&511) == 0 && p.id == e.id { tfc_hush(mut orders,p.id,6) }
+    let (was,spin) = (q.weapon == 9 && q.flags&8192 != 0,p.weapon == 9 && p.flags&8192 != 0)
+    if spin && !was { tfc_by(mut orders,e,p,"weapons/asscan1",1,0.98,1.25) }
+    if was && !spin { tfc_by(mut orders,e,p,"weapons/asscan3",1,0.98,1.25) }
+    if p.weapon == q.weapon && p.ammo > q.ammo && p.ammo-q.ammo <= 2 && (p.weapon == 2 || p.weapon == 3) {
+        tfc_by(mut orders,e,p,if r.roll(2) == 0 { "weapons/reload1" } else { "weapons/reload3" },3,1.0,1.0)
+    }
+    let fired = p.weapon == q.weapon && p.flags&2048 == 0 && (p.ammo < q.ammo || (p.flags&4 != 0 && q.flags&4 == 0))
+    if fired && !feign { r.shoot(mut orders,e,q,p,old,now) }
+    r.legs(mut orders,e,q,p,now.tick,now.tick.wrapping_sub(old.tick))
+}
+
+/// Everything two consecutive snapshots say happened.
+fn tfc_events(mut orders: Vec<audio.Order>, mut r: TfcRoom, e: TfcEar, old: wire.GameFrame, now: wire.GameFrame) {
+    for p in now.players {
+        for q in old.players { if q.id == p.id { r.person(mut orders,e,q,p,old,now); break } }
+    }
+    for d in std.mem.replace(mut r.due,[]) {
+        if now.tick < d.tick { r.due.push(d); continue }
+        if now.tick-d.tick > 64 { continue }
+        if d.what == 1 {
+            for p in now.players {
+                if p.id == d.id && p.health != 0 && (p.weapon == 2 || p.weapon == 3) { tfc_by(mut orders,e,p,"weapons/scock1",3,1.0,0.95+r.roll(32).to_f32()*0.01) }
+            }
+        } else {
+            for a in now.shots {
+                if a.id != d.id || a.weapon != d.what { continue }
+                tfc_hush(mut orders,a.id,6)
+                if d.what != 31 { tfc_at(mut orders,e,"weapons/turrset",tfc_key(a.id,5),(a.x,a.y,a.z),1.0,0.8,1.0) }
+            }
+        }
+    }
+    let dt = now.tick.wrapping_sub(old.tick).to_f32()/128.0
+    let used = Vec.filled(now.shots.len(),false)
+    for s in old.shots {
+        let w = s.weapon
+        let gun = w == 17 || w >= 29 && w <= 31
+        let best = now.shots.len()
+        let limit = 64.0+4.0*dt*dt*(s.vx*s.vx+s.vy*s.vy+s.vz*s.vz)+640000.0*dt*dt*dt*dt
+        for j in 0..now.shots.len() {
+            let n = now.shots[j]
+            let kin = n.weapon == w || (gun && (n.weapon == 17 || (n.weapon >= 29 && n.weapon <= 31)))
+            if used[j] || n.id != s.id || !kin { continue }
+            let (x,y,z) = (n.x-s.x-s.vx*dt,n.y-s.y-s.vy*dt,n.z-s.z-s.vz*dt)
+            let d = x*x+y*y+z*z
+            if d < limit { best = j; limit = d }
+        }
+        let at = (s.x,s.y,s.z)
+        let still = s.vx == 0.0 && s.vy == 0.0 && s.vz == 0.0
+        if best < now.shots.len() {
+            used[best] = true
+            let n = now.shots[best]
+            let here = (n.x,n.y,n.z)
+            if gun {
+                if w == 31 { if n.weapon != 31 { tfc_hush(mut orders,n.id,6); tfc_at(mut orders,e,"weapons/turrset",tfc_key(n.id,5),here,1.0,0.8,1.0) } }
+                else if n.weapon != w { tfc_at(mut orders,e,"weapons/turrset",tfc_key(n.id,5),here,1.0,0.8,1.0) }
+                else if wire.tfc_low(n.vy,256) != wire.tfc_low(s.vy,256) {
+                    if s.vz == 0.0 && n.vz != 0.0 { tfc_at(mut orders,e,"weapons/turrspot",0,here,1.0,0.8,1.0) }
+                    tfc_at(mut orders,e,"weapons/pl_gun3",tfc_key(n.id,5),here,1.0,0.8,1.0)
+                } else if n.vz == 0.0 && now.tick/256 != old.tick/256 { tfc_at(mut orders,e,"weapons/turridle",tfc_key(n.id,5),here,1.0,0.8,1.0) }
+            } else if w == 32 || w == 33 {
+                // Ready, out and in, by the state the building carries.
+                let (was,is) = (wire.tfc_low(s.vz,8),wire.tfc_low(n.vz,8))
+                if was != is {
+                    if w == 32 && is == 2 { tfc_at(mut orders,e,"misc/teleport_ready",tfc_key(n.id,6),here,1.0,0.5,1.0) }
+                    if w == 32 && was == 3 && is == 6 { tfc_at(mut orders,e,"misc/teleport_out",tfc_key(n.id,6),here,1.0,0.5,1.0) }
+                    if w == 33 && is == 5 { tfc_at(mut orders,e,"misc/teleport_in",tfc_key(n.id,6),here,1.0,0.5,1.0) }
+                }
+            } else if w == 27 {
+                if n.vz != 0.0 && s.vz == 0.0 { tfc_at(mut orders,e,"weapons/mine_charge",0,here,1.0,0.8,1.0) }
+            } else if w == 7 || w == 8 || (w >= 19 && w <= 26) {
+                // Gravity only pulls down. A climb or a turn means it struck something.
+                if !still && (n.vz > s.vz+32.0 || n.vx*s.vx+n.vy*s.vy < 0.0) {
+                    tfc_at(mut orders,e,"weapons/grenade_hit${1+r.roll(3)}",0,here,0.25,0.8,1.0)
+                }
+                if w == 22 && still && now.tick/128 != old.tick/128 { tfc_at(mut orders,e,"ambience/fire1",tfc_key(n.id,6),here,1.0,0.8,1.0) }
+            }
+            continue
+        }
+        // A building goes quietly. The wreck it leaves is what is heard.
+        if gun || w == 28 || w == 32 || w == 33 { tfc_hush(mut orders,s.id,6); continue }
+        if now.shots.len() >= 1024 { continue }
+        match w {
+            6 | 7 | 8 | 13 | 19 | 21 | 26 | 34 => r.blast(mut orders,e,at),
+            22 => if !still { r.blast(mut orders,e,at) },
+            20 => tfc_at(mut orders,e,"weapons/concgren_blast${1+r.roll(3)}",0,at,1.0,0.8,1.0),
+            23 => tfc_at(mut orders,e,"weapons/emp_1",0,at,1.0,0.8,1.0),
+            27 => { tfc_at(mut orders,e,"weapons/mortarhit",0,at,1.0,0.8,1.0); r.blast(mut orders,e,at) },
+            4 | 5 | 14 | 16 => {
+                // A nail that found nobody rings half of the time.
+                let body = false
+                for p in now.players {
+                    let (x,y) = (p.x-s.x,p.y-s.y)
+                    if p.id != s.id && x*x+y*y < 1024.0 && std.f32.abs(p.z+36.0-s.z) < 48.0 { body = true }
+                }
+                if !body { r.chip(mut orders,e,at,false) }
+            }
+            _ => {}
+        }
+    }
+    for j in 0..now.shots.len() {
+        if used[j] { continue }
+        let n = now.shots[j]
+        let here = (n.x,n.y,n.z)
+        match n.weapon {
+            wire.GOLD_SPRAY => if !old.shots.view_of().any({ b => b.weapon == n.weapon && b.id == n.id && b.x == n.x && b.y == n.y }) {
+                for p in now.players { if p.id == n.id { tfc_by(mut orders,e,p,"player/sprayer",2,1.0,1.0) } }
+            },
+            27 => tfc_at(mut orders,e,"weapons/mine_activate",0,here,1.0,0.8,1.0),
+            31 | 28 | 32 | 33 => {
+                tfc_at(mut orders,e,"weapons/building",tfc_key(n.id,6),here,0.98,0.8,1.25)
+                r.due.push(TfcDue { tick: now.tick+if n.weapon == 31 { 640 } else if n.weapon == 28 { 256 } else { 512 }, id: n.id, what: n.weapon })
+            }
+            6 => for g in now.shots {
+                let (x,y,z) = (g.x-n.x,g.y-n.y,g.z-n.z)
+                if g.weapon == 30 && g.id == n.id && x*x+y*y+z*z < 9216.0 { tfc_at(mut orders,e,"weapons/rocketfire1",tfc_key(n.id,5),here,1.0,0.8,1.0) }
+            },
+            _ => {}
+        }
+    }
+    for item in old.items {
+        if now.items.view_of().any({ n => n.kind == item.kind && n.x == item.x && n.y == item.y && n.z == item.z }) { continue }
+        for p in now.players {
+            let (x,y,z) = (p.x-item.x,p.y-item.y,p.z+24.0-item.z)
+            if p.health == 0 || x*x+y*y+z*z > 6400.0 { continue }
+            tfc_by(mut orders,e,p,match item.kind { 64 | 70 => "items/smallmedkit1", 65 | 71 => "items/armoron_1", _ => "items/gunpickup2" },3,1.0,1.0)
+            break
+        }
+    }
+    for item in now.items {
+        if old.items.view_of().any({ n => n.kind == item.kind && n.x == item.x && n.y == item.y && n.z == item.z }) { continue }
+        // A box that appears beside someone was thrown by them, not restocked.
+        let thrown = now.players.view_of().any({ p => p.health != 0 && std.f32.abs(p.x-item.x) < 64.0 && std.f32.abs(p.y-item.y) < 64.0 && std.f32.abs(p.z-item.z) < 96.0 })
+        if thrown { tfc_at(mut orders,e,"items/ammopickup1",0,(item.x,item.y,item.z),1.0,0.8,1.0) }
+        else { tfc_at(mut orders,e,"items/itembk2",0,(item.x,item.y,item.z),1.0,0.8,1.5) }
+    }
+}
+
+fn App.tfc_sounds(mut a: App, at: u64, now: wire.GameFrame) {
+    let you = a.conns[at].you
+    let old = a.conns[at].snapshot.clone()
+    let delta = now.tick.wrapping_sub(old.tick)
+    if delta == 0 || delta > 32 { return }
+    let .Some(i) = now.players.find_index({ p => p.id == you }) else { return }
+    if !old.players.view_of().any({ p => p.id == you }) { return }
+    let room = std.mem.replace(mut a.tfc_room,TfcRoom {})
+    tfc_events(mut a.sounds,mut room,tfc_ear(now.players[i]),old,now)
+    a.tfc_room = move room
+}
+
+/// The cannon's two loops: 2 while it fires, 4 while it only turns.
+fn tfc_loops(e: TfcEar, frame: wire.GameFrame) -> Vec<(str,f32,f32)> {
+    let list: Vec<(str,f32,f32)> = []
+    for p in frame.players {
+        if p.health == 0 || p.weapon != 9 || p.flags&8192 == 0 || ((p.owned>>50)&255) < 128 { continue }
+        let (l,r) = if p.id == e.id { (0.98f32,0.98f32) } else { e.gains(p.x,p.y,p.z+36.0,0.98,0.8) }
+        if l+r > 0.004 { list.push((if p.flags&4 != 0 && p.ammo != 0 { "tfc/weapons/asscan2" } else { "tfc/weapons/asscan4" },l,r)) }
+    }
+    move list
+}
+
+/// Loading the bank, and silence on the way out.
+fn tfc_room_sync(mut a: App) needs { mac.Sys, gamerender.Metal } {
+    let map = if a.live() { a.conns[a.at].arena } else { wire.NO_MAP }
+    let on = a.prepared && !a.sound_muted && a.set.sounds != 0 && map != wire.NO_MAP && map/256 == 3
+    if !on {
+        if !a.tfc_room.quiet { a.tfc_room = TfcRoom { asked: a.tfc_room.asked }; a.sounds.push(.Q3Loops { list: [] }) }
+        return
+    }
+    if !a.tfc_room.asked { a.tfc_room.asked = true; a.pack_queue.push(TFC_BANK) }
+    if a.tfc_room.map != map {
+        a.tfc_room = TfcRoom { asked: true, map, quiet: false, world: gamerender.cs_fx_world("${pack_root(a.dir)}/Games/$map"), ground: cs_ground_file("${pack_root(a.dir)}/Games/$map") }
+    }
+    let frame = a.conns[a.at].snapshot
+    if frame.tick == a.tfc_room.tick { return }
+    a.tfc_room.tick = frame.tick
+    let you = a.conns[a.at].you
+    let .Some(i) = frame.players.find_index({ p => p.id == you }) else { return }
+    a.sounds.push(.Q3Loops { list: tfc_loops(tfc_ear(frame.players[i]),frame) })
+}
+const TFC_BANK: u64 = 2048
+
+priv fn tfc_heard(orders: Vec<audio.Order>, want: str) -> u64 {
+    let n: u64 = 0
+    for o in orders { if o is .Tone { name, .. } { if name.starts_with("tfc/$want") { n += 1 } } }
+    n
+}
+
+test "TFC ear fades to nothing at 1250 units and pans to the near side" {
+    let e = tfc_ear(wire.GamePlayer { id: 1, yaw: 90.0 })
+    let (l,r) = e.gains(625.0,0.0,64.0,1.0,0.8)
+    assert l == 0.0 && r == 1.0
+    let (a,b) = e.gains(0.0,1000.0,64.0,1.0,0.8)
+    assert std.f32.abs(a-0.2) < 0.001 && std.f32.abs(b-0.2) < 0.001
+    assert e.gains(0.0,1251.0,64.0,1.0,0.8) == (0.0,0.0) && e.gains(0.0,1251.0,64.0,1.0,0.3).0 > 0.6
+}
+
+test "TFC shotgun pumps after half a second, steps need 220 and grenades start one timer" {
+    let r = TfcRoom {}
+    let e = tfc_ear(wire.GamePlayer { id: 1 })
+    let old = wire.GameFrame { tick: 4, players: [wire.GamePlayer { id: 1, health: 100, role: 3, weapon: 2, ammo: 8, flags: 1 },wire.GamePlayer { id: 2, health: 75, role: 1, weapon: 4, ammo: 100, x: 200.0, flags: 1, vx: 210.0 }] }
+    let now = old.clone(); now.tick = 8; now.players[0].ammo = 7
+    let orders: Vec<audio.Order> = []
+    tfc_events(mut orders,mut r,e,old,now)
+    assert tfc_heard(orders,"weapons/sbarrel1") == 1 && tfc_heard(orders,"player/pl_step") == 0 && r.due.len() == 1
+    old = now.clone(); now.tick = 72; now.players[0].owned = 486u64<<40; now.players[1].vx = 400.0; now.players[1].owned = 486u64<<40
+    tfc_events(mut orders,mut r,e,old,now)
+    assert tfc_heard(orders,"weapons/scock1") == 1 && tfc_heard(orders,"weapons/timer") == 1 && tfc_heard(orders,"weapons/ax1") == 2
+    assert tfc_heard(orders,"player/pl_step") == 1 && r.due.is_empty()
+}
+
+test "TFC sentries, bounces and blasts speak once each" {
+    let r = TfcRoom {}
+    let e = tfc_ear(wire.GamePlayer { id: 1 })
+    let p = wire.GamePlayer { id: 1, health: 100 }
+    let old = wire.GameFrame { tick: 4, players: [p], shots: [wire.GameShot { id: 2, weapon: 17, vy: 1.0/65536.0 },wire.GameShot { id: 3, weapon: 19, vz: -60.0 },wire.GameShot { id: 4, weapon: 6, vx: 900.0 }] }
+    let now = wire.GameFrame { tick: 8, players: [p], shots: [wire.GameShot { id: 2, weapon: 17, vy: 2.0/65536.0 },wire.GameShot { id: 3, weapon: 19, vz: 90.0 }] }
+    let orders: Vec<audio.Order> = []
+    tfc_events(mut orders,mut r,e,old,now)
+    assert tfc_heard(orders,"weapons/pl_gun3") == 1 && tfc_heard(orders,"weapons/grenade_hit") == 1
+    assert tfc_heard(orders,"weapons/explode") == 1 && tfc_heard(orders,"weapons/debris") == 1
+    let gun = wire.GameFrame { players: [wire.GamePlayer { id: 1, health: 100, weapon: 9, flags: 8192, ammo: 50, owned: 128u64<<50 }] }
+    assert tfc_loops(e,gun)[0].0 == "tfc/weapons/asscan4"
+    gun.players[0].flags = 8196
+    assert tfc_loops(e,gun)[0].0 == "tfc/weapons/asscan2"
+}

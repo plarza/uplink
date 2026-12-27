@@ -1,0 +1,59 @@
+namespace uplink
+
+struct CsEmitter { map: u16, sample: u64, x: f32, y: f32, z: f32, volume: f32, decay: f32 }
+struct CsRoom {
+    emitters: Vec<CsEmitter> = []
+    map: u16 = wire.NO_MAP, tick: u32 = 0
+}
+
+fn cs_room_open(mut a: App) {
+    let text = menu_text(a,1,"ambient.txt")
+    let samples: Vec<audio.CsLoop> = []
+    for line in text.lines() {
+        let fields: Vec<str> = line.split(" ")
+        if fields.len() != 7 { continue }
+        let map = (std.num.parse_u64(fields[0]) ?? 0).to_u16()
+        let sample = std.num.parse_u64(fields[1]) ?? 0
+        if sample > samples.len() { continue }
+        if sample == samples.len() {
+            let wav = a.menu_files.data.remove("1/amb$sample.wav") ?? []
+            samples.push(audio.cs_loop(move wav))
+        }
+        a.cs_room.emitters.push(CsEmitter { map,sample,
+            x: (std.num.parse_f64(fields[2]) ?? 0.0).to_f32(),
+            y: (std.num.parse_f64(fields[3]) ?? 0.0).to_f32(),
+            z: (std.num.parse_f64(fields[4]) ?? 0.0).to_f32(),
+            volume: (std.num.parse_f64(fields[5]) ?? 0.0).to_f32()*0.1,
+            decay: (std.num.parse_f64(fields[6]) ?? 0.0).to_f32() })
+    }
+    if !samples.is_empty() { a.sounds.push(.CsLoops { samples: move samples }) }
+}
+
+fn cs_room_sync(mut a: App) {
+    if a.cs_room.emitters.is_empty() { return }
+    let map = if a.live() && !a.sound_muted && a.set.sounds != 0 && a.conns[a.at].arena/256 == 1 { a.conns[a.at].arena } else { wire.NO_MAP }
+    let tick = if map == wire.NO_MAP { 0u32 } else { a.conns[a.at].snapshot.tick }
+    if map == a.cs_room.map && tick == a.cs_room.tick { return }
+    a.cs_room.map = map
+    a.cs_room.tick = tick
+    let levels: Vec<(u64,f32,f32)> = []
+    if map != wire.NO_MAP {
+        let c = a.conns[a.at]
+        for p in c.snapshot.players {
+            if p.id != c.you { continue }
+            let yaw = p.yaw.to_f64()*0.017453292519943295
+            let (sx,cy) = (std.f64.sin(yaw).to_f32(),std.f64.cos(yaw).to_f32())
+            for e in a.cs_room.emitters {
+                if e.map != map { continue }
+                let (x,y,z) = (e.x-p.x,e.y-p.y,e.z-p.z-53.0)
+                let distance = std.f32.sqrt(x*x+y*y+z*z)
+                let volume = e.volume*(1.0-e.decay*distance/1000.0)
+                if volume <= 0.0 { continue }
+                let pan = if e.decay == 0.0 { 0.0f32 } else { (sx*x-cy*y)/std.f32.max(distance,1.0) }
+                levels.push((e.sample,std.f32.min(1.0,volume*(1.0-pan)),std.f32.min(1.0,volume*(1.0+pan))))
+            }
+            break
+        }
+    }
+    a.sounds.push(.CsLevels { levels: move levels })
+}

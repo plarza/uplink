@@ -1,0 +1,125 @@
+namespace gamerender
+
+/// Presentation only. Add lift to predicted eye height and multiply both world
+/// projection axes by projection. In weapon mode pack (kick, scale, right, up)
+/// and (pitch, roll, 0, 2). Angles are radians about the scaled model origin.
+@derive(Copy)
+pub struct ViewMotion {
+    pub lift: f32 = 0.0, pub projection: f32 = 1.0
+    pub kick: f32 = 0.0, pub right: f32 = 0.0, pub up: f32 = 0.0
+    pub pitch: f32 = 0.0, pub roll: f32 = 0.0, pub punch: f32 = 0.0, pub swing: f32 = 0.0, pub tilt: f32 = 0.0
+}
+
+/// One per display camera. Reset on map entry. Never feed offsets into cmd.
+pub struct Motion {
+    active: bool = false, time: u64 = 0, game: u8 = 0
+    last: wire.GamePlayer = wire.GamePlayer {}
+    yaw: f32 = 0.0, pitch: f32 = 0.0
+    side: f32 = 0.0, vertical: f32 = 0.0
+    phase: f32 = 0.0, stride: f32 = 0.0, land: f32 = 0.0
+    kick: f32 = 0.0, draw: f32 = 0.0, reload: f32 = 0.0
+    insert: f32 = 0.0, zoom: f32 = 0.0, daze: [f32;3] = [0.0,0.0,0.0], quake: f32 = 0.0
+    recoil: EtRecoil = EtRecoil {}
+}
+
+priv fn magnification(game: u8, w: u8) -> f32 {
+    match game {
+        0 => 5.0273395,
+        1 => if w == 5 || w == 21 || w == 24 || w == 25 { 4.0 }
+             else if w == 22 || w == 23 { 1.5 } else { 1.0 },
+        // 55 degrees across behind an MG42 that stands on something.
+        2 => if w == 6 || w == wire.ET_MOUNTED { 1.9209821 } else { wire.et_zoom(w) },
+        _ => if w == 10 { 5.671282 } else { 1.0 },
+    }
+}
+
+priv fn impulse(game: u8, w: u8) -> f32 {
+    match game {
+        0 => if w == 3 || w == 5 || w == 7 || w == 9 { 0.78 } else { 0.24 },
+        1 => if w == 5 || w == 6 || w == 8 || w == 18 { 1.0 } else if w == 3 { 0.58 } else { 0.38 },
+        2 => if w == 5 || w == 8 || w == 24 { 1.0 } else if w == 6 { 0.56 } else { 0.32 },
+        _ => if w == 3 || w == 6 || w == 10 || w == 13 { 0.92 } else { 0.42 },
+    }
+}
+
+priv fn decay(rate: f32, dt: f32) -> f32 { std.f64.exp((-rate * dt).to_f64()).to_f32() }
+
+/// Sample once per rendered frame with monotonic nanoseconds. Repeated snapshots
+/// advance recovery but never replay an impulse. Ammo catches overlapping flashes.
+pub fn Motion.frame(mut m: Motion, game: u8, p: wire.GamePlayer, cmd: wire.GameInput, now: u64, across: f32 = 20.0) -> ViewMotion {
+    if !m.active || m.game != game || p.id != m.last.id || p.health == 0 ||
+       now < m.time || now - m.time > 512000000 {
+        m = Motion { active: p.health != 0, game, time: now, last: p, yaw: cmd.yaw, pitch: cmd.pitch }
+        return ViewMotion {}
+    }
+    let dt = (now - m.time).to_f32() * 0.000000001
+    m.time = now
+    let previous = m.last
+    m.last = p
+    let switched = previous.weapon != p.weapon
+    let loading = p.flags & 2048 != 0
+    let grounded = p.flags & 1 != 0
+    let scoped = if game == 1 && cmd.buttons&128 != 0 { wire.cs_projection(p.weapon,cmd.buttons) } else if game == 2 && wire.et_zoom(p.weapon) > 1.0 { wire.et_magnify(if p.weapon == 11 { 55.0 } else { across }) } else { magnification(game,p.weapon) }
+    let peering = game == 2 && et_peering(p,cmd)
+    if peering { scoped = wire.et_magnify(across) }
+    let target: f32 = if peering { 1.0 } else if (if game == 3 { p.flags&4096 != 0 } else { cmd.buttons & 128 != 0 || (game == 2 && p.weapon == wire.ET_MOUNTED) }) && scoped > 1.0 && !loading { 1.0 } else { 0.0 }
+    let fast = decay(16.0,dt)
+    let slow = decay(8.0,dt)
+    m.zoom = if game == 1 || (game == 2 && (p.weapon == 6 || p.weapon == wire.ET_MOUNTED)) { target } else { target + (m.zoom-target)*fast }
+    m.draw *= slow
+    m.reload = if loading { 1.0-(1.0-m.reload)*fast } else { m.reload*fast }
+    m.insert *= fast
+    m.kick *= if game == 0 { fast } else { decay(12.0,dt) }
+    if switched {
+        m.draw = if game == 2 { 0.0 } else { 1.0 }
+        m.kick = 0.0
+        m.reload = 0.0
+        m.insert = 0.0
+        m.zoom = 0.0
+    } else if loading {
+        if p.ammo > previous.ammo { m.insert = 1.0 }
+    } else if (p.flags & 4 != 0 && previous.flags & 4 == 0) || p.ammo < previous.ammo {
+        m.kick = std.f32.min(1.0,m.kick + impulse(game,p.weapon))
+    }
+    if game == 2 {
+        if !switched && !loading && p.ammo < previous.ammo { m.recoil.shot(p.weapon,scoped > 1.0 && cmd.buttons&128 != 0,p.ammo.to_u32()*2654435+m.recoil.count) }
+        m.recoil.settle(dt)
+    }
+    // Integrate the angle change across the frame, including the short yaw arc.
+    let delta = cmd.yaw - m.yaw
+    let turn = if delta > 180.0 { delta-360.0 } else if delta < -180.0 { delta+360.0 } else { delta }
+    let lag = if dt > 0.0 { (1.0-fast)/(16.0*dt) } else { 1.0 }
+    m.side = std.f32.clamp(m.side*fast + turn*lag,-8.0,8.0)
+    m.vertical = std.f32.clamp(m.vertical*fast + (m.pitch-cmd.pitch)*lag,-8.0,8.0)
+    m.yaw = cmd.yaw
+    m.pitch = cmd.pitch
+    if game == 3 { return m.tfc_view(p,previous,dt,scoped) }
+
+    let speed = if grounded { std.f32.sqrt(p.vx*p.vx+p.vy*p.vy) } else { 0.0 }
+    let pace: f32 = match game { 0 => 320.0, 1 => 250.0, 2 => 256.0, _ => wire.tfc_speed(p.role,p.weapon,0) }
+    let run = std.f32.min(1.0,speed/pace)
+    m.stride += (run-m.stride)*(1.0-slow)
+    m.phase += run*dt*(if game == 1 { 10.5 } else { 12.5 })
+    if m.phase >= 6.2831853 { m.phase -= 6.2831853 }
+    m.land *= slow
+    if grounded && previous.flags & 1 == 0 { m.land = std.f32.clamp(-previous.vz/512.0,0.0,1.0) }
+    let weight: f32 = match game { 0 => 0.48, 1 => 0.84, 2 => 1.0, _ => 0.72 }
+    let gain = weight*(1.0-0.875*m.zoom)*(if p.flags & 2 != 0 { 0.5 } else { 1.0 })
+    let step = std.f64.sin(m.phase.to_f64()).to_f32()
+    let bob = (step*step-0.5)*m.stride
+    if game == 0 { return m.q3_view(p,step,bob,scoped) }
+    let drop = m.draw*m.draw
+    let aim: f32 = if game == 3 && p.weapon == 10 { ((p.owned>>50)&255).to_f32()/128.0 } else { 0.0 }
+    // A mounted MG42 shakes the view a degree each way while it fires.
+    let shake = if game == 2 && p.weapon == wire.ET_MOUNTED && p.flags&4 != 0 { let n = (now/1000*1664525+1013904223)%4294967296; ((n>>8&4095).to_f32()/2048.0-1.0,(n>>20).to_f32()/2048.0-1.0) } else { (0.0f32,0.0f32) }
+    ViewMotion {
+        projection: 1.0+(scoped-1.0)*m.zoom,
+        lift: gain*(bob-2.0*m.land),
+        kick: m.kick,
+        right: gain*(0.62*step*m.stride+0.09*m.side)-1.5*m.reload,
+        up: aim+gain*(bob+0.08*m.vertical-m.land)-8.0*drop-2.0*m.reload+0.48*m.insert-8.0*m.zoom,
+        pitch: gain*0.004*m.vertical+0.045*m.kick-0.28*drop+0.12*m.reload,
+        roll: gain*(0.006*m.side+0.024*step*m.stride)+0.48*m.reload-0.08*m.insert-0.16*drop,
+        punch: m.recoil.at[0]+shake.0, swing: m.recoil.at[1]+shake.1, tilt: m.recoil.at[2],
+    }
+}

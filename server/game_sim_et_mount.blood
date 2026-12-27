@@ -1,0 +1,114 @@
+namespace uplinkd
+
+// One MG42 on the map: its heat in thousandths of a unit, when it can fire
+// again in thousandths of a tick, and who last took hold of it.
+@derive(Copy)
+struct EtGun { heat: u64 = 0, ready: u64 = 0, crew: u64 = 18446744073709551615 }
+
+fn Sim.et_crewed(s: Sim, k: u64) -> bool {
+    for f in s.people { if f.score == s.guns[k].crew && f.p.health > 0 && f.p.weapon == wire.ET_MOUNTED && f.et.mount == k { return true } }
+    false
+}
+
+/// Taking hold, letting go and firing. True while the hands are on a gun.
+fn Sim.et_mount(mut s: Sim, i: u64) -> bool {
+    if s.people[i].pressed&8192 != 0 && s.people[i].p.weapon != wire.ET_MOUNTED && s.et_knock(i) { return false }
+    if s.terrain.mounts.is_empty() { return false }
+    while s.guns.len() < s.terrain.mounts.len() { s.guns.push(EtGun {}) }
+    let use = s.people[i].pressed&8192 != 0
+    let c = s.people[i].cmd
+    if s.people[i].p.weapon != wire.ET_MOUNTED {
+        if !use || s.people[i].et_committed() || s.people[i].et_scoped() || s.people[i].et.next != 0 { return false }
+        let .Some(k) = s.terrain.et_grip(s.people[i].b,c.yaw,c.pitch) else { return false }
+        if s.et_crewed(k) { return false }
+        s.guns[k].crew = s.people[i].score
+        s.people[i].et.mount = k; s.people[i].et.stowed = s.people[i].p.weapon
+        s.people[i].p.weapon = wire.ET_MOUNTED; s.people[i].rounds[wire.ET_MOUNTED.to_u64()] = 999
+        s.people[i].reload = 0; s.people[i].requested = 0
+        return true
+    }
+    let k = s.people[i].et.mount
+    let m = s.terrain.mounts[k]
+    s.people[i].requested = 0
+    if use {
+        s.people[i].p.weapon = s.people[i].et.stowed
+        s.terrain.et_release(mut s.people[i].b,m)
+        s.guns[k].crew = 18446744073709551615
+        return true
+    }
+    if (c.buttons|s.people[i].pressed)&64 == 0 || s.guns[k].ready > s.now*1000+999 { return true }
+    // PM_Weapon: a round every 66 ms, each worth as much heat. At 1500 it
+    // must rest for as many.
+    let begin = std.num.max(s.guns[k].ready,s.now*1000)
+    s.guns[k].heat += 66000
+    s.guns[k].ready = begin+(if s.guns[k].heat >= 1500000 { 192000 } else { 8448 })
+    let j = wire.ET_MOUNTED.to_u64()
+    s.people[i].rounds[j] = if s.people[i].rounds[j] <= 1 { 999 } else { s.people[i].rounds[j]-1 }
+    s.people[i].flash = s.now+8
+    let owner = s.people[i].score
+    let (yaw,pitch) = (c.yaw.to_f64()*0.017453292519943295,c.pitch.to_f64()*0.017453292519943295)
+    let (cy,sy) = (std.f64.cos(yaw).to_f32(),std.f64.sin(yaw).to_f32())
+    let (cp,sp) = (std.f64.cos(pitch).to_f32(),std.f64.sin(pitch).to_f32())
+    let up: f32 = if m.high { 16.0 } else { 0.0 }
+    let (u,v) = ((et_random(s.people[i].p.id,s.now,1)*2.0-1.0)*0.01220703125,(et_random(s.people[i].p.id,s.now,2)*2.0-1.0)*0.01220703125)
+    let shot = wire.GameShot { id: s.people[i].p.id, weapon: wire.ET_MOUNTED, x: m.x-up*sp*cy, y: m.y-up*sp*sy, z: m.z+up*cp,
+        vx: 8192.0*((cp-sp*v)*cy+u*sy), vy: 8192.0*((cp-sp*v)*sy-u*cy), vz: 8192.0*(sp+cp*v) }
+    let (frac,hit) = s.trace(shot,owner,1.0)
+    let flesh = hit < s.people.len()
+    let face = if flesh || frac >= 1.0 { 0 } else { s.ground.struck(s.terrain,shot,frac) }
+    let splash = if flesh || frac >= 1.0 || face&wire.ET_VOID != 0 { 1.0 } else { s.terrain.et_plunge(shot) }
+    s.people[i].et.impact = if splash < frac { et_impact(shot,splash,false,9) } else { et_impact(shot,frac,flesh,face) }
+    // The tracer leaves the muzzle, 40 units from the pivot.
+    s.people[i].et.impact.vx += 40.0*cp*cy; s.people[i].et.impact.vy += 40.0*cp*sy; s.people[i].et.impact.vz += 40.0*sp
+    s.people[i].et.impact_until = s.now+8
+    if flesh {
+        s.et_shove(hit,owner,shot.vx,shot.vy,shot.vz,20,false)
+        s.apply_damage(hit,owner,20,wire.ET_MOUNTED,false)
+    } else if frac < 1.0 { s.strike_brush(shot,frac,20) }
+    true
+}
+
+/// 300 a second in whole points every 8 ms, which is 375, whether or not anyone is there.
+fn Sim.et_cool(mut s: Sim) { for g in mut s.guns { g.heat -= std.num.min(g.heat,2930) } }
+
+fn Sim.et_gun_heat(s: Sim, f: Fighter) -> u64 {
+    if f.p.weapon != wire.ET_MOUNTED || f.et.mount >= s.guns.len() { return 0 }
+    std.num.min(255,s.guns[f.et.mount].heat*255/1500000)
+}
+
+test "ET mounted MG42 is taken, fires, overheats and is let go again" {
+    let s = Sim { game: 2, now: 128, terrain: wire.Terrain.new([])? }
+    s.spawns.push(wire.Body { x: 0.0, y: 0.0, z: 0.0 }); s.angles.push(0.0)
+    s.join(1); s.join(2); s.spawn(0); s.spawn(1); s.now = 1024
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(16); b.push_u32_le(3)
+    for v in [0.0f32,0.0,48.0,0.0,57.5,45.0,0.0,0.0,0.0,0.0,0.0,0.0] { b.push_u32_le(v.to_bits()) }
+    s.terrain.et_places(b.view_of())?
+    s.people[0].b = wire.Body { x: -60.0, y: 0.0, z: 0.0, ground: true }
+    s.people[1].b = wire.Body { x: 400.0, y: 0.0, z: 0.0, ground: true }
+    s.people[0].record_pose(s.now); s.people[1].record_pose(s.now)
+    let had = s.people[0].p.weapon
+    s.people[0].cmd = wire.GameInput { yaw: 0.0, pitch: 0.0, buttons: 8192 }
+    s.people[0].pressed = 8192
+    assert s.et_mount(0) && s.people[0].p.weapon == wire.ET_MOUNTED
+    s.people[0].pressed = 0; s.people[0].cmd.buttons = 64
+    // The second soldier stands in the way and takes 20 at a time.
+    let first = s.people[1].p.health
+    assert s.et_mount(0) && s.people[0].rounds[25] == 998
+    assert s.people[0].et.impact.weapon == 30
+    assert s.people[1].p.health.to_u64() == first.to_u64()-20
+    s.people[1].b.y = 2048.0
+    let shots = 1u64
+    let hot = 0u64
+    for _ in 0..512u64 {
+        s.now += 1; s.et_cool()
+        let old = s.people[0].rounds[25]
+        let _ = s.et_mount(0)
+        if s.people[0].rounds[25] != old { shots += 1 }
+        if hot == 0 && s.guns[0].heat >= 1500000 { hot = s.now-1024 }
+    }
+    // Two seconds and a bit of fire, then a second and a half of nothing.
+    assert hot > 280 && hot < 304 && shots >= 36 && shots <= 44
+    s.people[0].pressed = 8192
+    assert s.et_mount(0) && s.people[0].p.weapon == had && !s.et_crewed(0)
+}

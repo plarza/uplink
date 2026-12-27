@@ -1,0 +1,112 @@
+namespace uplink
+
+// One snapshot of presentation delay. Bridge one missing datagram using
+// authoritative velocity, then freeze until the next usable sample.
+priv const REMOTE_NS: u64 = 31250000
+@derive(Copy) struct RemotePoint { x: f32, y: f32, z: f32, yaw: f32 = 0.0, pitch: f32 = 0.0 }
+@derive(Copy) struct RemoteTrack {
+    id: u16, model: u8, shot: bool, slot: u64
+    start: RemotePoint, end: RemotePoint
+    vx: f32, vy: f32, vz: f32
+    used: bool = false
+}
+
+pub struct Interpolation {
+    tracks: Vec<RemoteTrack> = []
+    spare: Vec<RemoteTrack> = []
+    tick: u32 = 0, stamp: u64 = 0, ready: bool = false
+    duration: f32 = 1.0
+}
+
+priv fn RemoteTrack.at(r: RemoteTrack, phase: f32) -> RemotePoint {
+    let t = std.f32.min(phase, 1.0)
+    let dt = (phase-t)/32.0
+    let a = r.start
+    let b = r.end
+    let angle = b.yaw-a.yaw
+    RemotePoint {
+        x: a.x+(b.x-a.x)*t+r.vx*dt,
+        y: a.y+(b.y-a.y)*t+r.vy*dt,
+        z: a.z+(b.z-a.z)*t+r.vz*dt,
+        yaw: a.yaw+(angle-360.0*std.f32.round(angle/360.0))*t,
+        pitch: a.pitch+(b.pitch-a.pitch)*t
+    }
+}
+
+// GameShot.id identifies the shooter. Match each old missile at most once,
+// by its expected location at the new server tick, even after removals.
+priv fn remote_join(mut old: Vec<RemoteTrack>, mut next: RemoteTrack, hint: u64, dt: f32, phase: f32) {
+    let best = old.len()
+    let error: f32 = if next.shot { 256.0 } else { 4096.0 }
+    for j in 0..old.len() {
+        let i = (hint+j)%old.len()
+        let r = old[i]
+        if r.used || next.shot != r.shot || next.id != r.id || next.model != r.model { continue }
+        let dx = next.end.x-r.end.x-r.vx*dt
+        let dy = next.end.y-r.end.y-r.vy*dt
+        let dz = next.end.z-r.end.z-r.vz*dt
+        let d = dx*dx+dy*dy+dz*dz
+        if d < error {
+            error = d
+            best = i
+            if !next.shot || d < 0.0001 { break }
+        }
+    }
+    if best < old.len() {
+        next.start = old[best].at(phase)
+        old[best].used = true
+    }
+}
+
+/// Call once per display frame with poses from the same snapshot. Recreate
+/// on session changes. Items and render-specific attributes remain intact.
+pub fn Interpolation.sample(mut h: Interpolation, frame: wire.GameFrame, local: u16, now: u64, mut poses: Vec<gamerender.Pose>) {
+    let elapsed = if now >= h.stamp { now-h.stamp } else { 0u64 }
+    let age = elapsed.to_f32()/REMOTE_NS.to_f32()
+    let phase = if age < h.duration { age/h.duration } else { 1.0+std.f32.min(1.0,age-h.duration) }
+    if !h.ready || h.tick != frame.tick {
+        if h.ready && wire.before(frame.tick,h.tick) { return }
+        let gap = frame.tick.wrapping_sub(h.tick)
+        if gap > 16 || elapsed > REMOTE_NS*4 || now < h.stamp { h.tracks.clear() }
+        // A 120 Hz display sees a snapshot every three or four refreshes.
+        // Keep endpoints on the server clock instead of restarting a full
+        // interval on each late refresh. Bound correction after jitter.
+        h.duration = if h.tracks.is_empty() { 1.0 } else {
+            std.f32.clamp(h.duration + gap.to_f32()/4.0 - age, 0.5, 1.5)
+        }
+        let dt = gap.to_f32()/128.0
+        h.spare.clear()
+        for p in frame.players {
+            if p.id == local || p.health == 0 || p.flags & 32 != 0 { continue }
+            let end = RemotePoint { x: p.x, y: p.y, z: p.z, yaw: p.yaw, pitch: p.pitch }
+            let r = RemoteTrack { id: p.id, model: p.role, shot: false, slot: h.spare.len(),
+                start: end, end, vx: p.vx, vy: p.vy, vz: p.vz }
+            remote_join(mut h.tracks,mut r,h.spare.len(),dt,phase)
+            h.spare.push(r)
+        }
+        for s in frame.shots {
+            let end = RemotePoint { x: s.x, y: s.y, z: s.z }
+            let r = RemoteTrack { id: s.id, model: s.weapon, shot: true, slot: h.spare.len()+frame.items.len(),
+                start: end, end, vx: s.vx, vy: s.vy, vz: s.vz }
+            remote_join(mut h.tracks,mut r,h.spare.len(),dt,phase)
+            h.spare.push(r)
+        }
+        let next = std.mem.replace(mut h.spare, [])
+        h.spare = std.mem.replace(mut h.tracks, move next)
+        h.tick = frame.tick
+        h.ready = true
+        h.stamp = now
+        phase = 0.0
+    }
+    for r in h.tracks {
+        if r.slot >= poses.len() { break }
+        let p = r.at(phase)
+        poses[r.slot].x = p.x
+        poses[r.slot].y = p.y
+        poses[r.slot].z = p.z
+        if !r.shot {
+            poses[r.slot].yaw = p.yaw
+            poses[r.slot].pitch = p.pitch
+        }
+    }
+}

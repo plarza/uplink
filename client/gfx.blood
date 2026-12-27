@@ -48,6 +48,10 @@ fragment float4 fs(V v [[stage_in]], const device Q *q [[buffer(0)]], constant f
     if (v.px.x < a.clip.x || v.px.y < a.clip.y || v.px.x >= a.clip.z || v.px.y >= a.clip.w) discard_fragment();
     if (a.p.z == 1) { float c = letters.sample(near, v.uv).r * a.top.a; return float4(a.top.rgb * c, c); }
     if (a.p.z == 2) { float4 c = art.sample(soft, v.uv); return mix(c, float4(a.top.rgb * c.a, c.a), a.p.w) * a.top.a; }
+    if (a.p.z == 6) {
+        float4 c = a.p.x == 1 ? luma.sample(near, v.uv) : luma.sample(soft, v.uv);
+        return float4(c.rgb * a.top.rgb, a.p.w == 1 ? 0.0 : c.a) * a.top.a;
+    }
     float2 mid = a.rect.xy + a.rect.zw * 0.5;
     float scale = view.z;
     if (a.p.z == 3) {
@@ -314,6 +318,7 @@ pub fn Letters.wrap(mut l: Letters, s: str, t: Type, w: f32) -> Vec<(u64, u64)> 
 pub struct Canvas {
     quads: std.bytes.Bytes
     n: u64
+    models: Vec<Preview> = []
     films: Vec<(u64, Film)>
     clips: Vec<Box>
     clip: Box
@@ -324,7 +329,7 @@ pub struct Canvas {
 priv const QUAD: u64 = 112
 
 pub fn Canvas.new() -> Canvas { Canvas { quads: std.bytes.Bytes.with_capacity(65536), n: 0, films: [], clips: [], clip: box(0.0, 0.0, 0.0, 0.0), w: 0.0, h: 0.0, scale: 2.0 } }
-pub fn Canvas.begin(mut c: Canvas, w: f32, h: f32, scale: f32) { c.quads.clear(); c.n = 0; c.films.clear(); c.clips.clear(); c.clip = box(0.0, 0.0, w, h); c.w = w; c.h = h; c.scale = scale }
+pub fn Canvas.begin(mut c: Canvas, w: f32, h: f32, scale: f32) { c.quads.clear(); c.n = 0; c.films.clear(); c.models.clear(); c.clips.clear(); c.clip = box(0.0, 0.0, w, h); c.w = w; c.h = h; c.scale = scale }
 pub fn Canvas.push_clip(mut c: Canvas, b: Box) { c.clips.push(c.clip); c.clip = c.clip.meet(b) }
 pub fn Canvas.pop_clip(mut c: Canvas) { if c.clips.try_pop() is .Some(b) { c.clip = b } }
 pub fn Canvas.shows(c: Canvas, b: Box) -> bool { b.bottom() > c.clip.y && b.y < c.clip.bottom() && b.right() > c.clip.x && b.x < c.clip.right() }
@@ -356,6 +361,13 @@ pub fn Canvas.film(mut c: Canvas, b: Box, f: Film, r: f32) {
     let n = c.n
     c.quad(b, (0.0, 0.0, 1.0, 1.0), ink(0xffffff), NONE, NONE, (r, 0.0, 4.0, 0.0))
     if c.n == n { let _ = c.films.try_pop() }
+}
+/// Premultiplied texture with normalized corner coordinates. Contiguous
+/// glyphs on the same sheet share one Metal texture binding and draw.
+pub fn Canvas.sprite(mut c: Canvas, b: Box, t: mac.Obj, uv: (f32,f32,f32,f32), tint: Ink, nearest: bool, additive: bool) {
+    if !c.shows(b) || b.w <= 0.0 || b.h <= 0.0 { return }
+    c.films.push((c.n, Film { luma: t, chroma: t }))
+    c.quad(b,uv,tint,NONE,NONE,(if nearest { 1.0 } else { 0.0 },0.0,6.0,if additive { 1.0 } else { 0.0 }))
 }
 /// A whole picture of its own, such as someone's avatar.
 pub fn Canvas.photo(mut c: Canvas, b: Box, t: mac.Obj) {
@@ -390,7 +402,7 @@ pub fn Canvas.write(mut c: Canvas, mut l: Letters, s: str, x: f32, y: f32, t: Ty
     at
 }
 
-pub struct Gpu { pub device: mac.Obj, queue: mac.Obj, pipe: mac.Obj }
+pub struct Gpu { preview: Vec<gamerender.Renderer> = [], preview_dir: str = "", pub device: mac.Obj, queue: mac.Obj, pipe: mac.Obj }
 
 pub fn Gpu.open() -> Gpu needs { mac.Sys } fails { wire.Bad } {
     let .Some(device) = mac.Sys.gpu() else { fail wire.Bad { why: "no GPU" } }
@@ -411,8 +423,9 @@ pub fn Gpu.open() -> Gpu needs { mac.Sys } fails { wire.Bad } {
 }
 
 /// Draws `c` into `target` and returns the commands, not yet sent.
-pub fn Gpu.encode(g: Gpu, c: Canvas, l: Letters, target: mac.Obj, clear: bool) -> Option<mac.Obj> needs { mac.Sys } {
+pub fn Gpu.encode(mut g: Gpu, c: Canvas, l: Letters, target: mac.Obj, clear: bool) -> Option<mac.Obj> needs { mac.Sys,gamerender.Metal } {
     let .Some(cmd) = mac.Sys.commands(g.queue) else { return .None }
+    if !c.models.is_empty() { g.previews(c,cmd) }
     let pass = mac.Sys.pass(mac.Sys.c_pass())
     let a = mac.Sys.slot(mac.Sys.attachments(pass), 0)
     mac.Sys.set_target(a, target)
@@ -420,37 +433,16 @@ pub fn Gpu.encode(g: Gpu, c: Canvas, l: Letters, target: mac.Obj, clear: bool) -
     mac.Sys.set_store(a, 1)
     mac.Sys.set_clear(a, mac.Clear { r: 0.0, g: 0.0, b: 0.0, a: if clear { 0.0 } else { 1.0 } })
     let .Some(e) = mac.Sys.encoder(cmd, pass) else { return .None }
-    if c.n > 0 {
-        if mac.Sys.buffer(g.device, c.quads, c.n * QUAD, 0) is .Some(b) {
-            mac.Sys.use_pipeline(e, g.pipe)
-            mac.Sys.vertex_buffer(e, b, 0, 0)
-            mac.Sys.fragment_buffer(e, b, 0, 0)
-            let view = std.bytes.Bytes.new()
-            four(mut view, 1.0 / c.w, 1.0 / c.h, c.scale, 0.0)
-            mac.Sys.vertex_bytes(e, view, 16, 1)
-            mac.Sys.fragment_bytes(e, view, 16, 1)
-            mac.Sys.use_texture(e, .Some(l.sheet), 0)
-            mac.Sys.use_texture(e, .Some(l.art), 1)
-            mac.Sys.use_texture(e, .Some(l.sheet), 2)
-            mac.Sys.use_texture(e, .Some(l.sheet), 3)
-            let from: u64 = 0
-            for f in c.films {
-                if f.0 > from { mac.Sys.draw(e, 4, 0, 4, f.0 - from, from) }
-                mac.Sys.use_texture(e, .Some(f.1.luma), 2)
-                mac.Sys.use_texture(e, .Some(f.1.chroma), 3)
-                mac.Sys.draw(e, 4, 0, 4, 1, f.0)
-                from = f.0 + 1
-            }
-            if c.n > from { mac.Sys.draw(e, 4, 0, 4, c.n - from, from) }
-            mac.Sys.release(b)
-        }
+    if g.commands(c,l) is .Some(m) {
+        m.draw(e)
+        mac.Sys.release(m.buffer)
     }
     mac.Sys.end_encoding(e)
     .Some(cmd)
 }
 
 /// Draws `c` out of sight and returns its pixels, blue first.
-pub fn Gpu.shoot(g: Gpu, c: Canvas, l: Letters) -> Vec<u8> needs { mac.Sys } fails { wire.Bad } {
+pub fn Gpu.shoot(mut g: Gpu, c: Canvas, l: Letters) -> Vec<u8> needs { mac.Sys,gamerender.Metal } fails { wire.Bad } {
     let (w, h) = ((c.w * c.scale).to_u64(), (c.h * c.scale).to_u64())
     let t = new_texture(g.device, 80, w, h, 5)?
     let px: Vec<u8> = Vec.filled(w * h * 4, 0u8)
@@ -461,4 +453,109 @@ pub fn Gpu.shoot(g: Gpu, c: Canvas, l: Letters) -> Vec<u8> needs { mac.Sys } fai
     }
     mac.Sys.release(t)
     px
+}
+
+// A menu is a small immutable Metal command list. The display thread composites
+// it into the same drawable as the arena, after the weapon and HUD passes.
+struct MenuDraw {
+    models: Vec<Preview>
+    pipe: mac.Obj, sheet: mac.Obj, art: mac.Obj, buffer: mac.Obj
+    w: f32, h: f32, scale: f32, n: u64, films: Vec<(u64, Film)>
+}
+fn Gpu.commands(g: Gpu, c: Canvas, l: Letters) -> Option<MenuDraw> needs { mac.Sys } {
+    if c.n == 0 { return .None }
+    let .Some(buffer) = mac.Sys.buffer(g.device,c.quads,c.n*QUAD,0) else { return .None }
+    .Some(MenuDraw { models: c.models.clone(), pipe: g.pipe, sheet: l.sheet, art: l.art, buffer, w: c.w, h: c.h, scale: c.scale, n: c.n, films: c.films.clone() })
+}
+fn MenuDraw.draw(m: MenuDraw, e: mac.Obj) needs { mac.Sys } {
+    mac.Sys.use_pipeline(e, m.pipe)
+    mac.Sys.vertex_buffer(e, m.buffer, 0, 0)
+    mac.Sys.fragment_buffer(e, m.buffer, 0, 0)
+    let view = std.bytes.Bytes.new()
+    four(mut view, 1.0 / m.w, 1.0 / m.h, m.scale, 0.0)
+    mac.vertex_bytes(e, view, 16, 1)
+    mac.fragment_bytes(e, view, 16, 1)
+    mac.Sys.use_texture(e, .Some(m.sheet), 0)
+    mac.Sys.use_texture(e, .Some(m.art), 1)
+    mac.Sys.use_texture(e, .Some(m.sheet), 2)
+    mac.Sys.use_texture(e, .Some(m.sheet), 3)
+    let from: u64 = 0
+    let index: u64 = 0
+    while index < m.films.len() {
+        let f = m.films[index]
+        index += 1
+        if f.0 > from { mac.Sys.draw(e, 4, 0, 4, f.0 - from, from) }
+        mac.Sys.use_texture(e, .Some(f.1.luma), 2)
+        mac.Sys.use_texture(e, .Some(f.1.chroma), 3)
+        from = f.0 + 1
+        while index < m.films.len() {
+            let next = m.films[index]
+            if next.0 != from || next.1.luma != f.1.luma || next.1.chroma != f.1.chroma { break }
+            index += 1
+            from += 1
+        }
+        mac.Sys.draw(e, 4, 0, 4, from - f.0, f.0)
+    }
+    if m.n > from { mac.Sys.draw(e, 4, 0, 4, m.n - from, from) }
+}
+
+// Retain the resources for each owner of a published list. Once encoded,
+// Metal keeps its own references until the command buffer completes.
+fn MenuDraw.hold(m: MenuDraw) needs { mac.Sys } {
+    let _ = mac.Sys.retain(m.buffer)
+    for f in m.films { let _ = mac.Sys.retain(f.1.luma); let _ = mac.Sys.retain(f.1.chroma) }
+}
+fn MenuDraw.drop_refs(m: MenuDraw) needs { mac.Sys } {
+    mac.Sys.release(m.buffer)
+    for f in m.films { mac.Sys.release(f.1.luma); mac.Sys.release(f.1.chroma) }
+}
+
+priv const MENU: std.ffi.CStr = c"uplink.game.drawlist"
+priv const OPEN: std.ffi.CStr = c"uplink.game.overlay"
+
+// Single UI writer. The shared slot lives for the process, including while
+// hidden. A transition must survive contention even if there's no next repaint.
+pub fn Gpu.publish(g: Gpu, c: Canvas, l: Letters, active: bool) needs { mac.Sys } {
+    let root = mac.Sys.c_object()
+    if !active && mac.Sys.kept(root, OPEN) == 0 { return }
+    let id = mac.Sys.kept(root, MENU)
+    if id == 0 {
+        let .Ok(index) = std.hot.try_box_new_shared<Option<MenuDraw>>(.None) else { return }
+        mac.Sys.keep(root, MENU, index, 0)
+        id = index
+    }
+    let next: Option<MenuDraw> = .None
+    if active {
+        let .Some(m) = g.commands(c, l) else { return }
+        m.hold()
+        mac.Sys.release(m.buffer)
+        next = .Some(move m)
+    }
+    loop {
+        if std.hot.try_with_box_mut<Option<MenuDraw>, ()>(id, { mut old =>
+            std.mem.swap(mut old, mut next)
+        }).is_some() { break }
+    }
+    mac.Sys.keep(root, OPEN, if active { id } else { 0 }, 0)
+    if next is .Some(old) { old.drop_refs() }
+}
+
+pub fn composite(cmd: mac.Obj, target: mac.Obj, mut renderer: gamerender.Renderer) needs { mac.Sys,gamerender.Metal } {
+    let id = mac.Sys.kept(mac.Sys.c_object(), OPEN)
+    if id == 0 { return }
+    let snapshot: Option<MenuDraw> = .None
+    loop {
+        if std.hot.try_with_box_mut<Option<MenuDraw>, ()>(id, { mut list =>
+            if list is .Some(m) { m.hold(); snapshot = .Some(m.clone()) }
+        }).is_some() { break }
+    }
+    let .Some(m) = snapshot else { return }
+    defer m.drop_refs()
+    for p in m.models { p.render(cmd,mut renderer) }
+    let pass = mac.Sys.pass(mac.Sys.c_pass())
+    let a = mac.Sys.slot(mac.Sys.attachments(pass), 0)
+    mac.Sys.set_target(a, target)
+    mac.Sys.set_load(a, 1)
+    mac.Sys.set_store(a, 1)
+    if mac.Sys.encoder(cmd, pass) is .Some(e) { m.draw(e); mac.Sys.end_encoding(e) }
 }

@@ -1,0 +1,201 @@
+namespace wire
+
+priv fn plane_data(mut d: std.bytes.Bytes, x: f32, y: f32, z: f32, w: f32) {
+    d.push_u32_le(x.to_bits()); d.push_u32_le(y.to_bits())
+    d.push_u32_le(z.to_bits()); d.push_u32_le(w.to_bits())
+}
+priv fn solid_box(mut d: std.bytes.Bytes, x: f32, y: f32, z: f32, a: f32, b: f32, c: f32) {
+    d.push_u32_le(6)
+    plane_data(mut d,-1.0,0.0,0.0,-x); plane_data(mut d,1.0,0.0,0.0,a)
+    plane_data(mut d,0.0,-1.0,0.0,-y); plane_data(mut d,0.0,1.0,0.0,b)
+    plane_data(mut d,0.0,0.0,-1.0,-z); plane_data(mut d,0.0,0.0,1.0,c)
+}
+priv fn arena_floor() -> std.bytes.Bytes {
+    let d = std.bytes.Bytes.new()
+    solid_box(mut d,-1024.0,-1024.0,-64.0,1024.0,1024.0,0.0)
+    d
+}
+test "movement thin wall sweep preserves tangential velocity and stops hitscan" {
+    let d = arena_floor()
+    solid_box(mut d,64.0,-128.0,0.0,64.125,128.0,256.0)
+    let t = Terrain.new(d)?
+    assert t.ray(0.0,0.0,32.0,128.0,0.0,0.0) == 0.5
+    let b = Body { x: 0.0, y: 0.0, z: 32.0, vx: 16384.0, vy: 256.0 }
+    t.step(mut b,0,0.0,0.0,0.0,false,false,0.0078125)
+    assert b.x > 48.0 && b.x <= 49.0 && b.y == 2.0 && b.vx == 0.0
+}
+test "movement stairs beat a blocked path but high walls stop the hull" {
+    let d = arena_floor()
+    solid_box(mut d,32.0,-64.0,0.0,256.0,64.0,16.0)
+    solid_box(mut d,128.0,-64.0,16.0,256.0,64.0,48.0)
+    let t = Terrain.new(d)?
+    let b = Body { x: 0.0, y: 0.0, z: 0.0 }
+    for _ in 0..128 { t.step(mut b,0,0.0,1.0,0.0,false,false,0.0078125) }
+    assert b.ground && b.z == 16.0 && b.x > 112.0 && b.x <= 113.0
+}
+test "movement jumping requires release and pad launch replaces velocity" {
+    let d = arena_floor()
+    let t = Terrain.new(d)?
+    for game in 0u8..4u8 {
+        let b = Body { x: 0.0, y: 0.0, z: 0.0 }
+        t.step(mut b,game,0.0,0.0,0.0,true,false,0.0078125)
+        assert !b.ground && b.vz > 256.0
+        for _ in 0..128 { t.step(mut b,game,0.0,0.0,0.0,true,false,0.0078125) }
+        assert b.ground && b.z == 0.0
+    }
+    t.pad(0.0,0.0,0.0,128.0,0.0,512.0)
+    let b = Body { x: 0.0, y: 0.0, z: 0.0 }
+    t.step(mut b,0,0.0,0.0,0.0,false,false,0.0078125)
+    assert b.vx == 128.0 && b.vz == 512.0 && !b.ground
+}
+test "movement duck clearance and air acceleration" {
+    let d = arena_floor()
+    solid_box(mut d,-64.0,-64.0,48.0,64.0,64.0,80.0)
+    let t = Terrain.new(d)?
+    let b = Body { x: 0.0, y: 0.0, z: 0.0, duck: true }
+    t.step(mut b,0,0.0,0.0,0.0,false,false,0.0078125)
+    assert b.duck && b.eye(0) == 36.0
+    b.x = 128.0; b.z = 128.0
+    for _ in 0..4 { t.step(mut b,1,0.0,0.0,1.0,false,false,0.0078125) }
+    assert !b.duck && b.vy == -30.0
+}
+test "movement rejects truncated collision data" {
+    let d = arena_floor()
+    d.push_u32_le(8)
+    let ok = try { let t = Terrain.new(d)?; t.ray(0.0,0.0,0.0,1.0,0.0,0.0) >= 0.0 } catch { _ => false }
+    assert !ok
+}
+
+test "movement triangular prism bounds and long diagonal traces" {
+    let d = arena_floor()
+    d.push_u32_le(5)
+    plane_data(mut d,-1.0,0.0,0.0,0.0)
+    plane_data(mut d,0.0,-1.0,0.0,0.0)
+    plane_data(mut d,1.0,1.0,0.0,128.0)
+    plane_data(mut d,0.0,0.0,-1.0,-32.0)
+    plane_data(mut d,0.0,0.0,1.0,64.0)
+    let t = Terrain.new(d)?
+    assert t.ray(-512.0,-512.0,48.0,1024.0,1024.0,0.0) == 0.5
+    assert t.ray(32.0,32.0,48.0,512.0,0.0,0.0) == 0.0
+    assert std.f32.abs(t.ray(512.0,512.0,48.0,-1024.0,-1024.0,0.0)-0.4375) < 0.00000006
+}
+
+test "movement replay keeps diagonal ground speed and stops without drift" {
+    let t = Terrain.new(arena_floor())?
+    for game in 0u8..4u8 {
+        let a = Body { x: 0.0, y: 0.0, z: 0.0 }
+        let b = a
+        for _ in 0..128 {
+            t.step(mut a,game,45.0,1.0,1.0,false,false,0.0078125)
+            t.step(mut b,game,45.0,1.0,1.0,false,false,0.0078125)
+        }
+        let speed: f32 = if game == 0 { 320.0 } else if game == 1 { 250.0 } else if game == 2 { 256.0 } else { 300.0 }
+        assert a.x == b.x && a.y == b.y && a.y == 0.0 && std.f32.abs(a.vx-speed) < 0.001
+        for _ in 0..128 { t.step(mut a,game,0.0,0.0,0.0,false,false,0.0078125) }
+        assert a.vx == 0.0 && a.ground
+    }
+}
+
+test "movement air strafe adds only the missing directional speed" {
+    let t = Terrain.new(arena_floor())?
+    for game in 0u8..4u8 {
+        let b = Body { x: 0.0, y: 0.0, z: 128.0, vx: 512.0 }
+        for _ in 0..8 { t.step(mut b,game,0.0,0.0,1.0,false,false,0.0078125) }
+        // Quake III and ET move in whole units per 8 ms frame, in the air: 3 or 2, and 6.
+        let expected: f32 = if game == 0 { 24.0/1.024 } else if game == 2 { 16.0/1.024 } else { 30.0 }
+        let fall: f32 = if game == 0 || game == 2 { 46.875 } else { 50.0 }
+        assert b.vx == 512.0 && std.f32.abs(b.vy+expected) < 0.0001 && b.vz == -fall
+        t.step(mut b,game,0.0,1.0,0.0,false,false,0.0078125)
+        assert b.vx == 512.0
+    }
+}
+
+test "movement GoldSrc jump limits and airborne crouch preserve center" {
+    let t = Terrain.new(arena_floor())?
+    for game in [1u8,3u8] {
+        let b = Body { x: 0.0, y: 0.0, z: 0.0, vx: 768.0 }
+        t.step(mut b,game,0.0,0.0,0.0,true,false,0.0078125)
+        let expected: f32 = if game == 1 { 240.0 } else { 331.5 }
+        assert std.f32.abs(b.vx-expected) < 0.001
+        let a = b
+        t.step(mut b,game,0.0,0.0,0.0,false,true,0.0078125)
+        t.step(mut a,game,0.0,0.0,0.0,false,false,0.0078125)
+        assert b.duck && std.f32.abs(b.z-a.z-18.0) < 0.001
+        t.step(mut b,game,0.0,0.0,0.0,false,false,0.0078125)
+        t.step(mut a,game,0.0,0.0,0.0,false,false,0.0078125)
+        assert !b.duck && std.f32.abs(b.z-a.z) < 0.001
+    }
+}
+
+test "movement GoldSrc edge friction and loss of support" {
+    let t = Terrain.new(arena_floor())?
+    let b = Body { x: 1025.0, y: 0.0, z: 0.0, vx: 256.0 }
+    t.step(mut b,1,0.0,0.0,0.0,false,false,0.0078125)
+    assert b.ground && b.vx == 240.0
+    b.x = 1039.0
+    t.step(mut b,1,0.0,0.0,0.0,false,false,0.0078125)
+    assert !b.ground
+    t.step(mut b,1,0.0,0.0,0.0,false,false,0.0078125)
+    assert b.z < 0.0 && b.vz == -6.25
+}
+
+test "movement continuous uphill and downhill maintain tangent speed" {
+    let d = std.bytes.Bytes.new()
+    d.push_u32_le(6)
+    plane_data(mut d,-1.0,0.0,0.0,512.0); plane_data(mut d,1.0,0.0,0.0,512.0)
+    plane_data(mut d,0.0,-1.0,0.0,512.0); plane_data(mut d,0.0,1.0,0.0,512.0)
+    plane_data(mut d,0.0,0.0,-1.0,512.0); plane_data(mut d,-1.0,0.0,2.0,0.0)
+    let t = Terrain.new(d)?
+    for game in [0u8,2u8] {
+        for sign in [1.0f32,-1.0f32] {
+            let b = Body { x: 0.0, y: 0.0, z: if game == 0 { 7.5 } else { 9.0 } }
+            for _ in 0..128 {
+                t.step(mut b,game,0.0,sign,0.0,false,false,0.0078125)
+                assert b.ground
+            }
+            let speed: f32 = if game == 0 { 320.0 } else { 256.0 }
+            assert std.f32.abs(b.vz*2.0-b.vx) < 0.001
+            assert std.f32.abs(std.f32.sqrt(b.vx*b.vx+b.vz*b.vz)-speed) < 0.001
+            assert b.x*sign > 192.0
+        }
+    }
+}
+
+test "movement step blocked by low ceiling cannot bypass riser" {
+    let d = arena_floor()
+    solid_box(mut d,32.0,-64.0,0.0,256.0,64.0,16.0)
+    solid_box(mut d,-64.0,-64.0,64.0,256.0,64.0,80.0)
+    let t = Terrain.new(d)?
+    let b = Body { x: 0.0, y: 0.0, z: 0.0 }
+    for _ in 0..32 { t.step(mut b,0,0.0,1.0,0.0,false,false,0.0078125) }
+    assert b.ground && b.x <= 17.0 && b.z == 0.0
+    for _ in 0..32 { t.step(mut b,0,0.0,1.0,0.0,false,true,0.0078125) }
+    assert b.ground && b.x > 17.0 && b.z == 16.0
+    t.step(mut b,0,0.0,0.0,0.0,false,false,0.0078125)
+    assert b.duck
+}
+
+test "movement crouch limits respect each game and sprint state" {
+    let t = Terrain.new(arena_floor())?
+    for game in 0u8..4u8 {
+        let b = Body { x: 0.0, y: 0.0, z: 0.0 }
+        for _ in 0..128 { t.step(mut b,game,0.0,1.0,0.0,false,true,0.0078125) }
+        let expected: f32 = if game == 1 { 83.25 } else if game == 3 { 99.9 } else { 80.0 }
+        assert b.duck && b.ground && std.f32.abs(b.vx-expected) < 0.001
+        if game == 2 {
+            t.run_body(mut b,game,0.0,1.0,0.0,false,true,0.0078125,352.0)
+            assert b.vx == 80.0
+        }
+    }
+}
+
+test "movement landing consumes vertical speed and keeps strafe momentum" {
+    let t = Terrain.new(arena_floor())?
+    for game in 0u8..4u8 {
+        let b = Body { x: 0.0, y: 0.0, z: 4.0, vy: 128.0, vz: -1024.0 }
+        t.step(mut b,game,0.0,0.0,0.0,false,false,0.0078125)
+        assert b.ground && b.z == 0.0 && b.vz == 0.0 && b.vy == 128.0
+        t.step(mut b,game,0.0,0.0,0.0,true,false,0.0078125)
+        assert !b.ground && b.vy == 128.0 && b.z > 2.0
+    }
+}

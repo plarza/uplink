@@ -1,0 +1,124 @@
+namespace uplink
+
+priv fn literal(mut out: std.bytes.Bytes, data: [u8]) {
+    if data.is_empty() { return }
+    if data.len() < 128 { out.push_byte(data.len().to_u8()) }
+    else { out.push_byte(0); out.push_u32_le(data.len().to_u32()) }
+    out.push_bytes(data)
+}
+
+// A single history spans the whole pack. Opaque intervals stay inside
+// literal runs but never evict a useful dictionary entry.
+priv fn encode(data: [u8], skip: Vec<(u64,u64)>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(data.len()+32)
+    out.push_str("UPA1")
+    out.push_u32_le(data.len().to_u32())
+    out.push_u64_le(std.hash.xxh64(data,0))
+    let table = Vec.filled(65536,0u64)
+    let i: u64 = 0
+    let start: u64 = 0
+    let k: u64 = 0
+    while i+8 <= data.len() {
+        if k < skip.len() && i >= skip[k].0 {
+            i = std.num.max(i,skip[k].1)
+            k += 1
+            continue
+        }
+        let word = std.bytes.load_u64_le(data,i)
+        let h = (word.wrapping_mul(0x9e3779b97f4a7c15u64) >> 48)
+        let prev = table[h]
+        table[h] = i
+        if prev < i && i-prev <= 65535 && std.bytes.load_u64_le(data,prev) == word {
+            let end = std.num.min(data.len(),i+135)
+            let n = 8+std.bytes.common_prefix_len(data[prev+8..prev+end-i],data[i+8..end])
+            literal(mut out,data[start..i])
+            out.push_byte((120+n).to_u8())
+            out.push_u16_le((i-prev).to_u16())
+            i += n
+            start = i
+        } else { i += 1 }
+    }
+    literal(mut out,data[start..])
+    move out
+}
+
+priv fn collect(root: str, prefix: str, mut names: Vec<str>) -> bool needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list("$root/$prefix") catch { _ => return false }
+    for e in entries {
+        let name = "$prefix${e.name}"
+        if !archive_name(name) { return false }
+        if e.kind is .Dir {
+            if !collect(root,"$name/",mut names) { return false }
+        } else if e.kind is .File { names.push(name) }
+        else { return false }
+    }
+    true
+}
+
+// Skip AV1 bitstreams, leaving the repeated BMFF box structure searchable.
+// Incorrect or unfamiliar offsets only affect compression, never reconstruction.
+priv fn media(data: [u8], base: u64, mut skip: Vec<(u64,u64)>) {
+    let at: u64 = 0
+    while at+8 <= data.len() {
+        let n = std.bytes.load_u32_be(data,at).to_u64()
+        if n < 8 || n > data.len()-at { return }
+        if std.bytes.load_u32_be(data,at+4) == 0x6d646174 { skip.push((base+at+8,base+at+n)) }
+        at += n
+    }
+}
+
+priv fn pack_archive(root: str, file: str) -> bool needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    if !collect(root,"",mut names) || !names.contains("textures.bin") || names.len() > 65536 { return false }
+    names.sort()
+    let data = std.bytes.Bytes.new()
+    let skip: Vec<(u64,u64)> = []
+    let seen: Map<u64,(u64,str)> = Map.new()
+    let index: u64 = 0
+    for opaque in [false,true] {
+        for name in names {
+            let compressed = name.ends_with(".lzma") || name.ends_with(".jpg") || name.ends_with(".png")
+            if compressed != opaque { continue }
+            let bytes = std.sys.Fs.read("$root/$name") catch { _ => return false }
+            if data.len()+6+name.len()+bytes.len() > 536870912 { return false }
+            data.push_u16_le(name.len().to_u16())
+            // High bit denotes an earlier file record with exactly these bytes.
+            let hash = std.hash.xxh64(bytes,0)
+            if seen.lookup(hash) is .Some(prev) {
+                let other = std.sys.Fs.read("$root/${prev.1}") catch { _ => return false }
+                if other == bytes {
+                    data.push_u32_le(0x80000000u32 | prev.0.to_u32())
+                    data.push_str(name)
+                    index += 1
+                    continue
+                }
+            }
+            seen.insert(hash,(index,name.clone()))
+            index += 1
+            data.push_u32_le(bytes.len().to_u32())
+            data.push_str(name)
+            let base = data.len()
+            if opaque { skip.push((base,base+bytes.len())) }
+            if name == "textures.bin" { media(bytes,base,mut skip) }
+            data.push_bytes(bytes)
+        }
+    }
+    let result = encode(data,skip)
+    (try std.sys.Fs.write(file,std.bytes.Bytes.into_vec(move result))).is_ok()
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let a = std.os.args()
+        if a.len() == 2 {
+            if pack_archive("${a[0]}/Games",a[1]) { return 0 }
+        } else if a.len() == 3 && a[0] == "--unpack" {
+            if unpack_archive(a[1],a[2]) { return 0 }
+        } else {
+            std.sys.Stdio.eprintln("usage: upa ROOT ARCHIVE | upa --unpack ARCHIVE STAGE")
+            return 2
+        }
+        std.sys.Stdio.eprintln("archive operation failed")
+        1
+    }
+}

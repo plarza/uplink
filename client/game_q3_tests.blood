@@ -1,0 +1,163 @@
+namespace gamerender
+
+test "q3 HUD hides gauntlet ammo and centers the owned weapon strip" {
+    let b = std.bytes.Bytes.with_capacity(4096)
+    let p = wire.GamePlayer { health: 25, weapon: 1, owned: 6 }
+    q3_hud(mut b,1024.0,480.0,p,0,false)
+    assert b.len() == 3*32
+    b.clear()
+    p.weapon = 5; p.owned |= 32|(128u64<<26); p.ammo = 8; p.flags = 8
+    q3_hud(mut b,1024.0,480.0,p,0,false)
+    assert b.len() == 10*32
+    assert b.byte(16) == 8 && b.byte(48) == 21 && b.byte(9*32+16) == 48
+}
+
+test "q3 decay is quiet but simultaneous damage still flashes and sounds" {
+    provide { Metal } {
+        let h = History {}
+        let p = wire.GamePlayer { id: 1, health: 125, armor: 128 }
+        let old = wire.GameFrame { tick: 124, players: [p] }
+        p.health = 124; p.armor = 127; p.flags = 8192
+        let frame = wire.GameFrame { tick: 128, players: [p] }
+        let orders: Vec<audio.Order> = []
+        uplink.game_sounds(mut orders,0,1,old,frame)
+        h.sample(0,1,old,0); h.sample(0,1,frame,1)
+        assert orders.is_empty() && h.events.is_empty()
+        frame.tick = 132; frame.players[0].armor = 120
+        uplink.game_sounds(mut orders,0,1,old,frame)
+        h.sample(0,1,frame,2)
+        assert orders.len() == 1 && h.events.len() == 1 && h.events[0].kind == 7
+    }
+}
+
+test "q3 eye smooths stair rise and crouch but snaps at portals" {
+    let eye = ArenaEye {}
+    let b = wire.Body { x: 0.0, y: 0.0, z: 0.0, ground: true }
+    assert eye.height(b,100,1) == 50.0
+    b.z = 16.0
+    assert eye.height(b,100,2) == 50.0
+    assert eye.height(b,100,100000002) == 58.0
+    assert eye.height(b,100,200000002) == 66.0
+    b.duck = true
+    assert eye.height(b,100,200000003) == 66.0
+    b.x = 256.0
+    assert eye.height(b,100,200000004) == 52.0
+}
+
+test "q3 hit tick belongs to shooter and survives pellet bursts and wrap" {
+    let p = wire.GamePlayer { id: 1, health: 125, owned: 255u64<<18 }
+    let old = wire.GameFrame { tick: 8, players: [p] }
+    p.owned = 10u64<<18
+    let now = wire.GameFrame { tick: 12, players: [p] }
+    let orders: Vec<audio.Order> = []
+    uplink.game_sounds(mut orders,0,1,old,now)
+    uplink.game_sounds(mut orders,0,1,now,now)
+    assert orders.len() == 1
+    assert orders[0] is .Play { name } && name == "fx0_hit"
+}
+
+test "q3 crosshair includes useful armor and strip expires after switch" {
+    let p = wire.GamePlayer { health: 25, weapon: 5, ammo: 4, owned: 0x3fe }
+    assert q3_color(p) == 0xff0000
+    p.armor = 100
+    assert q3_color(p) == 0xffff34
+    let b = std.bytes.Bytes.with_capacity(4096)
+    q3_hud(mut b,1024.0,512.0,p,0,true)
+    let n = b.len()
+    p.owned |= (128u64<<26)|(1u64<<11)
+    b.clear()
+    q3_hud(mut b,1024.0,512.0,p,0,true)
+    assert b.len() == n+11*32 && b.len() < 4096
+}
+
+test "q3 hand lowers the old gun, raises the new one and restarts recoil per shot" {
+    let p = wire.GamePlayer { health: 100, weapon: 5 }
+    let g = ArenaGun {}
+    p.owned = 179u64<<26
+    g.advance(p,-9.0,1.0)
+    assert g.new == 6
+    p.owned = 161u64<<26
+    g.advance(p,-9.0,1.1)
+    assert g.new == 10
+    p.owned = 160u64<<26
+    g.advance(p,-9.0,1.2)
+    assert g.new == 11 && g.shown == 5
+    p.owned = 100u64<<26
+    g.advance(p,-9.0,1.4)
+    assert g.new == 0
+    g.advance(p,2.0,2.0)
+    assert g.new == 1 && g.old == 0
+    g.advance(p,2.0,2.1)
+    assert g.new == 2
+    g.advance(p,2.0,3.0)
+    assert g.new == 0 && g.old == 0
+}
+
+test "q3 HUD stacks shortest countdown first and shows zero in final second" {
+    let b = std.bytes.Bytes.with_capacity(4096)
+    let p = wire.GamePlayer { health: 8, weapon: 1, flags: 24, owned: (8u64<<34)|(1u64<<39) }
+    q3_hud(mut b,640.0,480.0,p,64,false)
+    assert b.len() == 6*32
+    assert b.byte(2*32+16) == 0 && b.byte(3*32+16) == 49
+    assert b.byte(4*32+16) == 7 && b.byte(5*32+16) == 48
+}
+
+test "q3 holdable HUD uses independent teleporter and medkit icons" {
+    let b = std.bytes.Bytes.with_capacity(4096)
+    let p = wire.GamePlayer { health: 125, owned: 7, weapon: 1 }
+    q3_hud(mut b,640.0,480.0,p,0,true)
+    assert b.byte(16) == 54
+    b.clear()
+    p.owned = 6; p.flags = 16384
+    q3_hud(mut b,640.0,480.0,p,0,true)
+    assert b.byte(16) == 55
+}
+
+test "q3 light cells hold a light only where it can reach" {
+    let b = std.bytes.Bytes.new()
+    let eye = Pose { x: 0.0, y: 0.0, z: 0.0, yaw: 0.0, pitch: 0.0, projection: 1.0 }
+    let lights: Vec<[f32; 7]> = [[1000.0,0.0,0.0,100.0,1.0,1.0,1.0],[-1000.0,0.0,0.0,100.0,1.0,1.0,1.0],[1000.0,600.0,0.0,100.0,1.0,1.0,1.0]]
+    provide { Metal } { q3_cells(mut b,lights,eye,0.75,1600.0,1000.0,true) }
+    assert b.len() == 210*16
+    let at = 130*16
+    // The middle holds the first, no cell the one behind, the left the third.
+    assert std.bytes.load_u32_le(b.view_of(),at+(5*16+8)*8) == 1
+    let (any,left) = (0u32,0u32)
+    for i in 0..160u64 { let v = std.bytes.load_u32_le(b.view_of(),at+i*8); any |= v; if i%16 < 8 { left |= v } }
+    assert any == 5 && left&4 == 4
+}
+
+test "q3 awards wait for each other and count up" {
+    let o = Q3Status {}
+    o.award(34,1000); o.award(33,1010); o.award(34,1020)
+    assert o.medals.len() == 3 && o.medals[0] == (34u8,1u32,1000u32) && o.medals[1] == (33u8,1u32,1384u32) && o.medals[2] == (34u8,2u32,1768u32)
+    o.award(33,5000)
+    assert o.medals.len() == 1 && o.medals[0] == (33u8,2u32,5000u32)
+}
+
+test "q3 leaves out what the eye cannot see and nothing it can" {
+    provide { Metal } {
+        for yaw in [0.0f32,130.0,250.0] { for pitch in [0.0f32,-50.0] {
+            let eye = Pose { x: 100.0, y: -50.0, z: 30.0, yaw, pitch, projection: 1.0 }
+            let t = turned(0.0,0.0,0.0,-pitch,yaw,0.0)
+            let s = [t[3],t[4],t[5],t[6],t[7],t[8],t[9],t[10],t[11],0.9f32,1.2]
+            // At the edge of the view, a little outside with its rim inside, and well outside.
+            for c in [(1.0f32,0.0f32,false),(-1.0,0.0,false),(0.0,0.7,false),(1.35,0.0,false),(2.6,0.0,true),(0.0,-2.4,true)] {
+                let at = bone(0.0,0.0,0.0)
+                for k in 0..3u64 { at[k] = [eye.x,eye.y,eye.z][k]+400.0*(t[3+k]+c.0*t[6+k]+c.1*t[9+k]) }
+                assert arena_outside(eye,s,at,92.0) == c.2
+            }
+            let back = bone(eye.x-300.0*t[3],eye.y-300.0*t[4],eye.z-300.0*t[5])
+            assert arena_outside(eye,s,back,92.0) && !arena_outside(eye,s,bone(eye.x,eye.y,eye.z),92.0)
+        } }
+    }
+}
+
+test "a batch's ball holds every corner of it and nothing of the next" {
+    let mesh: Vec<u8> = []
+    for v in [(0.0f32,0.0f32,0.0f32),(8.0,0.0,0.0),(0.0,6.0,0.0),(900.0,900.0,900.0),(901.0,900.0,900.0),(900.0,901.0,900.0)] {
+        for n in [v.0,v.1,v.2,0.0f32,0.0,0.0,0.0,0.0] { let b = n.to_bits(); for i in 0..4u32 { mesh.push((b>>(8*i)&255).to_u8()) } }
+    }
+    let b = ball(mesh,0,96)
+    assert b[0] == 4.0 && b[1] == 3.0 && b[2] == 0.0 && b[3] == 5.0
+}

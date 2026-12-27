@@ -1,0 +1,422 @@
+namespace gamerender
+
+struct Q3Status {
+    previous: wire.GamePlayer = wire.GamePlayer {}
+    hurt: f64 = -1.0
+    sheet: Option<mac.Obj> = .None
+    pickup: u8 = 0, picked: u32 = 0
+    // Awards wait for each other: which, how many so far, and when each is shown.
+    medals: Vec<(u8,u32,u32)> = [], won: [u32; 3] = [0; 3], silent: f32 = 0.0
+    // Whoever was last in the crosshair, and a use key with nothing to use.
+    aimed: str = "", aimed_at: u32 = 0, idle: bool = false, idled: u32 = 0
+}
+
+fn Q3Status.award(mut o: Q3Status, code: u8, tick: u32) {
+    o.medals.retain { m => tick.wrapping_sub(m.2) >= 0x80000000 || tick.wrapping_sub(m.2) < uplink.Q3_MEDAL }
+    let k = code.to_u64()-33
+    o.won[k] += 1
+    let n = o.medals.len()
+    if n >= 9 { return }
+    o.medals.push((code,o.won[k],if n == 0 { tick } else { o.medals[n-1].2+uplink.Q3_MEDAL }))
+}
+
+fn q3_status_models(mut r: Renderer, e: mac.Obj, scene: game_host.Scene, w: f32, h: f32) -> u8 needs { mac.Sys, Metal } {
+    let p = scene.player
+    r.q3_status.silent = if r.arena is .Some(q) { if q.ready { (q.time-q.heard).to_f32() } else { 0.0 } } else { 0.0 }
+    let old = r.q3_status.previous
+    r.q3_status.previous = p
+    if p.id == old.id && p.role != old.role {
+        let code = p.role&63
+        if code >= 2 && code <= 32 { r.q3_status.pickup = code; r.q3_status.picked = scene.tick }
+        if code >= 33 && code <= 35 { r.q3_status.award(code,scene.tick) }
+        if code == 37 { r.q3_status.idle = true; r.q3_status.idled = scene.tick }
+    }
+    if p.health == 0 { r.q3_status.hurt = -1.0; if !scene.q3_names.is_empty() { q3_tab_heads(mut r,e,scene,w,h) }; return 0 }
+    let now = Metal.sky_time()
+    if old.id == p.id && (p.health < old.health || p.armor < old.armor) && !wire.q3_decay(old,p) {
+        r.q3_status.hurt = now
+    }
+    let hit = std.f32.max(0.0,1.0-(now-r.q3_status.hurt).to_f32()*2.0)
+    let scale = std.f32.min(w/640.0,h/480.0)
+    let mask = 0u8
+    let .Some(q) = std.mem.replace(mut r.arena,.None) else { return 0 }
+    let now0 = q.time
+    // CG_ScanForCrosshairEntity: anybody in the open whom no shell hides.
+    let way = cs_along(scene.eye)
+    let near: f32 = 131072.0
+    let seen = 0u16
+    for f in scene.snapshot.players {
+        if f.id == p.id || f.health == 0 { continue }
+        let d = tfc_pierce((f.x-scene.eye.x,f.y-scene.eye.y,f.z-scene.eye.z),way,if f.flags&2 != 0 { 40.0 } else { 56.0 })
+        if d < near { near = d; seen = if f.flags&32 != 0 { 0 } else { f.id } }
+    }
+    if seen != 0 {
+        let clear = if q.world.terrain is .Some(t) { t.q3_ray([scene.eye.x,scene.eye.y,scene.eye.z],[way.0*near,way.1*near,way.2*near]).0 >= 1.0 } else { false }
+        if clear { r.q3_status.aimed = tfc_called(scene,seen); r.q3_status.aimed_at = scene.tick }
+    }
+    for j in 0..3u64 {
+        if j == 0 && (p.weapon < 2 || p.weapon > 9) { continue }
+        if j == 2 && p.armor == 0 { continue }
+        let size = if j == 1 { 60.0*(1.0+0.5*hit) } else { 48.0f32 }
+        let x = if j == 0 { -196.0f32 } else if j == 1 { -5.0f32 } else { 174.0f32 }
+        let y = if j == 1 { 30.0f32 } else { 24.0f32 }
+        if j == 1 {
+            let id = 1002+4*q.skin(p.skin)
+            let .Some(m) = q.models.lookup(id) else { continue }
+            let extra = q.anims+(m.group-1)*416+384
+            let away = 0.7*(m.high-m.low)/0.268
+            let look = 180.0+20.0*std.f64.sin(now*0.7).to_f32()+45.0*hit
+            let at = turned(away+q.number(extra),q.number(extra+4),-0.5*(m.high+m.low)+q.number(extra+8),5.0*std.f64.cos(now*1.1).to_f32(),look,0.0)
+            q3_icon(mut r,mut q,e,id,at,x,y,size,w,h)
+        } else if j == 0 {
+            q3_icon(mut r,mut q,e,220+p.weapon.to_u64(),turned(70.0,0.0,0.0,0.0,90.0+20.0*std.f64.sin(now).to_f32(),0.0),x,y,size,w,h)
+        } else {
+            let spin = ((now*1000.0).to_u64()&2047).to_f32()*360.0/2048.0
+            q3_icon(mut r,mut q,e,202,turned(90.0,0.0,-10.0,0.0,spin,0.0),x,y,size,w,h)
+        }
+        mask |= 1u8<<j.to_u8()
+    }
+    if q.foe != p.id && now0-q.foe_at < 10.0 {
+        for f in scene.snapshot.players {
+            if f.id != q.foe { continue }
+            let id = 1002+4*q.skin(f.skin)
+            let .Some(m) = q.models.lookup(id) else { continue }
+            let extra = q.anims+(m.group-1)*416+384
+            let at = turned(0.7*(m.high-m.low)/0.268+q.number(extra),q.number(extra+4),-0.5*(m.high+m.low)+q.number(extra+8),0.0,180.0,0.0)
+            q3_icon(mut r,mut q,e,id,at,w/scale*0.5-30.0,h/scale-30.0,60.0,w,h)
+        }
+    }
+    r.arena = .Some(move q)
+    mac.Sys.use_pipeline(e,r.pipeline)
+    Metal.cull(e,0)
+    Metal.use_depth(e,r.state)
+    mask
+}
+
+fn q3_sheet(device: mac.Obj, dir: str) -> Option<mac.Obj> needs { mac.Sys, Metal } {
+    let .Some(data) = uplink.atlas_bytes("$dir/../hud/q3.rgba",2097152) else { return .None }
+    let desc = mac.Sys.describe_texture(mac.Sys.c_texture(),70,1024,512,false)
+    let .Some(t) = mac.Sys.texture(device,desc) else { return .None }
+    mac.Sys.fill(t,mac.Region { x: 0,y: 0,z: 0,w: 1024,h: 512,d: 1 },0,data,4096)
+    .Some(t)
+}
+
+fn q3_message(mut b: std.bytes.Bytes, text: str, x: f32, y: f32, color: u32, alpha: f32) { q3_type(mut b,text,x,y,color,alpha) }
+
+// Big letters are sixteen units square with a two unit drop shadow.
+fn q3_type(mut b: std.bytes.Bytes, text: str, x: f32, y: f32, color: u32, alpha: f32) {
+    for pass in 0..2u64 {
+        let off = if pass == 0 { 2.0f32 } else { 0.0 }
+        for i in 0..std.num.min(text.len(),36u64) {
+            let code = text.byte(i).to_u32()
+            if code == 32 { continue }
+            if code < 32 || code >= 127 { code = 63 }
+            let cell = 0x80000000u32 | ((code%16)*16) | ((code/16)<<14)
+            sprite(mut b,cell,x+16.0*i.to_f32()+off,y+off,16.0,16.0,if pass == 0 { 0 } else { color },1.0,alpha)
+        }
+    }
+}
+
+// CG_Obituary, word for word.
+fn q3_obituary(victim: str, killer: str, cause: u8, sex: u8) -> str {
+    if killer.is_empty() {
+        let (own,self_) = if sex == 1 { ("her","herself") } else if sex == 2 { ("its","itself") } else { ("his","himself") }
+        return match cause {
+            40 => "$victim cratered.", 41 => "$victim sank like a rock.", 42 => "$victim melted.",
+            43 => "$victim does a back flip into the lava.", 44 => "$victim was in the wrong place.",
+            4 | 20 => "$victim tripped on $own own grenade.", 5 | 21 => "$victim blew ${self_} up.",
+            8 | 24 => "$victim melted ${self_}.", 9 | 25 => "$victim should have used a smaller gun.",
+            _ => "$victim killed ${self_}.",
+        }
+    }
+    match cause {
+        1 => "$victim was pummeled by $killer", 2 => "$victim was machinegunned by $killer",
+        3 => "$victim was gunned down by $killer", 4 => "$victim ate $killer's grenade",
+        20 => "$victim was shredded by $killer's shrapnel", 5 => "$victim ate $killer's rocket",
+        21 => "$victim almost dodged $killer's rocket", 6 => "$victim was electrocuted by $killer",
+        7 => "$victim was railed by $killer", 8 | 24 => "$victim was melted by $killer's plasmagun",
+        9 | 25 => "$victim was blasted by $killer's BFG", 10 => "$victim tried to invade $killer's personal space",
+        _ => "$victim was killed by $killer",
+    }
+}
+
+fn q3_prize(code: u8) -> (str,u32) {
+    if code >= 2 && code <= 9 { return (wire.weapon_name(0,code),32+code.to_u32()) }
+    let names = ["Bullets","Shells","Grenades","Rockets","Lightning","Slugs","Cells","Bfg Ammo",
+        "5 Health","25 Health","50 Health","Mega Health","Armor Shard","Armor","Heavy Armor",
+        "Quad Damage","Speed","Invisibility","Regeneration","Flight","Battle Suit","Personal Teleporter","Medkit"]
+    let cells = [18u32,19,20,21,22,23,24,25,56,57,58,59,60,11,61,48,49,50,53,51,52,54,55]
+    if code < 10 || code > 32 { return ("",0) }
+    (names[code.to_u64()-10].clone(),cells[code.to_u64()-10])
+}
+
+fn Q3Status.draw(o: Q3Status, mut b: std.bytes.Bytes, hud: Hud, e: mac.Obj, w: f32, h: f32, scene: game_host.Scene, meters: ([f32; 48],[f32; 48]), foe: (u16,bool)) needs { mac.Sys, Metal } {
+    let .Some(t) = o.sheet else { return }
+    let picked = scene.tick.wrapping_sub(o.picked)
+    let scale = std.f32.min(w/640.0,h/480.0)
+    let top = -h/scale
+    let width = w/scale
+    b.clear()
+    sprite(mut b,0,2.0/width,-2.0*scale/h,0.0,0.0,0,0.0,0.0)
+    let choosing = if scene.player.health > 0 { wire.q3_select_left(scene.player) } else { 0 }
+    if o.pickup != 0 && picked < 384 && scene.player.health > 0 && choosing == 0 {
+        let (name,cell) = q3_prize(o.pickup)
+        let fade = std.f32.min(1.0,(384-picked).to_f32()/25.6)
+        sprite(mut b,cell,8.0,-96.0,48.0,48.0,0xffffff,1.0,fade)
+        mac.Sys.use_pipeline(e,hud.pipeline)
+        Metal.use_depth(e,hud.depth)
+        mac.vertex_bytes(e,b,b.len(),0)
+        mac.Sys.use_texture(e,.Some(hud.atlas),0)
+        mac.Sys.draw(e,4,0,4,1,0)
+        b.clear()
+        sprite(mut b,0,2.0/width,-2.0*scale/h,0.0,0.0,0,0.0,0.0)
+        q3_message(mut b,name,64.0,-80.0,0xffffff,fade)
+    }
+    // CG_DrawReward: a medal for each so far, from ten on one with the number.
+    for m in o.medals {
+        let age = scene.tick.wrapping_sub(m.2)
+        if age >= uplink.Q3_MEDAL { continue }
+        let cell = 0x80000000u32 | (256+(m.0.to_u32()-33)*48)
+        let fade = std.f32.min(1.0,(uplink.Q3_MEDAL-age).to_f32()/25.6)
+        let row = if m.1 >= 10 { 1u32 } else { m.1 }
+        for i in 0..row { sprite(mut b,cell,width*0.5-24.0*row.to_f32()+48.0*i.to_f32(),top+56.0,44.0,44.0,0xffffff,1.0,fade) }
+        if m.1 >= 10 {
+            let text = "${m.1}"
+            for i in 0..text.len() { let code = text.byte(i).to_u32(); sprite(mut b,0xa0000000u32 | ((code%16)*16) | ((code/16)<<14),width*0.5-4.0*text.len().to_f32()+8.0*i.to_f32(),top+104.0,8.0,16.0,0xffffff,1.0,fade) }
+        }
+        break
+    }
+    // CG_DrawDisconnect: sixty-four commands without an answer, half a second.
+    if o.silent > 0.5 {
+        let text = "Connection Interrupted"
+        q3_type(mut b,text,width*0.5-8.0*text.len().to_f32(),top+100.0,0xffffff,1.0)
+    }
+    // The console's notify lines, four at most, three seconds each.
+    let y = top
+    let from = scene.cs_notices.len()-std.num.min(scene.cs_notices.len(),4)
+    for i in from..scene.cs_notices.len() {
+        let n = scene.cs_notices[i]
+        let text = q3_obituary(n.victim,n.killer,n.weapon,n.sex)
+        // What was said before it stands above it.
+        y = top+10.0*(i-from).to_f32()
+        for said in scene.speech { if !wire.before(n.tick,said.tick) { y += 10.0*chat_rows(said).to_f32() } }
+        for i in 0..std.num.min(text.len(),72u64) {
+            let code = text.byte(i).to_u32()
+            if code <= 32 || code >= 127 { continue }
+            q3_small(mut b,code,5.0+5.0*i.to_f32(),y)
+        }
+        q3_text_batch(b,hud,e,t)
+        b.clear()
+        sprite(mut b,0,2.0/width,-2.0*scale/h,0.0,0.0,0,0.0,0.0)
+    }
+    // CG_CenterPrint after a frag of your own. A newer one takes its place.
+    let last: Option<u64> = .None
+    for i in 0..scene.cs_notices.len() { if scene.cs_notices[i].mine { last = .Some(i) } }
+    if last is .Some(i) {
+        let n = scene.cs_notices[i]
+        let age = scene.tick.wrapping_sub(n.tick)
+        if age < 384 {
+            let fade = std.f32.min(1.0,(384-age).to_f32()/25.6)
+            let (first,rank) = ("You fragged ${n.victim}",q3_standing(scene))
+            q3_type(mut b,first,width*0.5-8.0*std.num.min(first.len(),36u64).to_f32(),top+144.0,0xffffff,fade)
+            q3_type(mut b,rank,width*0.5-8.0*rank.len().to_f32(),top+168.0,0xffffff,fade)
+        }
+    }
+    q3_text_batch(b,hud,e,t)
+    q3_score_boxes(mut b,hud,e,t,scene,width,scale,h)
+    q3_lagometer(mut b,hud,e,t,meters,width,scale,h)
+    if o.silent > 0.5 && (o.silent*1000.0).to_u32()>>9&1 == 0 {
+        b.clear()
+        sprite(mut b,0,2.0/width,-2.0*scale/h,0.0,0.0,0,0.0,0.0)
+        sprite(mut b,0x80000000u32 | 576 | (64<<10),width-48.0,-48.0,48.0,48.0,0xffffff,1.0,1.0)
+        q3_text_batch(b,hud,e,t)
+    }
+    if foe.1 && scene.player.health > 0 {
+        b.clear()
+        sprite(mut b,0,2.0/width,-2.0*scale/h,0.0,0.0,0,0.0,0.0)
+        for n in scene.q3_names { if n.0 == foe.0 { q3_type(mut b,n.1,width-16.0*n.1.len().to_f32(),top+60.0,0xffffff,0.5) } }
+        q3_text_batch(b,hud,e,t)
+    }
+    if scene.player.health == 0 && !scene.q3_names.is_empty() { q3_tab(mut b,hud,e,t,scene,width,scale,h) }
+}
+
+// Notify letters are eight by sixteen pixels of the 1024 by 768 original,
+// each squeezed from a whole sixteen texel cell.
+fn q3_small(mut b: std.bytes.Bytes, code: u32, x: f32, y: f32) {
+    sprite(mut b,0xa0000000u32 | ((code%16)*16) | ((code/16)<<14),x,y,5.0,10.0,0xffffff,1.0,1.0)
+}
+
+// Newest sample at the right edge, forty-eight of each kind.
+fn q3_meters(r: Renderer) -> (([f32; 48],[f32; 48]),(u16,bool)) {
+    let (a,b) = ([0.0f32; 48],[0.0f32; 48])
+    let foe = (0u16,false)
+    if r.arena is .Some(q) {
+        for i in 0..48u64 {
+            if i < q.lag.len() { a[i] = q.lag[q.lag.len()-1-i] }
+            if i < q.pings.len() { b[i] = q.pings[q.pings.len()-1-i] }
+        }
+        foe = (q.foe,q.time-q.foe_at < 10.0)
+    }
+    ((a,b),foe)
+}
+
+// CG_DrawLagometer: frame interpolation above, snapshot ping below.
+fn q3_lagometer(mut b: std.bytes.Bytes, hud: Hud, e: mac.Obj, t: mac.Obj, m: ([f32; 48],[f32; 48]), width: f32, scale: f32, h: f32) needs { mac.Sys, Metal } {
+    let (x,y) = (width-48.0,-48.0f32)
+    b.clear()
+    sprite(mut b,0,2.0/width,-2.0*scale/h,0.0,0.0,0,0.0,0.0)
+    sprite(mut b,0x80000000u32 | 512 | (64<<10),x,y,48.0,48.0,0xffffff,1.0,1.0)
+    q3_text_batch(b,hud,e,t)
+    b.clear()
+    sprite(mut b,0,2.0/width,-2.0*scale/h,0.0,0.0,0,0.0,0.0)
+    for i in 0..48u64 {
+        let at = x+47.0-i.to_f32()
+        let v = m.0[i]*16.0/300.0
+        if v > 0.0 { let n = std.f32.min(16.0,v); sprite(mut b,63,at,y+16.0-n,1.0,n,0xffff00,1.0,1.0) }
+        else if v < 0.0 { let n = std.f32.min(16.0,-v); sprite(mut b,63,at,y+16.0,1.0,n,0x0000ff,1.0,1.0) }
+        let s = m.1[i]
+        if s > 0.0 { let n = std.f32.min(24.0,s*24.0/900.0); sprite(mut b,63,at,y+48.0-n,1.0,n,0x00ff00,1.0,1.0) }
+        else if s < 0.0 { sprite(mut b,63,at,y+24.0,1.0,24.0,0xff0000,1.0,1.0) }
+    }
+    if b.len() <= 32 { return }
+    mac.Sys.use_pipeline(e,hud.pipeline)
+    Metal.use_depth(e,hud.depth)
+    mac.vertex_bytes(e,b,b.len(),0)
+    mac.Sys.use_texture(e,.Some(hud.atlas),0)
+    mac.Sys.draw(e,4,0,4,b.len()/32-1,0)
+}
+
+// Place counting from one, and whether someone else shares it.
+fn q3_rank(scene: game_host.Scene) -> (u64,bool,u32) {
+    let (rank,tied,own) = (1u64,false,0u32)
+    for p in scene.snapshot.players { if p.id == scene.player.id { own = p.kills } }
+    for p in scene.snapshot.players {
+        if p.id == scene.player.id { continue }
+        if p.kills > own { rank += 1 } else if p.kills == own { tied = true }
+    }
+    (rank,tied,own)
+}
+fn q3_standing(scene: game_host.Scene) -> str {
+    let (rank,tied,own) = q3_rank(scene)
+    "${if tied { "Tied for " } else { "" }}${uplink.q3_place(rank)} place with $own"
+}
+
+// CG_DrawOldScoreboard, shown over your own body until you are back.
+fn q3_ranked(scene: game_host.Scene) -> (Vec<wire.GamePlayer>,u64) {
+    let list = scene.snapshot.players.clone()
+    list.sort_by { x,y =>
+        if x.kills != y.kills { if x.kills > y.kills { .Less } else { .Greater } }
+        else if x.id < y.id { .Less } else if x.id > y.id { .Greater } else { .Equal }
+    }
+    (move list,0)
+}
+
+fn q3_tab(mut b: std.bytes.Bytes, hud: Hud, e: mac.Obj, t: mac.Obj, scene: game_host.Scene, width: f32, scale: f32, h: f32) needs { mac.Sys, Metal } {
+    let (list,_) = q3_ranked(scene)
+    let left = (width-640.0)*0.5
+    let top = -h/scale*0.5-240.0
+    let small = list.len() > 7
+    let rows = if small { 18u64 } else { 7u64 }
+    let stride = if small { 16.0f32 } else { 40.0f32 }
+    let own = 0u64
+    for i in 0..list.len() { if list[i].id == scene.player.id { own = i } }
+    let first = own/rows*rows
+    b.clear()
+    sprite(mut b,0,2.0/width,-2.0*scale/h,0.0,0.0,0,0.0,0.0)
+    let (rank,tied,score) = q3_rank(scene)
+    let bar: u32 = if rank == 1 { 0x0000b2 } else if rank == 2 { 0xb20000 } else if rank == 3 { 0xb2b200 } else { 0xb2b2b2 }
+    sprite(mut b,63,left+176.0,top+118.0+(own-first).to_f32()*stride,width-left-176.0,17.0,bar,1.0,0.7)
+    mac.Sys.use_pipeline(e,hud.pipeline)
+    Metal.use_depth(e,hud.depth)
+    mac.vertex_bytes(e,b,b.len(),0)
+    mac.Sys.use_texture(e,.Some(hud.atlas),0)
+    mac.Sys.draw(e,4,0,4,1,0)
+    b.clear()
+    sprite(mut b,0,2.0/width,-2.0*scale/h,0.0,0.0,0,0.0,0.0)
+    // Dead by someone's hand, the board names them first.
+    let by = (scene.player.owned&65535).to_u16()
+    if scene.player.health == 0 && by != 0 && by != scene.player.id {
+        for n in scene.q3_names { if n.0 == by { let text = "Fragged by ${n.1}"; q3_type(mut b,text,left+320.0-8.0*text.len().to_f32(),top+40.0,0xffffff,1.0) } }
+    }
+    let place = uplink.q3_place(rank)
+    let line = " place with $score"
+    let x = left+320.0-8.0*((if tied { 9u64 } else { 0 })+place.len()+line.len()).to_f32()
+    if tied { q3_type(mut b,"Tied for ",x,top+60.0,0xffffff,1.0); x += 144.0 }
+    q3_type(mut b,place,x,top+60.0,if rank == 1 { 0x0000ff } else if rank == 2 { 0xff0000 } else if rank == 3 { 0xffff00 } else { 0xffffff },1.0)
+    q3_type(mut b,line,x+16.0*place.len().to_f32(),top+60.0,0xffffff,1.0)
+    for i in 0..4u64 {
+        let at = [176.0f32,264.0,344.0,416.0]
+        sprite(mut b,0x80000000u32 | (256+64*i.to_u32()) | (64<<10),left+at[i],top+86.0,64.0,32.0,0xffffff,1.0,1.0)
+    }
+    for i in first..std.num.min(first+rows,list.len()) {
+        q3_text_batch(b,hud,e,t)
+        b.clear()
+        sprite(mut b,0,2.0/width,-2.0*scale/h,0.0,0.0,0,0.0,0.0)
+        let p = list[i]
+        let y = top+118.0+(i-first).to_f32()*stride
+        let (name,ping) = ("",0u32)
+        for n in scene.q3_names { if n.0 == p.id { name = n.1.clone(); ping = n.2 } }
+        for f in [("${p.kills}",240.0f32),("$ping",320.0),("${p.deaths>>16&4095}",400.0)] { q3_type(mut b,f.0,left+f.1-16.0*f.0.len().to_f32(),y,0xffffff,1.0) }
+        q3_type(mut b,name,left+416.0,y,0xffffff,1.0)
+    }
+    q3_text_batch(b,hud,e,t)
+}
+
+fn q3_tab_heads(mut r: Renderer, e: mac.Obj, scene: game_host.Scene, w: f32, h: f32) needs { mac.Sys, Metal } {
+    let .Some(q) = std.mem.replace(mut r.arena,.None) else { return }
+    let (list,_) = q3_ranked(scene)
+    let small = list.len() > 7
+    let rows = if small { 18u64 } else { 7u64 }
+    let own = 0u64
+    for i in 0..list.len() { if list[i].id == scene.player.id { own = i } }
+    let first = own/rows*rows
+    for i in first..std.num.min(first+rows,list.len()) {
+        let id = 1002+4*q.skin(list[i].skin)
+        let .Some(m) = q.models.lookup(id) else { continue }
+        let extra = q.anims+(m.group-1)*416+384
+        let at = turned(0.7*(m.high-m.low)/0.268+q.number(extra),q.number(extra+4),-0.5*(m.high+m.low)+q.number(extra+8),0.0,180.0,0.0)
+        let size = if small { 16.0f32 } else { 48.0 }
+        let y = 118.0+(i-first).to_f32()*(if small { 16.0 } else { 40.0 })+8.0
+        q3_icon(mut r,mut q,e,id,at,-184.0,240.0*(h/480.0)/std.f32.min(w/640.0,h/480.0)+240.0-y,size,w,h)
+    }
+    r.arena = .Some(move q)
+    Metal.cull(e,0)
+}
+
+// CG_DrawScores for a free for all: the leader, and you or the runner-up.
+fn q3_score_boxes(mut b: std.bytes.Bytes, hud: Hud, e: mac.Obj, t: mac.Obj, scene: game_host.Scene, width: f32, scale: f32, h: f32) needs { mac.Sys, Metal } {
+    let (own,best,next,count) = (0u32,0u32,0u32,scene.snapshot.players.len())
+    for p in scene.snapshot.players {
+        if p.id == scene.player.id { own = p.kills }
+        if p.kills >= best { next = best; best = p.kills } else if p.kills > next { next = p.kills }
+    }
+    if own != best { next = own }
+    let x = width
+    let words: Vec<(str,f32)> = []
+    b.clear()
+    sprite(mut b,0,2.0/width,-2.0*scale/h,0.0,0.0,0,0.0,0.0)
+    for i in 0..std.num.min(count,2u64) {
+        let score = if i == 0 { best } else { next }
+        let text = if score < 10 { " $score" } else { "$score" }
+        let wide = text.len().to_f32()*16.0+8.0
+        x -= wide
+        let mine = own == score && (i == 0 || own != best)
+        let tint: u32 = if mine { if i == 0 { 0x0000ff } else { 0xff0000 } } else { 0x808080 }
+        sprite(mut b,63,x,-76.0,wide,24.0,tint,1.0,0.33)
+        if mine { sprite(mut b,13,x,-76.0,wide,24.0,0xffffff,1.0,1.0) }
+        words.push((text,x+4.0))
+    }
+    mac.Sys.use_pipeline(e,hud.pipeline)
+    Metal.use_depth(e,hud.depth)
+    mac.vertex_bytes(e,b,b.len(),0)
+    mac.Sys.use_texture(e,.Some(hud.atlas),0)
+    mac.Sys.draw(e,4,0,4,b.len()/32-1,0)
+    b.clear()
+    sprite(mut b,0,2.0/width,-2.0*scale/h,0.0,0.0,0,0.0,0.0)
+    for w in words { q3_type(mut b,w.0,w.1,-72.0,0xffffff,1.0) }
+    q3_text_batch(b,hud,e,t)
+}
+
+fn q3_text_batch(b: std.bytes.Bytes, hud: Hud, e: mac.Obj, t: mac.Obj) needs { mac.Sys, Metal } {
+    chat_batch(b,hud.pipeline,hud,e,t)
+}

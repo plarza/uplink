@@ -1,0 +1,11 @@
+namespace wire
+
+// Impact geometry only. The server resolves accuracy, penetration and damage.
+pub fn Terrain.cs_surface(t: Terrain, origin: GameShot) -> Option<GameShot> {
+    let p = xyz(origin.x,origin.y,origin.z)
+    let delta = xyz(origin.vx,origin.vy,origin.vz)
+    let h = t.sweep(p,delta,0.0,0.0)
+    if h.inside || h.f >= 1.0 || h.f <= 0.0 { return .None }
+    let q = p.along(delta,h.f).along(h.n,0.125)
+    .Some(GameShot { x: q.x,y: q.y,z: q.z,vx: h.n.x,vy: h.n.y,vz: h.n.z,weapon: origin.weapon })
+}

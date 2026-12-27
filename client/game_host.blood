@@ -1,0 +1,628 @@
+/// AppKit owns the view. A private run loop owns its display link and renderer.
+namespace game_host
+
+@derive(Copy) pub struct Input {
+    pub keys: u64 = 0, pub high: u64 = 0, pub buttons: u32 = 0
+    pub dx: f32 = 0.0, pub dy: f32 = 0.0, pub wheel: f32 = 0.0
+    pub captured: bool = false
+}
+
+pub fn Input.down(i: Input, code: u16) -> bool {
+    code < 128 && (if code < 64 { i.keys } else { i.high }) & (1u64 << (code.to_u64() & 63)) != 0
+}
+
+fn Input.key(mut i: Input, code: u16, on: bool) {
+    if code >= 128 { return }
+    let bit = 1u64 << (code.to_u64() & 63)
+    if code < 64 { i.keys = if on { i.keys | bit } else { i.keys & ~bit } }
+    else { i.high = if on { i.high | bit } else { i.high & ~bit } }
+}
+
+/// Preserve taps that begin and end between consecutive display callbacks.
+struct Controls {
+    held: Input, pressed: Input
+    local: Input = Input {}
+    epoch: u64 = 0
+    coalescing: bool = false
+    scrolled: bool = false
+}
+
+// A trackpad swipe spans many display frames. Consume the first nonzero
+// movement, never its inertial tail. A detented wheel has no gesture phase.
+fn Controls.scroll(mut c: Controls, delta: f32, phase: u64, momentum: u64) {
+    if momentum != 0 { return }
+    if phase & 1 != 0 { c.scrolled = false }
+    if delta != 0.0 && (phase == 0 || !c.scrolled) {
+        c.held.wheel += delta
+        c.scrolled = phase != 0
+    }
+    if phase & 24 != 0 { c.scrolled = false }
+}
+
+fn Controls.reset(mut c: Controls) {
+    c.local = Input {}
+    c.held = Input {}
+    c.pressed = Input {}
+    c.scrolled = false
+    c.epoch += 1
+}
+
+// A busy match slot can refuse a sample. Keep the edges and motion without
+// overwriting newer key states or carrying them across a change of focus.
+fn Controls.retry(mut c: Controls, sample: Input, epoch: u64) {
+    if epoch != c.epoch || !c.held.captured { return }
+    c.pressed.keys |= sample.keys
+    c.pressed.high |= sample.high
+    c.pressed.buttons |= sample.buttons
+    c.held.dx += sample.dx
+    c.held.dy += sample.dy
+    c.held.wheel += sample.wheel
+}
+
+fn Controls.sample(mut c: Controls) -> Input {
+    let i = c.held
+    i.keys |= c.pressed.keys
+    i.high |= c.pressed.high
+    i.buttons |= c.pressed.buttons
+    c.pressed = Input {}
+    c.held.dx = 0.0
+    c.held.dy = 0.0
+    c.held.wheel = 0.0
+    i
+}
+
+pub struct Scene {
+    pub q3_names: Vec<(u16,str,u32)> = []
+    pub cs_notices: Vec<gamerender.CsNotice> = [], pub cs_radio: u8 = 0, pub cs_goggles: bool = false
+    pub cs_left: bool = false, pub cs_cross: u8 = 0, pub cs_marked: u8 = 0, pub cs_stock: [u16; 64] = [65535; 64]
+    /// What people typed, and the line being typed: with the team key, and its text.
+    pub speech: Vec<gamerender.Speech> = [], pub typing: Option<(bool,str)> = .None
+    pub tick: u32, pub player: wire.GamePlayer, pub cmd: wire.GameInput, pub game: u8
+    /// The commands made so far, how far the next has got, and when that was.
+    pub steps: Vec<wire.GameInput> = [], pub phase: u64 = 0, pub at: u64 = 0
+    pub dir: str, pub eye: gamerender.Pose, pub players: Vec<gamerender.Pose>
+    /// How many degrees an ET scope or a pair of binoculars takes in, and when
+    /// the command map was last pulled out (odd) or put away.
+    pub et_across: f32 = 20.0, pub et_wide: u64 = 0, pub et_zoom: f32 = 5.159
+    /// Which page of the quick message menu is up, if any.
+    pub et_talk: u8 = 0
+    /// The statistics, while they are up, and the rank among them.
+    pub et_sheets: gamerender.EtSheets = gamerender.EtSheets {}, pub et_rank: u8 = 0, pub et_levels: u32 = 0
+    pub weapon: u32, pub snapshot: wire.GameFrame, pub view: gamerender.ViewMotion = gamerender.ViewMotion {}
+}
+
+priv const VIEW: std.ffi.CStr = c"uplink.game.view"
+priv const INPUT: std.ffi.CStr = c"uplink.game.input"
+priv const CAPTURE: std.ffi.CStr = c"uplink.game.capture"
+priv const THREAD: std.ffi.CStr = c"uplink.game.thread"
+priv const TICK: std.ffi.CStr = c"uplink.game.tick"
+priv const STOP: std.ffi.CStr = c"uplink.game.stop"
+
+priv fn controls(v: mac.Obj, f: (mut Controls) -> () from { f }) needs { mac.Sys } {
+    let id = mac.Sys.kept(v, INPUT)
+    if id == 0 { return }
+    // The only other owner copies a few words. Never hold this over a platform call or draw.
+    loop { if std.hot.try_with_box_mut<Controls, ()>(id, { mut c => f(mut c) }).is_some() { return } }
+}
+
+pub fn captured() -> bool needs { mac.Sys } {
+    mac.Sys.kept(mac.Sys.c_object(), CAPTURE) != 0
+}
+
+// The session tap already forwards shortcuts when Input Monitoring is available.
+// Otherwise deliver them locally, including side buttons and left/right modifiers.
+priv fn shortcut(v: mac.Obj, code: u16, flags: u64, down: bool) needs { mac.Sys, mac.Play } {
+    let tap = mac.Sys.kept(mac.Sys.c_object(), c"uplink tap")
+    if tap != 0 && mac.Play.tap_enabled(mac.from_id(tap)) { return }
+    let mods = kit.Mods { shift: flags & 0x20000 != 0, ctrl: flags & 0x40000 != 0, alt: flags & 0x80000 != 0, cmd: flags & 0x100000 != 0 }
+    controls(v, { mut c =>
+        if code >= 1000 && code < 1032 {
+            let bit = 1u32 << (code - 1000).to_u32()
+            if down { c.local.buttons |= bit } else { c.local.buttons &= ~bit }
+        } else { c.local.key(code, down) }
+    })
+    stage.tell(.Global { code, mods, down })
+}
+
+priv fn unlock(v: mac.Obj) needs { mac.Sys, mac.Kit, mac.Play } {
+    if mac.Sys.kept(mac.Sys.c_object(), CAPTURE) != v.id() { return }
+    mac.Sys.keep(mac.Sys.c_object(), CAPTURE, 0, 0)
+    if mac.Sys.kept(v,TYPING) != 0 { mac.Sys.keep(v,TYPING,0,0); stage.tell(.GameHush) }
+    let local = Input {}
+    let restore = false
+    controls(v, { mut c =>
+        local = c.local
+        restore = c.coalescing
+        c.reset()
+    })
+    if restore { mac.Play.set_coalescing(mac.Play.event_class(), true) }
+    let _ = mac.Play.associate(true)
+    mac.Play.unhide(mac.Kit.c_cursor())
+    stage.tell(.GameCapture)
+    // A hidden view stops ticking. Queue the neutral sample behind any
+    // in-flight frame, independently of drawable availability.
+    let t = mac.Sys.kept(v, THREAD)
+    if t != 0 { mac.Play.post(v, mac.Sys.selector(c"flushGame:"), mac.from_id(t), .Some(v), false) }
+    for key in 0..128u16 {
+        if local.down(key) { stage.tell(.Global { code: key, mods: kit.Mods {}, down: false }) }
+    }
+    for b in 0..32u32 {
+        if local.buttons & (1u32 << b) != 0 { stage.tell(.Global { code: 1000 + b.to_u16(), mods: kit.Mods {}, down: false }) }
+    }
+}
+
+priv fn release(v: mac.Obj) needs { mac.Sys, mac.Kit, mac.Play } {
+    if mac.Sys.kept(mac.Sys.c_object(), CAPTURE) != v.id() { return }
+    unlock(v)
+    if mac.Kit.window(v) is .Some(w) { let _ = mac.Kit.respond(w, mac.Kit.content(w)) }
+}
+
+@c_fn("uplink_game_resign")
+pub fn resign(v: mac.Obj, cmd: mac.Obj) -> bool {
+    // A different control has already requested focus. Do not recursively change responders.
+    provide { mac.Sys, mac.Kit, mac.Play } { if mac.Sys.kept(v,TYPING) == 0 { unlock(v) }; true }
+}
+
+@c_fn("uplink_game_blur")
+pub fn blur(v: mac.Obj, cmd: mac.Obj, note: mac.Obj) {
+    provide { mac.Sys, mac.Kit, mac.Play } { release(v) }
+}
+
+priv const LINK: std.ffi.CStr = c"uplink.game.link"
+priv fn cadence(w: mac.Obj, link: mac.Obj) needs { mac.Play } {
+    if mac.Play.screen(w) is .Some(screen) {
+        let hz = mac.Play.fps(screen).to_f32()
+        if hz > 0.0 { mac.Play.rates(link, mac.FrameRates { minimum: hz, maximum: hz, preferred: hz }) }
+    }
+}
+
+@c_fn("uplink_game_scale")
+pub fn backing(v: mac.Obj, cmd: mac.Obj, note: mac.Obj) {
+    provide { mac.Sys, mac.Kit, mac.Play } {
+        if mac.Kit.window(v) is .Some(w) {
+            cadence(w, mac.from_id(mac.Sys.kept(v, LINK)))
+            pixels(mac.from_id(mac.Sys.kept(v, LAYER)), mac.Kit.frame(v), mac.Kit.scale(w))
+        }
+    }
+}
+
+@c_fn("uplink_game_accept")
+pub fn accept(v: mac.Obj, cmd: mac.Obj) -> bool { true }
+
+// Typing keeps the pointer captured but hands the keys to the content view,
+// whose input methods know every script.
+priv const TYPING: std.ffi.CStr = c"uplink.game.typing"
+
+priv const POINTER: std.ffi.CStr = c"uplink.game.pointer"
+
+priv fn capture(v: mac.Obj, flags: u64) needs { mac.Sys, mac.Kit, mac.Play } {
+    if captured() { return }
+    let .Some(w) = mac.Kit.window(v) else { return }
+    if !mac.Kit.is_key(w) || !mac.Kit.respond(w, v) { return }
+    if mac.Play.associate(false) != 0 { let _ = mac.Kit.respond(w, mac.Kit.content(w)); return }
+    let coalescing = mac.Play.coalescing(mac.Play.event_class())
+    if coalescing { mac.Play.set_coalescing(mac.Play.event_class(), false) }
+    mac.Play.hide(mac.Kit.c_cursor())
+    mac.Sys.keep(mac.Sys.c_object(), CAPTURE, v.id(), 0)
+    controls(v, { mut c =>
+        c.coalescing = coalescing
+        c.held.captured = true
+        c.held.key(56, flags & 0x20000 != 0)
+        c.held.key(59, flags & 0x40000 != 0)
+        c.held.key(58, flags & 0x80000 != 0)
+    })
+    stage.tell(.GameCapture)
+}
+
+// Serialize cursor ownership with AppKit input and window focus changes.
+pub fn pointer(menu: bool, resume: bool) needs { mac.Low, stage.Notes } {
+    mac.Low.later(mac.Low.main_queue(), if menu { 1 } else if resume { 2 } else { 0 }, stage.Notes.game_pointer())
+}
+
+@c_fn("uplink_game_pointer")
+pub fn set_pointer(action: u64) {
+    provide { mac.Sys, mac.Kit, mac.Play } {
+        let id = mac.Sys.kept(mac.Sys.c_object(), VIEW)
+        if id == 0 { return }
+        let v = mac.from_id(id)
+        mac.Sys.keep(v, POINTER, if action == 1 { 1 } else { 0 }, 0)
+        if action == 1 { release(v) }
+        if action == 2 { capture(v, mac.Kit.mods(mac.Play.event_class())) }
+        if action == 3 && mac.Sys.kept(v,TYPING) != 0 {
+            mac.Sys.keep(v,TYPING,0,0)
+            if mac.Kit.window(v) is .Some(w) { let _ = mac.Kit.respond(w,v) }
+        }
+    }
+}
+
+/// The line is sent or dropped: the keys go back to the game.
+pub fn typed() needs { mac.Low, stage.Notes } { mac.Low.later(mac.Low.main_queue(),3,stage.Notes.game_pointer()) }
+
+/// Escape and Tab in every game, and the menus each one opens by default: in
+/// Counter-Strike B buys, M picks a side, O is the equipment, H the command
+/// menu and I what the map is about, in Enemy
+/// Territory L is limbo, in Fortress B changes class and shift is the command
+/// menu. The title counts from one, zero while nothing is played.
+pub fn menu_page(code: u16, title: u64) -> u8 {
+    match (title,code) {
+        (_,53) => 3, (_,48) => 1, (2,11) => 4, (2,46) => 2, (2,31) => 13, (2,4) => 15, (2,34) => 16,
+        (3,37) => 2, (4,11) => 2, (4,56) => 4, (4,60) => 4, _ => 0
+    }
+}
+priv const TITLE: std.ffi.CStr = c"uplink.game.title"
+pub fn playing(title: u64) needs { mac.Sys } { mac.Sys.keep(mac.Sys.c_object(), TITLE, title, 0) }
+
+test "game host routes Escape and Tab without stealing movement keys" {
+    for title in 0..5u64 {
+        assert menu_page(53,title) == 3 && menu_page(48,title) == 1
+        for code in [0u16, 1, 2, 13, 49, 59, 126] { assert menu_page(code,title) == 0 }
+    }
+    assert menu_page(11,2) == 4 && menu_page(11,4) == 2 && menu_page(11,1) == 0 && menu_page(56,2) == 0 && menu_page(4,2) == 15 && menu_page(4,1) == 0
+}
+
+@c_fn("uplink_game_event")
+pub fn event(v: mac.Obj, cmd: mac.Obj, e: mac.Obj) {
+    provide { mac.Sys, mac.Kit, mac.Play } {
+        let kind = mac.Kit.kind(e)
+        if mac.Sys.kept(mac.Sys.c_object(), CAPTURE) != v.id() {
+            if mac.Sys.kept(v, POINTER) != 0 {
+                // The command menu goes when its key does, whoever hears of it.
+                if kind == 11 { stage.tell(.Global { code: mac.Kit.code(e), mods: kit.Mods {}, down: false }) }
+                if kind >= 10 && kind <= 12 { return }
+                if mac.Kit.window(v) is .Some(w) { stage.pointer(mac.Kit.content(w), e, false) }
+                return
+            }
+            if kind != 1 || mac.Sys.kept(mac.Sys.c_object(), VIEW) != v.id() { return }
+            capture(v, mac.Kit.mods(e))
+            return
+        }
+        // While typing only the view still turns.
+        if mac.Sys.kept(v,TYPING) != 0 && !(kind >= 5 && kind <= 7) && kind != 27 { return }
+        if kind == 10 || kind == 11 || kind == 12 {
+            let code = mac.Kit.code(e)
+            let page = menu_page(code,mac.Sys.kept(mac.Sys.c_object(), TITLE))
+            if page != 0 {
+                if (kind == 10 && !mac.Kit.again(e)) || (kind == 12 && mac.Kit.mods(e) & 0x20000 != 0) {
+                    mac.Sys.keep(v, POINTER, 1, 0)
+                    release(v)
+                    stage.tell(.GameMenu { page })
+                }
+                return
+            }
+            if kind == 10 && mac.Kit.again(e) { return }
+            if kind == 10 && mac.Kit.mods(e)&0x1c0000 == 0 { if uplink.say_key(code,mac.Sys.kept(mac.Sys.c_object(),TITLE)) is .Some(side) {
+                // Whatever was held is let go of. No key moves anyone while typing.
+                let held = Input {}
+                controls(v, { mut c => held = c.local; c.local = Input {}; c.held.keys = 0; c.held.high = 0; c.held.buttons = 0; c.pressed = Input {} })
+                for key in 0..128u16 { if held.down(key) { stage.tell(.Global { code: key, mods: kit.Mods {}, down: false }) } }
+                mac.Sys.keep(v,TYPING,1,0)
+                if mac.Kit.window(v) is .Some(w) { let _ = mac.Kit.respond(w,mac.Kit.content(w)) }
+                stage.tell(.GameSay { side })
+                return
+            } }
+            let mods = mac.Kit.mods(e)
+            shortcut(v, code, mods, if kind == 12 { mods & stage.flag_of(code) != 0 } else { kind == 10 })
+            let on = if kind == 12 {
+                match code { 56 | 60 => mods & 0x20000 != 0, 59 | 62 => mods & 0x40000 != 0, 58 | 61 => mods & 0x80000 != 0, _ => false }
+            } else { kind == 10 }
+            let key = match code { 60 => 56u16, 62 => 59u16, 61 => 58u16, _ => code }
+            controls(v, { mut c => c.held.key(key, on); if on { c.pressed.key(key, true) } })
+        } else if kind >= 1 && kind <= 4 {
+            let mask = if kind <= 2 { 1u32 } else { 2u32 }
+            controls(v, { mut c =>
+                if kind == 1 || kind == 3 { c.held.buttons |= mask; c.pressed.buttons |= mask }
+                else { c.held.buttons &= ~mask }
+            })
+        } else if kind == 25 || kind == 26 {
+            // Quake III gestures with the third button.
+            if mac.Play.button(e) == 2 { controls(v, { mut c => if kind == 25 { c.held.buttons |= 4; c.pressed.buttons |= 4 } else { c.held.buttons &= ~4u32 } }) }
+            shortcut(v, 1000 + mac.Play.button(e).to_u16(), mac.Kit.mods(e), kind == 25)
+        } else if kind == 22 {
+            // Which way the wheel itself turned, up being more, whatever System Settings make of it.
+            let delta = mac.Kit.wheel(e).to_f32()*(if mac.Play.inverted(e) { -1.0 } else { 1.0 })
+            let phase = mac.Play.phase(e)
+            let momentum = mac.Play.momentum(e)
+            controls(v, { mut c => c.scroll(delta, phase, momentum) })
+        } else if kind == 5 || kind == 6 || kind == 7 || kind == 27 {
+            // kCGEventUnacceleratedPointerMovementX/Y. No global tap or Input Monitoring.
+            let (x, y) = match mac.Play.cg(e) {
+                .Some(raw) => (mac.Play.field(raw, mac.RAW_X), mac.Play.field(raw, mac.RAW_Y))
+                .None => (mac.Play.dx(e), mac.Play.dy(e))
+            }
+            // Synthetic events and some trackpads carry only the ordinary AppKit deltas.
+            let (dx, dy) = if x == 0.0 && y == 0.0 { (mac.Play.dx(e), mac.Play.dy(e)) } else { (x, y) }
+            controls(v, { mut c => c.held.dx += dx.to_f32(); c.held.dy += dy.to_f32() })
+        }
+    }
+}
+
+priv const LAYER: std.ffi.CStr = c"uplink.game.layer"
+priv const DEVICE: std.ffi.CStr = c"uplink.game.device"
+
+@c_fn("uplink_game_flush")
+pub fn flush(v: mac.Obj, cmd: mac.Obj, arg: mac.Obj) {
+    provide { mac.Sys } {
+        let current = mac.Sys.kept(mac.Sys.c_object(), VIEW)
+        if (current == 0 || current == v.id()) && !captured() {
+            let _ = uplink.game_frame(Input {})
+        }
+    }
+}
+
+@c_fn("uplink_game_pulse")
+pub fn pulse(v: mac.Obj, cmd: mac.Obj, link: mac.Obj) {
+    provide { mac.Sys, mac.Play } { mac.Sys.keep(v, TICK, 1, 0); mac.Play.wake(mac.Play.loop_now()) }
+}
+@c_fn("uplink_game_stop")
+pub fn stop(v: mac.Obj, cmd: mac.Obj, arg: mac.Obj) {
+    provide { mac.Sys, mac.Play } { mac.Sys.keep(v, STOP, 1, 0); mac.Play.wake(mac.Play.loop_now()) }
+}
+
+// Retry a transient asset/device failure without reopening a broken map
+// every refresh. Switching maps bypasses the old deadline.
+struct Reopen { at: u64 = 0, delay: u64 = 128 }
+fn Reopen.failed(mut r: Reopen, now: u64) {
+    r.at = now + r.delay * 1000000
+    if r.delay < 8192 { r.delay *= 2 }
+}
+
+@c_fn("uplink_game_run")
+pub fn run(v: mac.Obj, cmd: mac.Obj, link: mac.Obj) {
+    provide { mac.Sys, mac.Play, gamerender.Metal, std.sys.SystemStdio } {
+        let pool = mac.Sys.pool_push()
+        defer mac.Sys.pool_pop(pool)
+        let layer = mac.from_id(mac.Sys.kept(v, LAYER))
+        let device = mac.from_id(mac.Sys.kept(v, DEVICE))
+        // Yield from the run loop on each pulse so the renderer stays local to this thread.
+        let runloop = mac.Play.current(mac.Play.c_loop())
+        let mode = mac.text("kCFRunLoopDefaultMode")
+        let future = mac.Play.future(mac.Play.c_date())
+        mac.Play.schedule(link, runloop, mode)
+        let camera = Camera {}
+        let renderer: Option<gamerender.Renderer> = .None
+        let dir = ""
+        let retry = Reopen {}
+        while mac.Sys.kept(v, STOP) == 0 {
+            let frame = mac.Sys.pool_push()
+            defer mac.Sys.pool_pop(frame)
+            let _ = mac.Play.step(runloop, mode, future)
+            if mac.Sys.kept(v, STOP) != 0 || mac.Sys.kept(v, TICK) == 0 { continue }
+            mac.Sys.keep(v, TICK, 0, 0)
+            let input = Input {}
+            let epoch = 0u64
+            controls(v, { mut c => input = c.sample(); epoch = c.epoch })
+            let .Some(scene) = uplink.game_frame(input) else {
+                if input.captured { controls(v, { mut c => c.retry(input, epoch) }) }
+                continue
+            }
+            if scene.dir != dir {
+                let old = std.mem.replace(mut renderer, .None)
+                if move old is .Some(r) { gamerender.close(move r) }
+                dir = scene.dir.clone()
+                retry = Reopen {}
+            }
+            if renderer.is_none() {
+                if std.perf.now_ns() < retry.at { continue }
+                let r = gamerender.open(device, dir) catch { wire.Bad { why } => {
+                    if retry.at == 0 { std.sys.Stdio.eprintln("game $dir: $why") }
+                    retry.failed(std.perf.now_ns())
+                    continue
+                } }
+                renderer = .Some(move r)
+                gamerender.cool(device)
+            }
+            let current = std.mem.replace(mut renderer, .None)
+            if move current is .Some(r) {
+                let eye = camera.predict(mut scene)
+                let _ = gamerender.draw(mut r, layer, eye, scene)
+                if scene.game == 0 { uplink.q3_deposit(gamerender.q3_noises(mut r)) }
+                if scene.game == 2 { uplink.q3_deposit(gamerender.et_noises(mut r)) }
+                renderer = .Some(move r)
+            }
+        }
+        mac.Play.invalidate(link)
+        if move renderer is .Some(r) { gamerender.close(move r) }
+        let _ = std.hot.try_box_drop<Controls>(mac.Sys.kept(v, INPUT))
+        mac.Sys.release(layer)
+        mac.Sys.release(device)
+    }
+}
+
+priv shareable extern service Call {
+    @c_symbol("uplink_game_event") fn event() -> std.ffi.CFn<fn(mac.Obj, mac.Obj, mac.Obj) -> ()>;
+    @c_symbol("uplink_game_scale") fn backing() -> std.ffi.CFn<fn(mac.Obj, mac.Obj, mac.Obj) -> ()>;
+    @c_symbol("uplink_game_blur") fn blur() -> std.ffi.CFn<fn(mac.Obj, mac.Obj, mac.Obj) -> ()>;
+    @c_symbol("uplink_game_resign") fn resign() -> std.ffi.CFn<fn(mac.Obj, mac.Obj) -> bool>;
+    @c_symbol("uplink_game_accept") fn accept() -> std.ffi.CFn<fn(mac.Obj, mac.Obj) -> bool>;
+    @c_symbol("uplink_game_flush") fn flush() -> std.ffi.CFn<fn(mac.Obj, mac.Obj, mac.Obj) -> ()>;
+    @c_symbol("uplink_game_pulse") fn pulse() -> std.ffi.CFn<fn(mac.Obj, mac.Obj, mac.Obj) -> ()>;
+    @c_symbol("uplink_game_stop") fn stop() -> std.ffi.CFn<fn(mac.Obj, mac.Obj, mac.Obj) -> ()>;
+    @c_symbol("uplink_game_run") fn run() -> std.ffi.CFn<fn(mac.Obj, mac.Obj, mac.Obj) -> ()>;
+}
+
+priv fn view_class() -> Option<mac.Obj> needs { mac.Sys, mac.Kit, Call } {
+    if mac.Sys.class_named(c"UplinkGameView") is .Some(c) { return .Some(c) }
+    let .Some(c) = mac.Sys.new_class(mac.Kit.c_view(), c"UplinkGameView", mac.size(0)) else { return .None }
+    for name in [c"keyDown:", c"keyUp:", c"flagsChanged:", c"mouseDown:", c"mouseUp:", c"rightMouseDown:", c"rightMouseUp:", c"mouseMoved:", c"mouseDragged:", c"rightMouseDragged:", c"otherMouseDown:", c"otherMouseUp:", c"otherMouseDragged:", c"scrollWheel:"] {
+        let _ = mac.Sys.method(c, mac.Sys.selector(name), Call.event().raw(), c"v@:@")
+    }
+    let _ = mac.Sys.method(c, mac.Sys.selector(c"resignFirstResponder"), Call.resign().raw(), c"B@:")
+    let _ = mac.Sys.method(c, mac.Sys.selector(c"acceptsFirstResponder"), Call.accept().raw(), c"B@:")
+    let _ = mac.Sys.method(c, mac.Sys.selector(c"scaleGame:"), Call.backing().raw(), c"v@:@")
+    let _ = mac.Sys.method(c, mac.Sys.selector(c"releaseGame:"), Call.blur().raw(), c"v@:@")
+    let _ = mac.Sys.method(c, mac.Sys.selector(c"flushGame:"), Call.flush().raw(), c"v@:@")
+    let _ = mac.Sys.method(c, mac.Sys.selector(c"pulseGame:"), Call.pulse().raw(), c"v@:@")
+    let _ = mac.Sys.method(c, mac.Sys.selector(c"runGame:"), Call.run().raw(), c"v@:@")
+    let _ = mac.Sys.method(c, mac.Sys.selector(c"stopGame:"), Call.stop().raw(), c"v@:@")
+    mac.Sys.done_class(c)
+    .Some(c)
+}
+
+priv fn remove(v: mac.Obj) needs { mac.Sys, mac.Kit, mac.Play } {
+    release(v)
+    mac.Play.forget(mac.Play.center(mac.Play.c_center()), v)
+    mac.Sys.keep(mac.Sys.c_object(), VIEW, 0, 0)
+    let t = mac.from_id(mac.Sys.kept(v, THREAD))
+    mac.Play.post(v, mac.Sys.selector(c"stopGame:"), t, .Some(v), false)
+    mac.Sys.release(t)
+    mac.Play.detach(v)
+    mac.Sys.release(v)
+}
+
+priv struct Layout { window: mac.Obj, rect: mac.Rect }
+
+pub fn show(window: mac.Obj, x: f32, y: f32, w: f32, h: f32) needs { mac.Sys, mac.Low, stage.Notes } {
+    let rect = mac.Rect { x: x.to_f64(), y: y.to_f64(), w: w.to_f64(), h: h.to_f64() }
+    if std.hot.try_box_new_shared<Layout>(Layout { window, rect }) is .Ok(id) {
+        let _ = mac.Sys.retain(window)
+        mac.Low.later(mac.Low.main_queue(), id, stage.Notes.game_layout())
+    }
+}
+
+pub fn hide() needs { mac.Low, stage.Notes } {
+    mac.Low.later(mac.Low.main_queue(), 0, stage.Notes.game_layout())
+}
+
+priv fn resize(v: mac.Obj, layer: mac.Obj, rect: mac.Rect, scale: f64) needs { mac.Play, mac.Sys } {
+    mac.Play.place(v, rect)
+    pixels(layer, rect, scale)
+}
+
+// Round edges independently so adjacent panes agree on the shared pixel.
+fn extent(origin: f64, length: f64, scale: f64) -> f64 {
+    let start = std.f64.round(origin * scale)
+    let end = std.f64.round((origin + length) * scale)
+    if end > start { end - start } else { 1.0 }
+}
+
+priv fn pixels(layer: mac.Obj, rect: mac.Rect, scale: f64) needs { mac.Sys } {
+    mac.Sys.set_scale(layer, scale)
+    mac.Sys.set_drawable(layer, mac.Pair { x: extent(rect.x, rect.w, scale), y: extent(rect.y, rect.h, scale) })
+}
+
+@c_fn("uplink_game_layout")
+pub fn layout(id: u64) {
+    provide { mac.Sys, mac.Kit, mac.Play, Call } {
+        let old = mac.Sys.kept(mac.Sys.c_object(), VIEW)
+        if id == 0 { if old != 0 { remove(mac.from_id(old)) }; return }
+        let .Some(job) = std.hot.try_box_take<Layout>(id) else { return }
+        let w = job.window
+        defer mac.Sys.release(w)
+        let root = mac.Kit.content(w)
+        let rect = job.rect
+        rect.y = mac.Kit.bounds(root).h - rect.y - rect.h
+        let scale = mac.Kit.scale(w)
+        if old != 0 {
+            let v = mac.from_id(old)
+            if mac.Kit.window(v) == .Some(w) {
+                resize(v, mac.from_id(mac.Sys.kept(v, LAYER)), rect, scale)
+                return
+            }
+            remove(v)
+        }
+        let .Some(class) = view_class() else { return }
+        let .Some(device) = mac.Sys.gpu() else { return }
+        let .Ok(input) = std.hot.try_box_new_shared<Controls>(Controls { held: Input {}, pressed: Input {} }) else { mac.Sys.release(device); return }
+        let v = mac.Kit.init_view(mac.Sys.alloc(class), rect)
+        let layer = mac.Sys.new(mac.Sys.c_layer())
+        mac.Sys.set_device(layer, device)
+        mac.Sys.set_format(layer, 80)
+        mac.Sys.set_opaque(layer, true)
+        mac.Sys.set_sealed(layer, true)
+        mac.Sys.set_sync(layer, true)
+        mac.Sys.set_buffers(layer, 2)
+        mac.Kit.set_layer(v, layer)
+        mac.Kit.set_wants_layer(v, true)
+        // Mouse moved, active in the key window, automatically follows the visible rect.
+        let tracking = mac.Kit.init_tracking(mac.Sys.alloc(mac.Kit.c_tracking()), rect, 0x2 | 0x20 | 0x200, v, .None)
+        mac.Kit.add_tracking(v, tracking)
+        mac.Sys.release(tracking)
+        mac.Play.attach(root, v)
+        resize(v, layer, rect, scale)
+        mac.Sys.keep(v, LAYER, layer.id(), 0)
+        mac.Sys.keep(v, DEVICE, device.id(), 0)
+        mac.Sys.keep(v, INPUT, input, 0)
+        mac.Sys.keep(mac.Sys.c_object(), VIEW, v.id(), 0)
+        let center = mac.Play.center(mac.Play.c_center())
+        let link = mac.Play.link(v, v, mac.Sys.selector(c"pulseGame:"))
+        mac.Sys.keep(v, LINK, link.id(), 0)
+        cadence(w, link)
+        mac.Play.observe(center, v, mac.Sys.selector(c"scaleGame:"), mac.text("NSApplicationDidChangeScreenParametersNotification"), .None)
+        for name in ["NSWindowDidChangeBackingPropertiesNotification", "NSWindowDidChangeScreenNotification"] {
+            mac.Play.observe(center, v, mac.Sys.selector(c"scaleGame:"), mac.text(name), .Some(w))
+        }
+        for name in ["NSWindowDidResignKeyNotification", "NSWindowWillCloseNotification", "NSWindowWillMiniaturizeNotification"] {
+            mac.Play.observe(center, v, mac.Sys.selector(c"releaseGame:"), mac.text(name), .Some(w))
+        }
+        for name in ["NSApplicationDidResignActiveNotification", "NSApplicationWillTerminateNotification"] {
+            mac.Play.observe(center, v, mac.Sys.selector(c"releaseGame:"), mac.text(name), .None)
+        }
+        let t = mac.Play.thread(mac.Sys.alloc(mac.Play.c_thread()), v, mac.Sys.selector(c"runGame:"), link)
+        mac.Play.qos(t, 33)
+        mac.Play.name(t, mac.text("Uplink game"))
+        mac.Sys.keep(v, THREAD, t.id(), 0)
+        mac.Play.start(t)
+    }
+}
+
+test "game host retries motion and taps only within one capture" {
+    let c = Controls { held: Input { captured: true, dx: 2.0 }, pressed: Input { buttons: 1 } }
+    c.pressed.key(49, true)
+    let first = c.sample()
+    c.held.dx = -1.0
+    c.held.key(13, true)
+    c.retry(first, 0)
+    let second = c.sample()
+    assert second.dx == 1.0 && second.buttons == 1 && second.down(49) && second.down(13)
+    c.epoch += 1
+    c.retry(second, 0)
+    let third = c.sample()
+    assert third.dx == 0.0 && third.buttons == 0 && !third.down(49) && third.down(13)
+}
+
+/// Display-thread state. Never open map files while holding the network mailbox.
+pub struct Camera { sway: gamerender.EtSway = gamerender.EtSway {}, arena: gamerender.ArenaEye = gamerender.ArenaEye {}, motion: gamerender.Motion = gamerender.Motion {}, interp: uplink.Interpolation = uplink.Interpolation {}, dir: str = "", prediction: Option<uplink.Prediction> = .None }
+pub fn Camera.predict(mut cam: Camera, mut scene: Scene) -> gamerender.Pose needs { mac.Sys, gamerender.Metal } {
+    if cam.dir != scene.dir {
+        cam.dir = scene.dir.clone()
+        cam.arena = gamerender.ArenaEye {}
+        cam.motion = gamerender.Motion {}
+        cam.interp = uplink.Interpolation {}
+        cam.prediction = (try uplink.Prediction.open(scene.dir)).ok()
+    }
+    let now = std.perf.now_ns()
+    cam.interp.sample(scene.snapshot, scene.player.id, now, mut scene.players)
+    scene.view = cam.motion.frame(scene.game, scene.player, scene.cmd, now, scene.et_across)
+    let eye = scene.eye
+    if std.mem.replace(mut cam.prediction, .None) is .Some(r) {
+        let others: Vec<wire.Stander> = []
+        for p in scene.snapshot.players { if p.id != scene.player.id && p.health > 0 { others.push(wire.stander(uplink.authoritative(p),scene.game)) } }
+        if scene.game == 3 { for a in scene.snapshot.shots { if wire.tfc_hull(a.weapon,a.x,a.y,a.z) is .Some(q) { others.push(q) } } }
+        r.terrain.gather(uplink.authoritative(scene.player),std.u64.MAX,others)
+        let b = r.advance(scene.game, scene.tick, scene.player, scene.steps, scene.cmd, scene.phase, scene.at, scene.snapshot.movers)
+        for m in mut scene.snapshot.movers { m.phase = r.render_phase(m) }
+        eye.x = b.x
+        eye.y = b.y
+        eye.z = if scene.game == 0 { cam.arena.height(b,scene.player.health,now) } else { b.eye(scene.game) }
+        if scene.game == 2 && b.et_lean != 0.0 {
+            let (dx,dy) = wire.et_offset(eye.yaw,b.et_lean)
+            eye.x += dx; eye.y += dy
+            eye.roll = b.et_lean*0.5
+        }
+        cam.prediction = .Some(move r)
+    }
+    eye.z += scene.view.lift
+    eye.pitch += scene.view.punch; eye.yaw += scene.view.swing; eye.roll += scene.view.tilt
+    eye.projection = scene.view.projection
+    if scene.game == 2 {
+        let (side,up) = cam.sway.frame(scene.tick,scene.player,gamerender.et_scoped(scene),now,(scene.et_levels>>18)&7 >= 3)
+        eye.yaw += side; eye.pitch += up
+    }
+    eye
+}
+
+/// Difference between the replayed local position and the previous prediction.
+pub fn Camera.correction(cam: Camera) -> f32 {
+    if cam.prediction is .Some(r) { return r.error_units() }
+    -1.0
+}

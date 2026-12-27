@@ -1,0 +1,25 @@
+namespace uplink
+
+test "moving brush predicts vertical travel through skipped snapshots for all rulesets" {
+    let data = std.bytes.Bytes.new()
+    data.push_u32_le(0x31564d55); data.push_u32_le(1); data.push_u32_le(2); data.push_u32_le(1)
+    data.push_u32_le(0); data.push_u32_le(0xffffffff)
+    for v in [-64.0f32,-64.0,-8.0,64.0,64.0,0.0,0.0,0.0,128.0,0.0,0.0,0.0,0.0,0.0,0.0,128.0,1.0,0.0,2.0,0.0] { data.push_u32_le(v.to_bits()) }
+    for game in 0u8..4u8 {
+        let r = Prediction.new([])?
+        r.terrain.load_movers(data)?
+        let p = wire.GamePlayer { id: 1, role: 1, health: 100, flags: 1 }
+        let state = wire.MoverState { id: 0, phase: 0.0, rate: 1.0/128.0 }
+        for i in 0..65u64 {
+            if i%16 == 0 { state.phase = i.to_f32()/128.0; p.z = i.to_f32(); p.seq = i.to_u32() }
+            // The snapshot answers the command of its own tick.
+            let steps: Vec<wire.GameInput> = []
+            for n in p.seq..i.to_u32()+1 { steps.push(wire.GameInput { seq: n }) }
+            let next = wire.GameInput { seq: i.to_u32()+1 }
+            let view = r.advance(game,p.seq+1,p,steps,next,0,i*7812500,[state])
+            assert std.f32.abs(view.z-i.to_f32()) < 0.125
+            let half = r.advance(game,p.seq+1,p,steps,next,3906250,i*7812500+3906250,[state])
+            assert std.f32.abs(half.z-i.to_f32()-0.5) < 0.125
+        }
+    }
+}

@@ -1,0 +1,117 @@
+namespace uplink
+
+/// One line of commandmenu.txt: how deep it hangs, its key, words and order.
+struct CsCommand { depth: u64, key: u16, text: str, order: str }
+
+/// The lines this map has.
+fn cs_command_rows(table: str, map: str) -> Vec<CsCommand> {
+    let digits: [u16; 10] = [29,18,19,20,21,23,22,26,28,25]
+    let out: Vec<CsCommand> = []
+    let skip = 99u64
+    for line in table.split("\n") {
+        let f = line.split("\t")
+        if f.len() < 5 { continue }
+        let depth = std.num.parse_u64(f[0]) ?? 0
+        if depth <= skip { skip = 99 }
+        if skip != 99 { continue }
+        if !f[4].is_empty() && f[4] != map { skip = depth; continue }
+        out.push(CsCommand { depth, key: digits[std.num.min(9,std.num.parse_u64(f[1]) ?? 0)], text: "${f[1]}. ${f[2]}", order: f[3].clone() })
+    }
+    out
+}
+
+/// The lines of the list that hangs from a line, or of the first one.
+fn cs_command_list(rows: [CsCommand], from: Option<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let depth = if from is .Some(i) { rows[i].depth+1 } else { 0 }
+    let i = if from is .Some(p) { p+1 } else { 0 }
+    while i < rows.len() && rows[i].depth >= depth { if rows[i].depth == depth { out.push(i) }; i += 1 }
+    out
+}
+
+/// H: the command menu, down the left side, its lists hanging to the right.
+fn cs_commands(mut k: kit.Kit, mut a: App, v: MenuSpace) needs { mac.Sys } {
+    let at = a.at
+    if k.take_key(4) { menu_back(mut a.conns[at]); k.wake(k.now+1); return }
+    let rows = cs_command_rows(menu_text(a,1,"commands.txt"),if a.conns[at].arena < 1024 { map_name(a.conns[at].arena) } else { "" })
+    if rows.is_empty() { menu_back(mut a.conns[at]); k.wake(k.now+1); return }
+    // The cursor counts lines from one. Every list above it stands open.
+    let sel = a.conns[at].menu_cursor
+    let path: Vec<u64> = []
+    if sel != 0 && sel <= rows.len() {
+        let i = sel-1
+        path.push(i)
+        let depth = rows[i].depth
+        while i > 0 && depth > 0 { i -= 1; if rows[i].depth < depth { path.push(i); depth = rows[i].depth } }
+        path.reverse()
+    }
+    let picked: Option<u64> = .None
+    let hover = sel
+    let tall = 19.0*cs_type(v)
+    let x = 0.0f32
+    let from: Option<u64> = .None
+    let hang = 0.0f32
+    for level in 0..path.len()+1 {
+        if level > 0 { if rows[path[level-1]].order != "open" { break }; from = .Some(path[level-1]) }
+        let list = cs_command_list(rows,from)
+        let wide = 90.0f32
+        for i in list { wide = std.f32.max(wide,a.cs_art.fonts[2].width(rows[i].text)*0.62*cs_type(v)+26.0) }
+        let y = std.f32.clamp(if level == 0 { 240.0-list.len().to_f32()*tall*0.5 } else { hang },0.0,std.f32.max(0.0,480.0-list.len().to_f32()*tall))
+        k.c.fill(v.rect(x,y,wide,list.len().to_f32()*tall),gfx.ink(0).fade(0.89))
+        let last = level == path.len() || (level+1 == path.len() && rows[path[level]].order != "open")
+        for n in 0..list.len() {
+            let i = list[n]
+            let r = v.rect(x,y+n.to_f32()*tall,wide,tall)
+            let on = level < path.len() && path[level] == i
+            if on { hang = y+n.to_f32()*tall }
+            if k.over(r) && a.conns[at].menu_moved && !on { hover = i+1 }
+            if on || k.over(r) { k.c.fill(r,gfx.ink(0xffb000).fade(0.392)) }
+            a.cs_art.label(mut k,v,BOARD,rows[i].text,x+8.0,y+(n.to_f32()+0.5)*tall,wide,0xffb000)
+            if rows[i].order == "open" { a.cs_art.label(mut k,v,BOARD,">",x+wide-12.0,y+(n.to_f32()+0.5)*tall,12.0,0xffb000) }
+            if k.pressed(r) || (last && picked.is_none() && k.take_key(rows[i].key)) { picked = .Some(i) }
+        }
+        x += wide
+    }
+    if hover != sel { a.conns[at].menu_cursor = hover; k.wake(k.now+1) }
+    let .Some(i) = picked else { return }
+    let order = rows[i].order.clone()
+    k.wake(k.now+1)
+    if order == "open" { a.conns[at].menu_cursor = i+1; return }
+    menu_back(mut a.conns[at])
+    if order.starts_with("say ") { a.up(.GameSay { text: order[4..order.len()].clone(), side: true }) }
+    else if order == "brief" { a.conns[at].game_menu = 16 }
+    else if order == "team" { a.conns[at].game_menu = ROSTER }
+    else if order == "drop" { a.conns[at].weapon_request = 31 }
+    else if order == "time" { a.conns[at].heard.push(Heard { from: std.u16.MAX, text: "* No Time Limit *", side: false, dead: false }) }
+    else if order == "cross" { a.set.cs_cross = (a.set.cs_cross+1)%5; a.save = true }
+    else { a.set.cs_left = order == "left"; a.save = true }
+}
+
+/// I: what the makers wrote about the map.
+fn cs_brief(mut k: kit.Kit, mut a: App, v: MenuSpace) needs { mac.Sys } {
+    let at = a.at
+    let lines: Vec<str> = []
+    for row in menu_text(a,1,"briefs.txt").split("\n") {
+        let f = row.split("\t")
+        if (std.num.parse_u64(f[0]) ?? 0) == a.conns[at].arena.to_u64() { lines = move f }
+    }
+    let shade = gfx.ink(0).fade(0.5)
+    k.c.panel(v.rect(31.25,31.25,577.5,417.5),shade,shade,v.sx*10.0,gfx.NONE,0.0)
+    a.cs_art.image(mut k,"logo",v.rect(43.5,42.0,38.0,38.0))
+    k.c.across(v.rect(31.25,91.2,577.5,2.0),kit.WHITE,kit.WHITE.fade(0.25))
+    a.cs_art.label(mut k,v,1,map_name(a.conns[at].arena),92.5,62.5,500.0,0xffb000)
+    let step = std.f32.min(14.0*cs_type(v)+2.0,300.0/std.num.max(1,lines.len()).to_f32())
+    for i in 1..lines.len() { a.cs_art.label(mut k,v,BOARD,lines[i],92.5,100.0+i.to_f32()*step,480.0,0xffb000) }
+    let ok = v.rect(92.5,414.0,96.0,21.0)
+    k.c.fill(ok,gfx.ink(0xffb000).fade(if k.over(ok) { 0.392 } else { 0.1 }))
+    a.cs_art.label(mut k,v,BOARD,"OK",132.0,424.5,60.0,0xffb000)
+    if k.pressed(ok) || k.take_key(kit.RETURN) || k.take_key(34) { menu_back(mut a.conns[at]); k.wake(k.now+1) }
+}
+
+test "the command menu shows the lines of this map and hangs each list from its own" {
+    let table = "0\t1\tHELP\topen\t\n1\t1\tMap\tbrief\t\n0\t3\tTEAM\topen\t\n1\t1\tmap one\topen\tone\n2\t1\tRush\tsay Rush!\t\n1\t1\tmap two\topen\ttwo\n2\t1\tHold\tsay Hold!\t\n1\t2\tYes\tsay Yes\t\n0\t4\tDROP\tdrop\t\n"
+    let rows = cs_command_rows(table,"two")
+    assert rows.len() == 7 && rows[3].text == "1. map two" && rows[4].order == "say Hold!" && rows[6].order == "drop"
+    assert cs_command_list(rows,.None) == [0,2,6] && cs_command_list(rows,.Some(2)) == [3,5] && cs_command_list(rows,.Some(3)) == [4]
+    assert cs_command_rows(table,"none").len() == 5
+}

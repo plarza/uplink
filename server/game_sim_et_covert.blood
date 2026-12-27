@@ -1,0 +1,120 @@
+/// What only covert ops do: take a dead man's uniform, and screw a silencer on.
+namespace uplinkd
+
+/// Who fell and was replaced still lies there, eight of them at most.
+@derive(Copy)
+struct EtBody { x: f32, y: f32, z: f32, skin: u8, until: u64, worth: u16 = 0 }
+
+fn Sim.et_lay(mut s: Sim, i: u64) {
+    let b = s.people[i].b
+    if s.bodies.len() >= 8 { let _ = s.bodies.try_remove(0) }
+    s.bodies.push(EtBody { x: b.x, y: b.y, z: b.z, skin: s.people[i].p.skin, until: s.now+1280 })
+}
+
+/// Do_Activate2_f: a body in reach gives up its uniform after fifty steps of
+/// holding on, once.
+fn Sim.et_undress(mut s: Sim, i: u64) {
+    s.bodies.retain { b => b.until > s.now }
+    let f = s.people[i]
+    if f.p.role != 5 || f.et.disguise != 0 || f.cmd.buttons&8192 == 0 || f.p.weapon == wire.ET_MOUNTED || s.bodies.is_empty() { return }
+    let (yaw,pitch) = (f.cmd.yaw.to_f64()*0.017453292519943295,f.cmd.pitch.to_f64()*0.017453292519943295)
+    let a = wire.GameShot { x: f.b.x, y: f.b.y, z: f.b.eye(2), vx: (96.0*std.f64.cos(pitch)*std.f64.cos(yaw)).to_f32(),
+        vy: (96.0*std.f64.cos(pitch)*std.f64.sin(yaw)).to_f32(), vz: (96.0*std.f64.sin(pitch)).to_f32() }
+    let reach = s.terrain.ray(a.x,a.y,a.z,a.vx,a.vy,a.vz)
+    let taken = false
+    for b in mut s.bodies {
+        let near: f32 = 0.0
+        let far = reach
+        if b.skin == 0 || !slab(a.x,a.vx,b.x-18.0,b.x+18.0,mut near,mut far) || !slab(a.y,a.vy,b.y-18.0,b.y+18.0,mut near,mut far) ||
+           !slab(a.z,a.vz,b.z-1.0,b.z+16.0,mut near,mut far) { continue }
+        b.worth += 5
+        if b.worth <= 250 { return }
+        s.people[i].et.disguise = b.skin
+        b.skin = 0
+        taken = true
+        break
+    }
+    if taken { s.et_earn(s.people[i].score,ET_COVERT,5.0) }
+}
+
+/// FireWeapon: a loud gun gives a disguise away, a quiet one only if somebody
+/// is looking. Smoke and satchels never do.
+fn Sim.et_unmask(mut s: Sim, i: u64, w: u8) {
+    if s.people[i].et.disguise == 0 || w == 28 || w == 19 { return }
+    let quiet = w == 1 || w == 9 || w == 12 || w == 10 || w == 13 || ((w == 2 || w == 14) && s.people[i].alternate())
+    if !quiet || s.et_watched(i) { s.people[i].et.disguise = 0 }
+}
+
+// G_PlayerCanBeSeenByOthers: feet, middle or head inside anyone's 90 degrees.
+priv fn Sim.et_watched(s: Sim, i: u64) -> bool {
+    let b = s.people[i].b
+    for j in 0..s.people.len() {
+        let f = s.people[j]
+        if j == i || f.p.health == 0 { continue }
+        let yaw = f.cmd.yaw.to_f64()*0.017453292519943295
+        let (x,y) = (b.x-f.b.x,b.y-f.b.y)
+        if x*std.f64.cos(yaw).to_f32()+y*std.f64.sin(yaw).to_f32() < 0.70710678*std.f32.sqrt(x*x+y*y) { continue }
+        for z in [0.125f32,24.0,if b.et_prone { 40.0f32 } else if b.duck { 48.0 } else { 72.0 }] { if s.terrain.ray(f.b.x,f.b.y,f.b.eye(2),x,y,b.z+z-f.b.eye(2)) == 1.0 { return true } }
+    }
+    false
+}
+
+/// PM_BeginWeaponChange and PM_FinishWeaponChange between a pistol and itself
+/// with a silencer: 1190 ms on, 1000 off.
+fn Fighter.et_silence(mut f: Fighter, now: u64) {
+    let w = f.p.weapon
+    if f.et.unscrew != 0 && now >= f.et.unscrew {
+        f.et.unscrew = 0
+        if w == 2 || w == 14 { f.modes &= ~(1u64 << w.to_u64()) }
+    }
+    if f.p.role != 5 || (w != 2 && w != 14) || f.pressed&128 == 0 || f.requested != 0 || f.et.next != 0 || f.reload != 0 || now < f.ready || f.timing.windup != 0 { return }
+    if f.alternate() { f.et.unscrew = now+128; f.ready = now+128 }
+    else { f.modes |= 1u64 << w.to_u64(); f.ready = now+152 }
+}
+
+test "ET covert ops takes a uniform from a body and a loud shot gives him away" {
+    let s = Sim { game: 2, now: 2048, terrain: wire.Terrain.new([])? }
+    s.spawns.push(wire.Body { x: 0.0, y: 0.0, z: 0.0 }); s.angles.push(0.0)
+    s.join(1); s.join(2); s.spawn(0); s.spawn(1)
+    s.people[0].p.role = 5; s.people[0].p.skin = 5; s.people[0].p.weapon = 14; s.people[0].modes |= 1u64 << 14
+    s.people[0].b = wire.Body { x: 0.0, y: 0.0, z: 0.0, ground: true }
+    s.people[1].p.skin = 7; s.people[1].b = wire.Body { x: 48.0, y: 0.0, z: 0.0, ground: true }
+    s.et_lay(1)
+    s.people[1].b.x = -400.0; s.people[1].cmd.yaw = 180.0
+    s.people[0].cmd = wire.GameInput { yaw: 0.0, pitch: -50.0, buttons: 8192 }
+    for _ in 0..50u64 { s.now += 1; s.et_undress(0) }
+    assert s.people[0].et.disguise == 0
+    s.now += 1; s.et_undress(0)
+    assert s.people[0].et.disguise == 7 && s.bodies[0].skin == 0
+    // Behind a back a silencer is safe, in front of a face it is not.
+    s.et_unmask(0,14)
+    assert s.people[0].et.disguise == 7
+    s.people[1].cmd.yaw = 0.0
+    s.et_unmask(0,28)
+    assert s.people[0].et.disguise == 7
+    s.et_unmask(0,14)
+    assert s.people[0].et.disguise == 0
+    // Off takes a second, and only then is it loud.
+    s.people[0].pressed = 128; s.people[0].ready = 0
+    s.people[0].et_silence(4096)
+    assert s.people[0].alternate() && s.people[0].ready == 4224
+    s.people[0].pressed = 0; s.people[0].et_silence(4224)
+    assert !s.people[0].alternate()
+}
+
+test "ET smoke grenade is an item of its own and opens four seconds after the pin" {
+    let s = Sim { game: 2, now: 2048, terrain: wire.Terrain.new([])? }
+    s.spawns.push(wire.Body { x: 0.0, y: 0.0, z: 0.0 }); s.angles.push(0.0)
+    s.join(1); s.spawn(0)
+    s.people[0].p.role = 5; s.people[0].et_spawn(); s.people[0].ability = 0; s.people[0].ready = 0
+    s.people[0].p.weapon = 28
+    s.people[0].cmd = wire.GameInput { yaw: 0.0, pitch: 0.0, buttons: 64 }; s.people[0].pressed = 64
+    s.now += 1; s.fire(0)
+    s.people[0].cmd.buttons = 0; s.people[0].pressed = 0
+    let pin = s.now
+    while s.missiles.is_empty() && s.now < pin+256 { s.now += 1; s.fire(0) }
+    assert s.now >= pin+32 && s.now <= pin+34 && s.missiles[0].shot.weapon == 28 && s.missiles[0].damage == 0
+    assert s.missiles[0].expires == pin+512 && s.people[0].ability == s.now+3840
+    while s.smoke.is_empty() && s.now < pin+600 { s.now += 1; s.fly() }
+    assert s.now == pin+512
+}

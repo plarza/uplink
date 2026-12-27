@@ -1,0 +1,61 @@
+namespace uplink
+
+test "Fun keeps the voice channel, streams and chat when switching or leaving maps" {
+    let a = scene()
+    let c = a.conns[0]
+    let lines = c.tabs[0].lines.len()
+    c.membership(2, 13)
+    c.membership(2, 13)
+    assert c.playing.len() == 1 && c.arena == wire.NO_MAP
+    c.membership(1, 13)
+    assert c.arena == 13 && c.playing.len() == 2
+    c.snapshot = wire.GameFrame { tick: 4 }
+    c.membership(1, 0)
+    assert c.arena == 0 && c.snapshot.tick == 0
+    c.membership(2, wire.NO_MAP)
+    assert c.playing.len() == 1 && c.arena == 0
+    c.membership(1, wire.NO_MAP)
+    assert c.playing.is_empty() && c.here() == 1
+    assert c.tabs[0].lines.len() == lines && c.clients[1].showing.len() == 1
+}
+
+test "Fun ignores late frames and never announces membership changes" {
+    let a = scene()
+    let before = a.conns[0].tabs[0].lines.len()
+    a.net_news(1,.Heard { down: .Playing { id: 1, map: 13 } })
+    a.net_news(1,.Heard { down: .Playing { id: 2, map: 13 } })
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(wire.encode_frame(wire.GameFrame { tick: 128 }))
+    a.net_news(1,.Game { map: 13, data: bytes.clone() })
+    assert a.conns[0].snapshot.tick == 128
+    a.net_news(1,.Heard { down: .Playing { id: 1, map: 275 } })
+    a.net_news(1,.Game { map: 13, data: move bytes })
+    assert a.conns[0].snapshot.tick == 0 && a.sounds.is_empty()
+    assert a.conns[0].tabs[0].lines.len() == before
+}
+
+test "Fun catalog has unique lobby ids and a working map zero" {
+    assert map_name(0) == "q3ctf1" && map_name(13) == "q3dm17" && map_name(275) == "de_dust2"
+    assert map_name(514) == "goldrush" && map_name(768) == "2fort"
+    let ids: Vec<u16> = []
+    for m in GAME_MAPS {
+        assert !ids.contains(m.0) && !m.1.is_empty() && m.0 != wire.NO_MAP
+        ids.push(m.0)
+    }
+}
+
+// Left and right as measured in ioquake3's own recorded output, 27 December
+// 2026: a loop of q3dm0 from six places and rocket blasts at three distances.
+test "q3 sounds are as loud and as far to the side as the original's" {
+    let hum: [[f32; 7]; 6] = [[-1128.0,-1540.0,99.0,0.0,0.097,0.621,0.0],[-1121.0,-1400.0,99.0,0.0,0.008,0.623,0.0],[-1124.0,-1100.0,99.0,0.0,0.0,0.465,0.0],
+        [-1152.0,-1068.0,99.0,90.0,0.221,0.221,0.0],[-1183.0,-1100.0,99.0,-180.0,0.465,0.0,0.0],[-1116.0,-450.0,99.0,0.0,0.0,0.095,0.0]]
+    for m in hum {
+        let e = q3_ear(wire.GamePlayer { x: m[0], y: m[1], z: m[2]-50.0, yaw: m[3] })
+        let (l,r) = e.gains(-1152.0,-1600.0,48.0)
+        assert std.f32.abs(l*0.71-m[4]) < 0.01 && std.f32.abs(r*0.71-m[5]) < 0.01
+    }
+    for m in [[176.0f32,0.45],[90.0,0.41],[13.0,0.378]] {
+        let (l,r) = q3_ear(wire.GamePlayer { x: m[0], y: -232.0 }).gains(383.0,-232.0,42.0)
+        assert l == r && std.f32.abs(l-m[1]) < 0.01
+    }
+}

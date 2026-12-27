@@ -1,0 +1,269 @@
+namespace gamerender
+
+/// What a player painted: triangles of the world cut to the logo, ready to
+/// draw, with the light of the wall they lie on. A new one takes the place of
+/// the last, and a new map starts clean.
+// `owner` is the door it is on, from one, and `near` how close its face came.
+struct Spray { id: u16, x: f32, y: f32, z: f32, due: u64, ink: u32, logo: u64, parts: Vec<(mac.Obj,Vec<u8>)> = [], laid: bool = false, owner: u64 = 0, near: f32 = 64.0, nx: f32, ny: f32, nz: f32 }
+struct Sprays { cans: Option<mac.Obj> = .None, pipeline: Option<mac.Obj> = .None, all: Vec<Spray> = [] }
+
+/// The colours of the original's menu, orange first.
+const INKS: [u32; 9] = [0xff7818,0xe1b418,0x003cff,0x00a7ff,0x00a700,0xff2b00,0x7b4900,0x646464,0x242424]
+
+priv fn Sprays.open(mut o: Sprays, device: mac.Obj, dir: str) -> bool needs { mac.Sys, Metal } {
+    if o.pipeline.is_some() { return true }
+    let .Some(data) = uplink.atlas_bytes("$dir/../hud/sprays.mask",262144) else { return false }
+    let err = mac.Out { raw: 0 }
+    let .Some(lib) = game_library(device,SOURCE,mut err) else { return false }
+    defer mac.Sys.release(lib)
+    let .Some(v) = mac.Sys.function(lib,mac.text("spray_vertex")) else { return false }
+    defer mac.Sys.release(v)
+    let .Some(f) = mac.Sys.function(lib,mac.text("spray_fragment")) else { return false }
+    defer mac.Sys.release(f)
+    let d = mac.Sys.new(mac.Sys.c_pipeline())
+    defer mac.Sys.release(d)
+    mac.Sys.set_vertex(d,v)
+    mac.Sys.set_fragment(d,f)
+    Metal.depth_format(d,252)
+    let a = mac.Sys.slot(mac.Sys.attachments(d),0)
+    mac.Sys.set_format(a,80)
+    mac.Sys.set_blend(a,true)
+    mac.Sys.set_src_rgb(a,1); mac.Sys.set_dst_rgb(a,5)
+    mac.Sys.set_src_alpha(a,1); mac.Sys.set_dst_alpha(a,5)
+    let desc = mac.Sys.describe_texture(mac.Sys.c_texture(),10,512,512,false)
+    let .Some(t) = mac.Sys.texture(device,desc) else { return false }
+    mac.Sys.fill(t,mac.Region { x: 0,y: 0,z: 0,w: 512,h: 512,d: 1 },0,data,512)
+    let .Some(made) = mac.Sys.pipeline(device,d,mut err) else { mac.Sys.release(t); return false }
+    o.cans = .Some(t); o.pipeline = .Some(made)
+    true
+}
+
+fn Sprays.close(o: Sprays) needs { mac.Sys } {
+    if o.cans is .Some(t) { mac.Sys.release(t) }
+    if o.pipeline is .Some(p) { mac.Sys.release(p) }
+}
+
+/// The server repeats a spray for a second. It counts once.
+fn Sprays.hear(mut o: Sprays, frame: wire.GameFrame, now: u64) {
+    for a in frame.shots {
+        if a.weapon != wire.GOLD_SPRAY { continue }
+        let .Some((mark,choice)) = a.spray() else { continue }
+        if o.all.view_of().any({ s => s.id == a.id && s.x == a.x && s.y == a.y && s.z == a.z }) { continue }
+        o.all.retain { s => s.id != a.id }
+        o.all.push(Spray { id: a.id, x: a.x, y: a.y, z: a.z, due: now+100000000, ink: INKS[(choice/64).to_u64()], logo: (choice%64).to_u64(), nx: mark.vx, ny: mark.vy, nz: mark.vz })
+    }
+}
+
+/// Cut to its square, one corner list of [x,y,z,u,v,s,t] at a time.
+priv fn spray_cut(move poly: Vec<[f32; 7]>) -> Vec<[f32; 7]> {
+    let poly = poly
+    for edge in 0..4u64 {
+        let k = 3+edge/2
+        let next: Vec<[f32; 7]> = []
+        for j in 0..poly.len() {
+            let (a,b) = (poly[j],poly[(j+1)%poly.len()])
+            let (da,db) = if edge%2 == 0 { (a[k],b[k]) } else { (1.0-a[k],1.0-b[k]) }
+            if da >= 0.0 { next.push(a) }
+            if (da >= 0.0) != (db >= 0.0) {
+                let f = da/(da-db)
+                let c = a
+                for i in 0..7u64 { c[i] = a[i]+(b[i]-a[i])*f }
+                next.push(c)
+            }
+        }
+        poly = move next
+        if poly.len() < 3 { return [] }
+    }
+    move poly
+}
+
+/// Every triangle of the mesh within four units of the wall's plane that faces
+/// the same way, cut to 64 units about the middle.
+fn Spray.lay(mut s: Spray, mesh: [u8], first: u64, count: u64, mut out: Vec<u8>) {
+    let n = [s.nx,s.ny,s.nz]
+    // Upright on a wall, and along the map on a floor or a ceiling.
+    let u: [f32; 3] = if std.f32.abs(s.nz) > 0.9 { [1.0,0.0,0.0] } else { let l = std.f32.sqrt(s.nx*s.nx+s.ny*s.ny); [0.0-s.ny/l,s.nx/l,0.0] }
+    let v = [n[1]*u[2]-n[2]*u[1],n[2]*u[0]-n[0]*u[2],n[0]*u[1]-n[1]*u[0]]
+    if std.f32.abs(s.nz) > 0.9 && v[1] < 0.0 { for i in 0..3u64 { v[i] = 0.0-v[i] } }
+    let (ox,oy) = ((s.logo%8*64).to_f32(),(s.logo/8*64).to_f32())
+    let p = [s.x,s.y,s.z]
+    for i in first/3..(first+count)/3 {
+        let at = i*96
+        if at+96 > mesh.len() { return }
+        let q: [f32; 9] = [0.0; 9]
+        let far = false
+        for c in 0..3u64 {
+            let (a,b,d) = (brush_float(mesh,at+4*c)-p[c],brush_float(mesh,at+32+4*c)-p[c],brush_float(mesh,at+64+4*c)-p[c])
+            if (a > 46.0 && b > 46.0 && d > 46.0) || (a < -46.0 && b < -46.0 && d < -46.0) { far = true; break }
+            q[c] = a; q[3+c] = b; q[6+c] = d
+        }
+        if far { continue }
+        let (a,b) = ([q[3]-q[0],q[4]-q[1],q[5]-q[2]],[q[6]-q[0],q[7]-q[1],q[8]-q[2]])
+        let m = [a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]]
+        let len = std.f32.sqrt(m[0]*m[0]+m[1]*m[1]+m[2]*m[2])
+        if len < 0.001 || std.f32.abs(m[0]*n[0]+m[1]*n[1]+m[2]*n[2]) < 0.9*len || std.f32.abs(q[0]*m[0]+q[1]*m[1]+q[2]*m[2]) > 4.0*len { continue }
+        let poly: Vec<[f32; 7]> = []
+        for j in 0..3u64 {
+            let e = [q[3*j],q[3*j+1],q[3*j+2]]
+            poly.push([e[0]+p[0],e[1]+p[1],e[2]+p[2],0.5+(e[0]*u[0]+e[1]*u[1]+e[2]*u[2])/64.0,0.5-(e[0]*v[0]+e[1]*v[1]+e[2]*v[2])/64.0,
+                brush_float(mesh,at+32*j+20),brush_float(mesh,at+32*j+24)])
+        }
+        let cut = spray_cut(move poly)
+        if cut.len() < 3 { continue }
+        s.near = std.f32.min(s.near,std.f32.abs(q[0]*m[0]+q[1]*m[1]+q[2]*m[2])/len)
+        for j in 1..cut.len()-1 {
+            for c in [cut[0],cut[j],cut[j+1]] {
+                let row = std.bytes.Bytes.with_capacity(32)
+                vector(mut row,c[0],c[1],c[2],(ox+0.5+63.0*c[3])/512.0)
+                vector(mut row,(oy+0.5+63.0*c[4])/512.0,c[5],c[6],0.0)
+                for x in row.view_of() { out.push(x) }
+            }
+        }
+        if out.len() >= 65536 { return }
+    }
+}
+
+/// The same without its triangles.
+priv fn Spray.bare(s: Spray) -> Spray { Spray { id: s.id, x: s.x, y: s.y, z: s.z, due: s.due, ink: s.ink, logo: s.logo, near: s.near, nx: s.nx, ny: s.ny, nz: s.nz } }
+
+/// From where a door stands back to where its faces are kept.
+priv fn Spray.settle(mut s: Spray, brush: [u8]) {
+    let phase = brush_float(brush,12)
+    let (px,py,pz) = (brush_float(brush,16),brush_float(brush,20),brush_float(brush,24))
+    let k = 0.0-phase*0.01745329252
+    let (ax,ay,az) = (brush_float(brush,32)*k,brush_float(brush,36)*k,brush_float(brush,40)*k)
+    let q = spray_turn([s.x-phase*brush_float(brush,0)-px,s.y-phase*brush_float(brush,4)-py,s.z-phase*brush_float(brush,8)-pz],[ax,ay,az])
+    s.x = q[0]+px; s.y = q[1]+py; s.z = q[2]+pz
+    let n = spray_turn([s.nx,s.ny,s.nz],[ax,ay,az])
+    s.nx = n[0]; s.ny = n[1]; s.nz = n[2]
+}
+
+/// A vector turned about an axis by its length in radians.
+priv fn spray_turn(q: [f32; 3], a: [f32; 3]) -> [f32; 3] {
+    let t = std.f32.sqrt(a[0]*a[0]+a[1]*a[1]+a[2]*a[2])
+    if t == 0.0 { return q }
+    let n = [a[0]/t,a[1]/t,a[2]/t]
+    let (c,s) = (std.f32.cos(t),std.f32.sin(t))
+    let d = (n[0]*q[0]+n[1]*q[1]+n[2]*q[2])*(1.0-c)
+    [q[0]*c+(n[1]*q[2]-n[2]*q[1])*s+n[0]*d,q[1]*c+(n[2]*q[0]-n[0]*q[2])*s+n[1]*d,q[2]*c+(n[0]*q[1]-n[1]*q[0])*s+n[2]*d]
+}
+
+/// After the world and before whatever burns or smokes in front of it.
+fn sprays_draw(mut r: Renderer, e: mac.Obj, scene: game_host.Scene) needs { mac.Sys, Metal } {
+    let now = std.perf.now_ns()
+    r.sprays.hear(scene.snapshot,now)
+    if r.sprays.all.is_empty() { return }
+    if !r.sprays.open(r.device,r.dir) { return }
+    let .Some(pipe) = r.sprays.pipeline else { return }
+    if r.fx.is_none() { return }
+    let ready = false
+    for i in 0..r.sprays.all.len() {
+        if r.sprays.all[i].due > now { continue }
+        ready = true
+        if r.sprays.all[i].laid { continue }
+        let n = mac.Sys.length(r.mesh)
+        let mesh = Vec.filled(n,0u8)
+        let _ = mac.Sys.copy_out(mut mesh,Metal.room(r.mesh),mac.size(n))
+        // The face it met, of the map or of one door, is the nearest. A door is
+        // painted where it stands at rest and takes the paint with it.
+        let owners: Vec<u64> = []
+        for k in 0..r.world {
+            let owner = if r.starts.lookup(r.batches[k].id) is .Some(lo) { r.layers[lo].owner } else { 0u64 }
+            if !owners.contains(owner) { owners.push(owner) }
+        }
+        let s = r.sprays.all[i].bare()
+        for owner in owners {
+            let at = s.bare()
+            at.owner = owner; at.near = 64.0
+            if owner != 0 {
+                if !stand_brush(mut r,e,owner,scene) { continue }
+                at.settle(r.scratch.view_of())
+            }
+            for k in 0..r.world {
+                let b = r.batches[k]
+                if (if r.starts.lookup(b.id) is .Some(lo) { r.layers[lo].owner } else { 0u64 }) != owner { continue }
+                let out: Vec<u8> = []
+                at.lay(mesh,b.first,b.count,mut out)
+                if !out.is_empty() { at.parts.push((b.material.light,move out)) }
+            }
+            if at.near < s.near-0.25 { s.near = at.near; s.owner = owner; s.parts = move at.parts }
+        }
+        s.laid = true
+        r.sprays.all[i] = move s
+    }
+    if !ready { return }
+    mac.Sys.use_pipeline(e,pipe)
+    if r.fx is .Some(fx) { Metal.use_depth(e,fx.depth) }
+    mac.Sys.use_texture(e,r.sprays.cans,0)
+    if r.tone.len() > 0 { mac.fragment_bytes(e,r.tone,r.tone.len(),0) }
+    if r.lighting is .Some(light) { mac.Sys.fragment_buffer(e,light,0,2) }
+    let all = std.mem.replace(mut r.sprays.all,[])
+    for s in all {
+        if !s.laid || s.parts.is_empty() { continue }
+        if s.owner == 0 { place_brush(mut r.scratch,e,[0.0,0.0,0.0],[0.0,0.0,0.0],0.0) } else if !stand_brush(mut r,e,s.owner,scene) { continue }
+        r.scratch.clear()
+        vector(mut r.scratch,(s.ink>>16).to_f32()/255.0,(s.ink>>8&255).to_f32()/255.0,(s.ink&255).to_f32()/255.0,0.0)
+        mac.vertex_bytes(e,r.scratch,16,2)
+        for part in s.parts {
+            mac.Sys.use_texture(e,.Some(part.0),1)
+            let at = 0u64
+            while at < part.1.len() {
+                // 42 triangles are what fits in one go.
+                let size = std.num.min(4032,part.1.len()-at)
+                r.scratch.clear()
+                r.scratch.push_bytes(part.1.view_of()[at..at+size])
+                mac.vertex_bytes(e,r.scratch,size,0)
+                mac.Sys.draw(e,3,0,size/32,1,0)
+                at += size
+            }
+        }
+    }
+    r.sprays.all = move all
+}
+
+test "a spray is cut at the end of its wall and stands upright on it" {
+    // One wall facing +x that ends 16 units to the side of the middle.
+    let raw = std.bytes.Bytes.new()
+    for c in [(0.0f32,-16.0f32,0.0f32),(0.0,512.0,0.0),(0.0,-16.0,512.0)] { vector(mut raw,c.0,c.1,c.2,0.0); vector(mut raw,0.0,c.1/512.0,c.2/512.0,0.0) }
+    let mesh: Vec<u8> = []
+    for x in raw.view_of() { mesh.push(x) }
+    let s = Spray { id: 0, x: 0.125, y: 0.0, z: 64.0, due: 0, ink: 0, logo: 0, nx: 1.0, ny: 0.0, nz: 0.0 }
+    let out: Vec<u8> = []
+    s.lay(mesh,0,3,mut out)
+    assert out.len() >= 192 && out.len()%96 == 0
+    for i in 0..out.len()/32 {
+        let (y,z,u,v) = (brush_float(out,32*i+4),brush_float(out,32*i+8),brush_float(out,32*i+12),brush_float(out,32*i+16))
+        assert y >= -16.001 && y <= 32.001 && z >= 31.999 && z <= 96.001
+        // Whoever faces the wall has +y on the right, and the top of the logo is up.
+        assert std.f32.abs(u*512.0-(0.5+63.0*(0.5+y/64.0))) < 0.01 && std.f32.abs(v*512.0-(0.5+63.0*(0.5-(z-64.0)/64.0))) < 0.01
+        assert std.f32.abs(brush_float(out,32*i+20)-y/512.0) < 0.0001
+    }
+    let away: Vec<u8> = []
+    s.nx = 0.0; s.ny = 1.0
+    s.lay(mesh,0,3,mut away)
+    assert away.is_empty()
+}
+
+test "a spray is taken once a time and a new one replaces it" {
+    let o = Sprays {}
+    let frame = wire.GameFrame { tick: 4 }
+    frame.shots.push(wire.GameShot { id: 3, weapon: wire.GOLD_SPRAY, x: 1.0, vz: 1.0 })
+    o.hear(frame,0); o.hear(frame,8)
+    assert o.all.len() == 1 && o.all[0].due == 100000000
+    frame.shots[0].x = 2.0
+    o.hear(frame,16)
+    assert o.all.len() == 1 && o.all[0].x == 2.0
+    frame.shots[0].x = 3.0; frame.shots[0].vz = 0.0
+    o.hear(frame,16)
+    assert o.all[0].x == 2.0
+}
+
+test "a spray on an open door goes back to where the door is at rest" {
+    // Open by 90 degrees about (10,0,0) and lifted by 8.
+    let b = std.bytes.Bytes.new()
+    vector(mut b,0.0,0.0,8.0,1.0); vector(mut b,10.0,0.0,0.0,1.0); vector(mut b,0.0,0.0,90.0,1.0)
+    let s = Spray { id: 0, x: 10.0, y: 5.0, z: 28.0, due: 0, ink: 0, logo: 0, nx: 1.0, ny: 0.0, nz: 0.0 }
+    s.settle(b.view_of())
+    assert std.f32.abs(s.x-15.0) < 0.001 && std.f32.abs(s.y) < 0.001 && std.f32.abs(s.z-20.0) < 0.001
+    assert std.f32.abs(s.nx) < 0.001 && std.f32.abs(s.ny+1.0) < 0.001
+}

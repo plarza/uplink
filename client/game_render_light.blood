@@ -1,0 +1,209 @@
+namespace gamerender
+
+// Light on characters, items and weapons, worked out once for each model on the
+// processor from the map's own light data and handed to the vertex shader.
+//
+//   ULG1  the light grid of an id map, trilinear, as tr_light.c samples it
+//   UGL1  the floors of a GoldSrc map, as R_LightPoint reads them, with its sun
+@derive(Copy) pub struct Light {
+    kind: f32, ambient: (f32,f32,f32), direct: (f32,f32,f32)
+    // Towards the light.
+    dir: (f32,f32,f32)
+}
+fn unlit() -> Light { Light { kind: 0.0, ambient: (1.0,1.0,1.0), direct: (0.0,0.0,0.0), dir: (0.0,0.0,1.0) } }
+const GOLD_LIGHT: u32 = 0x314c4755
+const GRID_LIGHT: u32 = 0x31474c55
+
+fn near_unit(v: (f32,f32,f32)) -> (f32,f32,f32) {
+    let n = std.f32.sqrt(v.0*v.0+v.1*v.1+v.2*v.2)
+    if n < 0.000001 { (0.0,0.0,1.0) } else { (v.0/n,v.1/n,v.2/n) }
+}
+
+// Enemy Territory halves the ambient part, caps each sample at full light
+// before mixing them, and gives a minimum only to what asks for one.
+fn grid_light(d: [u8], x: f32, y: f32, z: f32, share: f32 = 0.6, least: f32 = 0.125, capped: bool = false) -> Light {
+    let size = [std.bytes.load_u32_le(d,4).to_u64(),std.bytes.load_u32_le(d,8).to_u64(),std.bytes.load_u32_le(d,12).to_u64()]
+    if size[0]*size[1]*size[2] == 0 { return unlit() }
+    let base = 48+48*std.bytes.load_u32_le(d,28).to_u64()
+    let at = [x,y,z]
+    let cell = [0u64,0u64,0u64]
+    let part = [0.0f32,0.0f32,0.0f32]
+    for i in 0..3u64 {
+        let v = std.f32.clamp((at[i]-brush_float(d,16+4*i))/brush_float(d,32+4*i),0.0,(size[i]-1).to_f32())
+        cell[i] = v.to_u64()
+        part[i] = v-cell[i].to_f32()
+    }
+    let sum = [0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32]
+    let way = [0.0f32,0.0f32,0.0f32]
+    let total = 0.0f32
+    for corner in 0..8u64 {
+        let k = 0u64
+        let w = 1.0f32
+        let stride = 1u64
+        for i in 0..3u64 {
+            let bit = (corner>>i)&1
+            w *= if bit == 1 { part[i] } else { 1.0-part[i] }
+            k += std.num.min(cell[i]+bit,size[i]-1)*stride
+            stride *= size[i]
+        }
+        let p = base+8*k
+        // Cells inside walls hold nothing and take no part.
+        if w <= 0.0 || d[p].to_u64()+d[p+1].to_u64()+d[p+2].to_u64() == 0 { continue }
+        total += w
+        let (lit,beam): (f32,f32) = (std.num.max(d[p],std.num.max(d[p+1],d[p+2])).to_f32(),std.num.max(d[p+3],std.num.max(d[p+4],d[p+5])).to_f32())
+        let tone = if capped { [63.75/std.f32.max(63.75,lit),63.75/std.f32.max(63.75,beam)] } else { [1.0f32,1.0] }
+        for i in 0..6u64 { sum[i] += w*d[p+i].to_f32()*tone[i/3] }
+        let lng = d[p+6].to_f32()*0.0245436926
+        let lat = d[p+7].to_f32()*0.0245436926
+        way[0] += w*std.f32.cos(lat)*std.f32.sin(lng)
+        way[1] += w*std.f32.sin(lat)*std.f32.sin(lng)
+        way[2] += w*std.f32.cos(lng)
+    }
+    if total <= 0.0 { return unlit() }
+    // Two overbright bits, one kept for the display curve the world also has.
+    let gain = 4.0/255.0/total
+    let a = (sum[0]*gain*share+least,sum[1]*gain*share+least,sum[2]*gain*share+least)
+    Light { kind: 1.0, ambient: (std.f32.min(a.0,1.0),std.f32.min(a.1,1.0),std.f32.min(a.2,1.0)),
+        direct: (sum[3]*gain,sum[4]*gain,sum[5]*gain), dir: near_unit((way[0],way[1],way[2])) }
+}
+
+fn floor_light(d: [u8], x: f32, y: f32, z: f32) -> Light {
+    let nx = std.bytes.load_u32_le(d,4).to_u64()
+    let ny = std.bytes.load_u32_le(d,8).to_u64()
+    if nx*ny == 0 { return unlit() }
+    let step = brush_float(d,32)
+    let cx = std.f32.clamp((x-brush_float(d,16))/step+0.5,0.0,(nx-1).to_f32()).to_u64()
+    let cy = std.f32.clamp((y-brush_float(d,20))/step+0.5,0.0,(ny-1).to_f32()).to_u64()
+    let table = 80
+    let rows = table+4*(nx*ny+1)
+    let best: Option<u64> = .None
+    // The column under the model, else the nearest beside it that has a floor.
+    for ring in [(0i64,0i64),(1,0),(-1,0),(0,1),(0,-1),(1,1),(-1,-1),(1,-1),(-1,1)] {
+        let (px,py) = (cx.to_i64()+ring.0,cy.to_i64()+ring.1)
+        if px < 0 || py < 0 || px >= nx.to_i64() || py >= ny.to_i64() { continue }
+        let c = py.to_u64()*nx+px.to_u64()
+        for i in std.bytes.load_u32_le(d,table+4*c).to_u64()..std.bytes.load_u32_le(d,table+4*c+4).to_u64() {
+            let h = std.bytes.load_u16_le(d,rows+8*i).to_i16().to_f32()
+            if h <= z+1.0 { best = .Some(rows+8*i); break }
+        }
+        if best.is_some() { break }
+    }
+    let .Some(p) = best else { return unlit() }
+    let c = (d[p+4].to_f32()/255.0,d[p+5].to_f32()/255.0,d[p+6].to_f32()/255.0)
+    let (dx,dy) = (d[p+2].to_i8().to_f32()/127.0,d[p+3].to_i8().to_f32()/127.0)
+    // The samples' slope points against the light's travel; without one it falls straight down.
+    let to = near_unit((-dx,-dy,std.f32.sqrt(std.f32.max(0.0,1.0-dx*dx-dy*dy))))
+    if d[p+7] != 0 {
+        c = (brush_float(d,64)/255.0,brush_float(d,68)/255.0,brush_float(d,72)/255.0)
+        to = near_unit((-brush_float(d,48),-brush_float(d,52),-brush_float(d,56)))
+    }
+    // R_StudioDynamicLight: nine tenths of the light has a direction.
+    let total = std.f32.min(1.0,std.f32.max(c.0,std.f32.max(c.1,c.2)))
+    if total <= 0.0 { return Light { kind: 2.0, ambient: (0.0,0.0,0.0), direct: (0.0,0.0,0.0), dir: to } }
+    let rest = std.f32.min(0.1*total,0.5)
+    let shade = std.f32.min(0.9*total,1.0-rest)
+    let k = 1.0/std.f32.max(c.0,std.f32.max(c.1,c.2))
+    Light { kind: 2.0, ambient: (c.0*k*rest,c.1*k*rest,c.2*k*rest), direct: (c.0*k*shade,c.1*k*shade,c.2*k*shade), dir: to }
+}
+
+/// GoldSrc maps that keep half range in their light textures say so here, and
+/// the world shader doubles them. Doubling in the texture clipped sunlight.
+fn light_range(d: [u8]) -> f32 {
+    if d.len() >= 80 && std.bytes.load_u32_le(d,0) == GOLD_LIGHT && std.f32.from_bits(std.bytes.load_u32_le(d,24)) == 1.0 { 2.0 } else { 1.0 }
+}
+
+pub fn light_at(d: [u8], x: f32, y: f32, z: f32) -> Light {
+    if d.len() < 48 { return unlit() }
+    if std.bytes.load_u32_le(d,0) == GOLD_LIGHT { floor_light(d,x,y,z) } else { grid_light(d,x,y,z) }
+}
+
+fn et_light_at(d: [u8], x: f32, y: f32, z: f32, least: f32) -> Light {
+    if d.len() < 48 || std.bytes.load_u32_le(d,0) != GRID_LIGHT { return unlit() }
+    grid_light(d,x,y,z,0.5,least,true)
+}
+
+fn use_light(mut b: std.bytes.Bytes, e: mac.Obj, l: Light) needs { mac.Sys } {
+    b.clear()
+    vector(mut b,l.ambient.0,l.ambient.1,l.ambient.2,l.kind)
+    vector(mut b,l.direct.0,l.direct.1,l.direct.2,0.0)
+    vector(mut b,l.dir.0,l.dir.1,l.dir.2,0.0)
+    mac.vertex_bytes(e,b,48,7)
+}
+
+fn valid_floors(d: [u8]) -> bool {
+    if d.len() < 80 { return false }
+    let cells = std.bytes.load_u32_le(d,4).to_u64()*std.bytes.load_u32_le(d,8).to_u64()
+    let floors = std.bytes.load_u32_le(d,12).to_u64()
+    if cells > 16777216 || d.len() != 80+4*(cells+1)+8*floors || !(brush_float(d,32) > 0.0) { return false }
+    let last = 0u64
+    for i in 0..cells+1 {
+        let n = std.bytes.load_u32_le(d,80+4*i).to_u64()
+        if n < last || n > floors { return false }
+        last = n
+    }
+    true
+}
+
+/// One packed normal for each vertex, smooth wherever faces meet at less than
+/// sixty degrees, pointing out of the model whichever way it was wound.
+/// A model may bring its own normals: four signed bytes a corner, in mesh order.
+fn exact_normals(path: str, vertices: u64) -> Option<Vec<u8>> needs { mac.Sys, Metal } {
+    let .Some(file) = Metal.data(Metal.data_class(),mac.text("$path/normals.bin")) else { return .None }
+    if mac.Sys.length(file) != 4*vertices { return .None }
+    let out = Vec.filled(4*vertices,0u8)
+    let _ = mac.Sys.copy_out(mut out,Metal.bytes(file),mac.size(4*vertices))
+    .Some(move out)
+}
+
+pub fn smooth_normals(mesh: [u8]) -> Vec<u8> {
+    let n = mesh.len()/32
+    let faces: Vec<f32> = Vec.with_capacity(n)
+    let volume = 0.0f32
+    let o = (brush_float(mesh,0),brush_float(mesh,4),brush_float(mesh,8))
+    for t in 0..n/3 {
+        let p = [0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32]
+        for i in 0..9u64 { p[i] = brush_float(mesh,96*t+32*(i/3)+4*(i%3)) }
+        let (ax,ay,az) = (p[3]-p[0],p[4]-p[1],p[5]-p[2])
+        let (bx,by,bz) = (p[6]-p[0],p[7]-p[1],p[8]-p[2])
+        let (x,y,z) = (ay*bz-az*by,az*bx-ax*bz,ax*by-ay*bx)
+        volume += (p[0]-o.0)*x+(p[1]-o.1)*y+(p[2]-o.2)*z
+        faces.push(x); faces.push(y); faces.push(z)
+    }
+    let sign: f32 = if volume < 0.0 { -1.0 } else { 1.0 }
+    let room = 64u64
+    while room < n*2 { room *= 2 }
+    let heads: Vec<u32> = Vec.filled(room,0u32)
+    let next: Vec<u32> = Vec.filled(n,0u32)
+    let slots: Vec<u64> = Vec.with_capacity(n)
+    for v in 0..n {
+        let (a,b,c) = (std.bytes.load_u32_le(mesh,32*v).to_u64(),std.bytes.load_u32_le(mesh,32*v+4).to_u64(),std.bytes.load_u32_le(mesh,32*v+8).to_u64())
+        let h = ((a.wrapping_mul(0x9e3779b97f4a7c15)^b).wrapping_mul(0xc2b2ae3d27d4eb4f)^c).wrapping_mul(0x9e3779b97f4a7c15)>>32
+        let s = h%room
+        while heads[s] != 0 {
+            let q = (heads[s]-1).to_u64()
+            if std.bytes.load_u32_le(mesh,32*q).to_u64() == a && std.bytes.load_u32_le(mesh,32*q+4).to_u64() == b && std.bytes.load_u32_le(mesh,32*q+8).to_u64() == c { break }
+            s = (s+1)%room
+        }
+        next[v] = heads[s]
+        heads[s] = v.to_u32()+1
+        slots.push(s)
+    }
+    let out: Vec<u8> = Vec.with_capacity(4*n)
+    for v in 0..n {
+        let f = v/3*3
+        let (fx,fy,fz) = (faces[f],faces[f+1],faces[f+2])
+        let len = std.f32.sqrt(fx*fx+fy*fy+fz*fz)
+        let (x,y,z) = (0.0f32,0.0f32,0.0f32)
+        let q = heads[slots[v]]
+        while q != 0 {
+            let g = (q-1).to_u64()/3*3
+            let (gx,gy,gz) = (faces[g],faces[g+1],faces[g+2])
+            if (fx*gx+fy*gy+fz*gz)*2.0 >= len*std.f32.sqrt(gx*gx+gy*gy+gz*gz) { x += gx; y += gy; z += gz }
+            q = next[(q-1).to_u64()]
+        }
+        let u = near_unit((x*sign,y*sign,z*sign))
+        for c in [u.0,u.1,u.2] { out.push((c*127.0).to_i8().to_u8()) }
+        out.push(0)
+    }
+    out
+}

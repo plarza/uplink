@@ -1,0 +1,264 @@
+namespace uplinkd
+
+/// Loadout preferences survive death. Magazines, reserves, and recoil reset.
+@derive(Copy)
+struct CsKit { primary: u8 = 0, sidearm: u8 = 0 }
+
+struct CsState {
+    kit: CsKit = CsKit {}
+    issued: u64 = 0, click: u64 = 0, reserve: [u16; 32] = [0;32]
+    sniper_loss: f32 = 1.0, pistol_loss: f32 = 0.0
+    up: f32 = 0.0, side: f32 = 0.0, left: bool = false
+    aim_up: f32 = 0.0, aim_side: f32 = 0.0, spread: f32 = 0.0
+    air_until: u64 = 0, drown: u16 = 2, fade: u64 = 0, alpha: f32 = 0.0
+    pain: u64 = 0, bearing: u16 = 0
+    actor: wire.CsActor = wire.CsActor {}, pose: wire.CsPose = wire.CsPose {}
+    radio: u8 = 0, radio_until: u64 = 0
+    part: u32 = 0, fall: u16 = 0, blast: wire.GameShot = wire.GameShot {}
+    slash: u64 = 0, swap: u64 = 0, follow: bool = false
+    shots: u16 = 0, held: bool = false, calm: u64 = 0, accuracy: f32 = 0.2
+    pin: u64 = 0, stab: bool = false, head: bool = false
+    // Who ended this life and with what, and the flashlight with its charge.
+    killer: u16 = 0, cause: u8 = 0, lamp: bool = false, charge: u16 = 100, lamp_at: u64 = 0, lamp_set: u64 = 0
+}
+
+fn Fighter.cs_issue(mut f: Fighter, w: u8) {
+    let bit = 1u64<<w.to_u64()
+    if f.cs.issued&bit == 0 {
+        f.cs.issued |= bit
+        f.cs.reserve[w.to_u64()] = wire.cs_supply(w)
+        f.rounds[w.to_u64()] = gun(1,w).clip
+    }
+}
+
+fn Fighter.cs_spawn(mut f: Fighter, kit: CsKit) {
+    f.cs.kit = kit
+    let primary: u8 = if kit.primary != 0 { kit.primary } else if f.p.role == 2 { 4 } else { 3 }
+    let pistol: u8 = if kit.sidearm != 0 { kit.sidearm } else if f.p.role == 2 { 2 } else { 10 }
+    f.equip(1,[primary,pistol,1,9,27,28])
+    f.p.armor = 100
+}
+
+fn Fighter.cs_snapshot(f: Fighter) -> u64 {
+    // The dead have no magazine and no aim. Their lanes name the killer.
+    if f.p.health == 0 { return (if f.cs.head { wire.CS_HEAD } else { 0 }) | f.cs.cause.to_u64()<<32 | f.cs.killer.to_u64()<<40 }
+    let state = f.b.cs_fatigue.to_u64()<<56
+    if f.cs.pin != 0 { state |= wire.CS_PIN }
+    if f.cs.stab { state |= wire.CS_STAB }
+    if f.cs.head { state |= wire.CS_HEAD }
+    state | wire.cs_status(f.cs.reserve[f.p.weapon.to_u64()],f.cs.up,f.cs.side)
+}
+
+fn Fighter.cs_load(mut f: Fighter, spec: Gun) {
+    let index = f.p.weapon.to_u64()
+    let need = if spec.shell != 0 { spec.cost } else { spec.clip-f.rounds[index] }
+    let count = std.num.min(need,f.cs.reserve[index])
+    f.rounds[index] += count
+    f.cs.reserve[index] -= count
+    f.cs.shots = 0
+    f.fired = 0
+}
+
+fn Fighter.cs_draw(mut f: Fighter, w: u8, now: u64) {
+    let slot = wire.cs_slot(w)
+    if slot <= 2 && !wire.cs_owned(f.p.owned,w) {
+        let old = wire.cs_select(f.p.owned,slot,0)
+        f.p.owned &= ~(1u64<<old.to_u64())
+        f.p.owned |= 1u64<<w.to_u64()
+        if slot == 1 { f.cs.kit.primary = w } else { f.cs.kit.sidearm = w }
+        f.cs_issue(w)
+    }
+    f.p.weapon = w
+    f.cs.pin = 0
+    f.reload = 0
+    f.burst = 0
+    f.cs.shots = 0
+    f.fired = 0
+    f.flash = 0
+    f.ready = now+if w == 5 { 186 } else if w == 21 { 160 } else { 96 }
+}
+
+fn Fighter.cs_trigger(mut f: Fighter, now: u64, buttons: u16) -> bool {
+    f.p.flags &= 0xfc7f
+    // A point of charge lasts 1.2 seconds and comes back in a fifth of one.
+    if now >= f.cs.lamp_at && (f.cs.lamp || f.cs.charge < 100) {
+        if f.cs.lamp { f.cs.charge -= 1; f.cs.lamp = f.cs.charge != 0 } else { f.cs.charge += 1 }
+        f.cs.lamp_at = now+if f.cs.lamp { 154 } else { 26 }
+    }
+    let request = f.requested
+    if request == 32 {
+        f.requested = 0
+        if f.cs.lamp_set != 0 && now < f.cs.lamp_set+16 { f.cs.lamp_set = now; return false }
+        f.cs.lamp_set = now
+        f.cs.lamp = !f.cs.lamp && f.cs.charge != 0
+        f.cs.lamp_at = now+if f.cs.lamp { 154 } else { 26 }
+        return false
+    }
+    let w = f.p.weapon
+    let index = w.to_u64()
+    let slot = wire.cs_slot(request)
+    if wire.cs_radio(request) {
+        // The original allows one call every second and a half.
+        f.requested = 0
+        if now >= f.cs.radio_until+128 || f.cs.radio_until == 0 { f.cs.radio = request; f.cs.radio_until = now+64 }
+        return false
+    }
+    if request == 29 || request == 30 {
+        // Buying ammunition fills the reserve of the weapon in that slot.
+        f.requested = 0
+        let owned = wire.cs_select(f.p.owned,(request-28),0)
+        if owned != 0 { f.cs.reserve[owned.to_u64()] = wire.cs_supply(owned) }
+        return false
+    }
+    if request != 0 {
+        f.requested = 0
+        if request != w && (slot == 1 || slot == 2 || wire.cs_owned(f.p.owned,request)) {
+            f.cs_draw(request,now)
+            return false
+        }
+    }
+    f.cs_rest(now,buttons)
+    let spec = gun(1,w)
+    // Looking through the scope slows these two only while standing or walking.
+    if (w == 22 || w == 23) && buttons&128 != 0 && f.b.ground && f.b.vx*f.b.vx+f.b.vy*f.b.vy <= 19600.0 { spec.cycle_us = 135000 }
+    if f.reloading(1,now,buttons) {
+        let duration = spec.reload.to_u64()
+        let age = duration-std.num.min(duration,f.reload-now)
+        f.p.flags |= cs_reload_event(w,age)<<7
+        return false
+    }
+    if now < f.ready { return false }
+    if wire.cs_slot(w) == 4 {
+        if f.rounds[index] == 0 {
+            f.cs_draw(wire.cs_select(f.p.owned,1,0),now)
+            return false
+        }
+        // Pin on press, throw on release after the pull animation.
+        if f.cs.pin == 0 && buttons&64 != 0 { f.cs.pin = now+64 }
+        if f.cs.pin == 0 || now < f.cs.pin || buttons&64 != 0 { return false }
+        f.cs.pin = 0
+        if !f.discharge(1,now,64,spec) { return false }
+        if f.rounds[index] == 0 { f.p.owned &= ~(1u64<<index) }
+        return true
+    }
+    if spec.clip != 0 && f.burst == 0 && f.rounds[index] < spec.clip &&
+       (if buttons&64 == 0 { buttons&256 != 0 || f.rounds[index] == 0 } else { f.rounds[index] == 0 && (w == 8 || w == 18) }) && f.cs.reserve[index] != 0 {
+        // A shotgun starts to load by itself when fired empty.
+        if buttons&64 != 0 { f.cs.click = now }
+        f.start_reload(1,now)
+        return false
+    }
+    if spec.clip != 0 && f.rounds[index] == 0 {
+        // A held trigger clicks five times a second, a pistol's once a press.
+        // Only letting go changes the magazine.
+        if buttons&64 != 0 && (wire.cs_slot(w) != 2 || f.pressed&64 != 0) { f.cs.click = now; f.ready = now+26 }
+        return false
+    }
+    f.cs.follow = f.burst != 0
+    if !f.discharge(1,now,buttons,spec) { return false }
+    f.cs.stab = w == 1 && buttons&128 != 0
+    true
+}
+
+fn cs_throw_pitch(pitch: f32) -> f32 {
+    // A level view lobs upward ten degrees. Vertical throws stay vertical.
+    10.0+pitch*(if pitch < 0.0 { 100.0/90.0 } else { 80.0/90.0 })
+}
+
+fn Fighter.cs_flash(mut f: Fighter, a: wire.GameShot, strength: f32, now: u64) {
+    let yaw = f.cmd.yaw.to_f64()*0.017453292519943295
+    let pitch = f.cmd.pitch.to_f64()*0.017453292519943295
+    let horizontal = (a.x-f.b.x)*std.f64.cos(yaw).to_f32()+(a.y-f.b.y)*std.f64.sin(yaw).to_f32()
+    let facing = horizontal*std.f64.cos(pitch).to_f32()+(a.z-f.b.eye(1))*std.f64.sin(pitch).to_f32()
+    // Four seconds of "damage" at the centre. Facing it, the white is solid
+    // and lasts; facing away it is thinner and short.
+    let front = facing >= 0.0
+    let power = strength*4.0*128.0
+    let fade = (power*(if front { 3.0 } else { 1.75 })).to_u64()
+    let hold = (power/(if front { 1.5 } else { 3.5 })).to_u64()
+    let alpha: f32 = if front { 1.0 } else { 200.0/255.0 }
+    if f.blind > now {
+        // A second flash adds to what is left of the first and never shortens it.
+        let solid = now+f.cs.fade
+        if front && f.blind > solid { hold += f.blind-solid }
+        fade = std.num.max(fade,f.cs.fade)
+        alpha = std.f32.max(alpha,f.cs.alpha)
+    }
+    f.cs.alpha = alpha
+    f.cs.fade = std.num.max(1,fade)
+    f.blind = now+hold+fade
+}
+
+// A hit kills lateral momentum immediately. Both the flinch and the
+// resulting velocity travel in the same snapshot as health and armor.
+fn Fighter.cs_hit(mut f: Fighter, head: bool, dealt: u16, shot: wire.GameShot, now: u64) {
+    let yaw = f.cmd.yaw.to_f64()*0.017453292519943295
+    let x = std.f64.cos(yaw).to_f32()
+    let y = std.f64.sin(yaw).to_f32()
+    let front = -x*shot.vx-y*shot.vy
+    let right = -y*shot.vx+x*shot.vy
+    f.cs.bearing = if std.f32.abs(front) >= std.f32.abs(right) {
+        if front > 0.0 { 0 } else { 2 }
+    } else if right > 0.0 { 1 } else { 3 }
+    f.cs.pain = now+32
+    f.cs.head = head
+    let scale: f32 = if dealt >= 32 { 0.5 } else { 0.65 }
+    f.b.vx *= scale
+    f.b.vy *= scale
+    // Armour and helmet keep the aim steady. Bare skin sets the punch.
+    if f.p.armor == 0 {
+        f.cs.up = if head { std.f32.min(12.0,dealt.to_f32()*0.5) } else { std.f32.min(4.0,dealt.to_f32()*0.1) }
+    }
+}
+
+fn Sim.cs_credit(mut s: Sim, i: u64, owner: u64, w: u8) {
+    s.people[i].cs.cause = w
+    s.people[i].cs.killer = 0
+    for f in s.people { if f.score == owner { s.people[i].cs.killer = f.p.id; return } }
+}
+
+// Charge a landing once, before world pickups or firing. The vest does
+// not absorb impacts. Scale from a safe descent to full-health damage.
+fn Sim.cs_land(mut s: Sim, i: u64, vz: f32) {
+    if vz >= -500.0 || s.terrain.cs_wet(s.people[i].b,1.0) { return }
+    let damage = std.f32.min(65535.0,(-vz-500.0)*(100.0/600.0)*1.25).to_u16()
+    let owner = s.people[i].score
+    s.apply_damage(i,owner,damage,0,true)
+}
+
+// Rounded horizontal sections reject the empty corners of the movement hull.
+// Clip the vertical interval separately so steep rays can enter from above.
+fn cs_section(a: wire.GameShot, b: wire.Body, radius: f32, lo: f32, hi: f32, limit: f32) -> f32 {
+    let near: f32 = 0.0
+    let far = limit
+    if !slab(a.z,a.vz,lo,hi,mut near,mut far) { return limit }
+    let x = a.x-b.x
+    let y = a.y-b.y
+    let vv = a.vx*a.vx+a.vy*a.vy
+    if vv == 0.0 { return if x*x+y*y <= radius*radius { near } else { limit } }
+    let cross = x*a.vy-y*a.vx
+    let square = radius*radius*vv-cross*cross
+    if square < 0.0 { return limit }
+    let projection = -(x*a.vx+y*a.vy)
+    let span = std.f32.sqrt(square)
+    near = std.f32.max(near,(projection-span)/vv)
+    if near > far || (projection+span)/vv < near { return limit }
+    near
+}
+
+
+fn Sim.cs_breathe(mut s: Sim, i: u64) {
+    let b = s.people[i].b
+    if !s.terrain.cs_wet(b,b.eye(1)-b.z) {
+        s.people[i].cs.air_until = 0
+        s.people[i].cs.drown = 2
+        return
+    }
+    if s.people[i].cs.air_until == 0 { s.people[i].cs.air_until = s.now+1536 }
+    if s.now < s.people[i].cs.air_until { return }
+    s.people[i].cs.air_until = s.now+128
+    let loss = std.num.min(5,s.people[i].cs.drown+1)
+    s.people[i].cs.drown = loss
+    let owner = s.people[i].score
+    s.apply_damage(i,owner,loss,0,true)
+}

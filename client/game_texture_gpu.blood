@@ -1,0 +1,419 @@
+/// Pictures drawn from their numbers on the GPU: inverse transforms, grain,
+/// colour, mip levels and BC7, for every texture of a map in one command buffer.
+namespace gamerender
+
+priv const UTX_SHADER: str = r#"
+#include <metal_stdlib>
+using namespace metal;
+constant uint UTX_START[6] = {0,64,128,256,384,640};
+constant int UTX_CELLS = 1664;
+struct UtxBlock { uint place, picture, first, counts, look, mean[3]; };
+struct UtxPicture { uint out, pitch, coefs, grain; float step; uint root, pad[2]; };
+struct UtxCover { uint out, pitch, size, place, mask, maskPitch, soft, keep; };
+struct UtxTile { uint from, pitch, size, place, next, nextPitch, code, codePitch; };
+
+template<int K, int W, int H> void utx_draw(device const UtxBlock* blocks, device const uint* coefs, device const UtxPicture* pictures,
+    constant float* table, device uint* out, threadgroup float* c, threadgroup float* t, uint group, uint i) {
+    const UtxBlock b = blocks[group];
+    const UtxPicture q = pictures[b.picture];
+    constexpr int N = W*H;
+    c[i] = 0; c[N+i] = 0; c[2*N+i] = 0;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint n0 = b.counts&1023, n1 = n0+(b.counts>>10&1023), all = n1+(b.counts>>20&1023);
+    const float kk = q.step*exp2((int(b.look&15)-8)*.25f);
+    constant float* steps = table+UTX_START[K];
+    device const uint* list = coefs+q.coefs+b.first;
+    for (uint j = i; j < all; j += N) {
+        const uint e = list[j], p = e&1023, pl = j < n0 ? 0 : j < n1 ? 1 : 2;
+        c[pl*N+p] = float(int(e)>>10)*steps[pl*UTX_CELLS+p]*kk;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float y = c[i];
+    c[N+i] += (int(b.look>>4&31)-16)*.125f*y;
+    c[2*N+i] += (int(b.look>>9&31)-16)*.125f*y;
+    if (y == 0 && (b.look>>30&1)) {
+        const uint band = uint(table[3*UTX_CELLS+UTX_START[K]+i]);
+        c[i] = float(q.grain>>(4*band)&15)*steps[i]*table[4*UTX_CELLS+(b.look>>20&1023)+i]*kk;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (i < 3) {
+        threadgroup float* p = c+i*N;
+        p[0] = float(int(b.mean[i]))*(sqrt(float(N))/64);
+        if (K == 0) {
+            const float a = p[0], d = p[1], e = p[8], f = p[9];
+            p[0] = (a+d+e+f)*.5f; p[1] = (a-d+e-f)*.5f; p[8] = (a+d-e-f)*.5f; p[9] = (a-d-e+f)*.5f;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    constant float* wave = table+4*UTX_CELLS+2048;
+    const int x = i%W, v = i/W;
+    float3 s = 0;
+    if (K == 0) {
+        const int col = x>>2, row = v>>2;
+        for (int m = 0; m < 4; m++) for (int u = 0; u < 4; u++) {
+            const int p = (m*2+row)*8+u*2+col;
+            s += float3(c[p],c[N+p],c[2*N+p])*(wave[u*4+(x&3)]*wave[m*4+(v&3)]);
+        }
+    } else {
+        constant float* across = wave+(W == 8 ? 1024 : W == 16 ? 2048 : 3072);
+        constant float* down = wave+(H == 8 ? 1024 : H == 16 ? 2048 : 3072);
+        for (int u = 0; u < W; u++) s += float3(c[v*W+u],c[N+v*W+u],c[2*N+v*W+u])*across[u*W+x];
+        t[i] = s.x; t[N+i] = s.y; t[2*N+i] = s.z;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        s = 0;
+        for (int u = 0; u < H; u++) s += float3(t[u*W+x],t[N+u*W+x],t[2*N+u*W+x])*down[u*H+v];
+    }
+    float3 rgb = clamp(s.x+float3(1.402f*s.z,-.344136f*s.y-.714136f*s.z,1.772f*s.y),0.f,255.f);
+    if (q.root) rgb *= rgb/255;
+    const uint3 o = uint3(rgb+.5f);
+    out[q.out+((b.place>>16)*8+v)*q.pitch+(b.place&65535)*8+x] = o.x|o.y<<8|o.z<<16|0xff000000;
+}
+#define UTX_KERNEL(K,W,H) kernel void utx_block##K(device const UtxBlock* blocks [[buffer(0)]], device const uint* coefs [[buffer(1)]], \
+    device const UtxPicture* pictures [[buffer(2)]], constant float* table [[buffer(3)]], device uint* out [[buffer(4)]], \
+    threadgroup float* c [[threadgroup(0)]], threadgroup float* t [[threadgroup(1)]], \
+    uint group [[threadgroup_position_in_grid]], uint i [[thread_index_in_threadgroup]]) \
+    { utx_draw<K,W,H>(blocks,coefs,pictures,table,out,c,t,group,i); }
+UTX_KERNEL(0,8,8) UTX_KERNEL(1,8,8) UTX_KERNEL(2,16,8) UTX_KERNEL(3,8,16) UTX_KERNEL(4,16,16) UTX_KERNEL(5,32,32)
+
+constant int UTX_WEIGHT[16] = {0,4,9,13,17,21,26,30,34,38,43,47,51,55,60,64};
+// Mode 6: one line through the block, eight-bit ends, sixteen steps.
+static uint4 utx_bc7(thread const float3* px) {
+    float3 mid = 0, lo = 255, hi = 0;
+    for (int i = 0; i < 16; i++) { mid += px[i]; lo = min(lo,px[i]); hi = max(hi,px[i]); }
+    mid /= 16;
+    float3 a = 0, b = 0;
+    for (int i = 0; i < 16; i++) { const float3 d = px[i]-mid; a += d*d; b += d.xyz*d.yzx; } // xx yy zz, xy yz zx
+    float3 dir = hi-lo;
+    if (b.x < 0 && a.x >= a.y) dir.y = -dir.y; else if (b.x < 0) dir.x = -dir.x;
+    for (int k = 0; k < 4; k++) {
+        dir = float3(a.x*dir.x+b.x*dir.y+b.z*dir.z,b.x*dir.x+a.y*dir.y+b.y*dir.z,b.z*dir.x+b.y*dir.y+a.z*dir.z);
+        dir /= max(max(abs(dir.x),max(abs(dir.y),abs(dir.z))),1e-6f);
+    }
+    dir *= 1/max(length(dir),1e-6f);
+    float s = 1e9, e = -1e9;
+    for (int i = 0; i < 16; i++) { const float d = dot(px[i]-mid,dir); s = min(s,d); e = max(e,d); }
+    float3 p = mid+dir*s, q = mid+dir*e;
+    int3 u, v; uint index[16];
+    for (int round_ = 0; round_ < 2; round_++) {
+        u = int3(clamp(rint((p-1)*.5f),0.f,127.f)); v = int3(clamp(rint((q-1)*.5f),0.f,127.f));
+        const float3 f = float3(u*2+1), g = float3(v*2+1), d = g-f;
+        const float scale = 15/max(dot(d,d),1e-3f);
+        float aa = 0, bb = 0, ab = 0; float3 ax = 0, bx = 0;
+        for (int i = 0; i < 16; i++) {
+            index[i] = uint(clamp(rint(dot(px[i]-f,d)*scale),0.f,15.f));
+            const float w = UTX_WEIGHT[index[i]]/64.f, z = 1-w;
+            aa += z*z; bb += w*w; ab += z*w; ax += z*px[i]; bx += w*px[i];
+        }
+        const float det = aa*bb-ab*ab;
+        if (round_ || det < 1e-3f) break;
+        p = clamp((bb*ax-ab*bx)/det,0.f,255.f); q = clamp((aa*bx-ab*ax)/det,0.f,255.f);
+    }
+    if (index[0] > 7) { const int3 k = u; u = v; v = k; for (int i = 0; i < 16; i++) index[i] = 15-index[i]; }
+    const uint3 m = uint3(u), n = uint3(v);
+    uint4 o;
+    o.x = 64|m.x<<7|n.x<<14|m.y<<21|n.y<<28;
+    o.y = n.y>>4|m.z<<3|n.z<<10|127u<<17|127u<<24|1u<<31;
+    o.z = 1|index[0]<<1;
+    for (int i = 1; i < 8; i++) o.z |= index[i]<<(4*i);
+    o.w = 0;
+    for (int i = 8; i < 16; i++) o.w |= index[i]<<(4*(i-8));
+    return o;
+}
+// One thread a pixel of an 8x8 cell: alpha from a mask or from a second picture, colour multiplied by it.
+kernel void utx_cover(device const UtxCover* covers [[buffer(0)]], device uint* pixels [[buffer(1)]], device const uchar* masks [[buffer(2)]],
+    uint2 group [[threadgroup_position_in_grid]], uint2 at [[thread_position_in_threadgroup]]) {
+    const UtxCover z = covers[group.x];
+    const uint2 p = uint2(z.place&65535,z.place>>16)*8+at;
+    if (p.x >= (z.size&65535) || p.y >= z.size>>16) return;
+    const uint k = p.y*z.maskPitch+p.x, a = z.soft ? pixels[z.mask+k]&255 : uint(masks[z.mask+k]);
+    if (a == 255) return;
+    device uint& c = pixels[z.out+p.y*z.pitch+p.x];
+    uint3 v = uint3(c&255,c>>8&255,c>>16&255);
+    if (!z.keep) v = (v*a+127)/255;
+    c = v.x|v.y<<8|v.z<<16|a<<24;
+}
+// One thread a 4x4 block: its BC7 code, and its quarter of the next level.
+kernel void utx_level(device const UtxTile* tiles [[buffer(0)]], device uint* pixels [[buffer(1)]], device uint4* codes [[buffer(2)]],
+    uint2 group [[threadgroup_position_in_grid]], uint2 at [[thread_position_in_threadgroup]]) {
+    const UtxTile z = tiles[group.x];
+    const uint2 size = uint2(z.size&65535,z.size>>16), b = uint2(z.place&65535,z.place>>16)*8+at;
+    if (b.x*4 >= size.x || b.y*4 >= size.y) return;
+    float3 px[16]; float alpha[16];
+    for (uint i = 0; i < 16; i++) {
+        const uint2 p = min(b*4+uint2(i&3,i>>2),size-1);
+        const uint c = pixels[z.from+p.y*z.pitch+p.x];
+        px[i] = float3(c&255,c>>8&255,c>>16&255); alpha[i] = c>>24;
+    }
+    if (z.code != ~0u) codes[z.code+b.y*z.codePitch+b.x] = utx_bc7(px);
+    if (z.next == ~0u) return;
+    const uint2 less = max(size>>1,1u);
+    for (uint i = 0; i < 4; i++) {
+        const uint2 o = uint2(i&1,i>>1), p = b*2+o;
+        if (p.x >= less.x || p.y >= less.y) continue;
+        const uint k = o.y*8+o.x*2;
+        const uint3 v = uint3((px[k]+px[k+1]+px[k+4]+px[k+5])*.25f+.5f);
+        pixels[z.next+p.y*z.nextPitch+p.x] = v.x|v.y<<8|v.z<<16|uint((alpha[k]+alpha[k+1]+alpha[k+4]+alpha[k+5])*.25f+.5f)<<24;
+    }
+}
+"#
+
+@repr(C) @derive(Copy) pub struct Extent { pub w: u64, pub h: u64, pub d: u64 }
+@repr(C) @derive(Copy) pub struct Origin { pub x: u64, pub y: u64, pub z: u64 }
+
+/// Alpha 1: a mask, 2: soft, in the drawing that follows, 3: that drawing, never seen itself.
+priv struct Drawing { row: mac.Obj, w: u64, h: u64, pitch: u64, out: u64, root: bool, alpha: u64, keep: bool }
+
+priv fn utx_pipe(r: Renderer, name: str) -> Option<mac.Obj> needs { mac.Sys, Metal } {
+    let key = mac.text("uplink.$name")
+    if mac.Sys.get(r.cache,key) is .Some(p) { return .Some(mac.Sys.retain(p)) }
+    let err = mac.Out { raw: 0 }
+    let .Some(lib) = game_library(r.device,UTX_SHADER,mut err) else { return .None }
+    defer mac.Sys.release(lib)
+    let .Some(f) = mac.Sys.function(lib,mac.text(name)) else { return .None }
+    defer mac.Sys.release(f)
+    let .Some(p) = Metal.compute_pipe(r.device,f,mut err) else { return .None }
+    Metal.store(r.cache,p,key,1)
+    .Some(p)
+}
+
+/// Work is [prepared tables, rows]. A row is [device, data] on the way in and
+/// gains seven pieces: blocks of each kind, coefficients. Then grain, step and mask.
+@c_fn("uplink_texture_numbers")
+pub fn texture_numbers(work: mac.Obj, lane: u64) {
+    provide { mac.Sys, Metal } {
+        let made = mac.Sys.at(work,0)
+        let n = mac.Sys.length(made)
+        let frozen = Vec.filled(n,0u8)
+        let _ = mac.Sys.copy_out(mut frozen,Metal.bytes(made),mac.size(n))
+        let .Some(t) = utx.thaw(frozen) else { return }
+        let rows = mac.Sys.at(work,1)
+        let i = lane
+        while i < mac.Sys.count(rows) {
+            read_numbers(t,mac.Sys.at(rows,i),i)
+            i += STRIDE
+        }
+    }
+}
+
+// Lanes that share the pictures out: enough to keep cores even, few enough that each may own its tables.
+priv const STRIDE: u64 = 32
+
+priv fn read_numbers(t: utx.Tables, row: mac.Obj, index: u64) needs { mac.Sys, Metal } {
+    let pool = mac.Sys.pool_push()
+    defer mac.Sys.pool_pop(pool)
+    let file = mac.Sys.at(row,1)
+    let size = mac.Sys.length(file)
+    let src = Vec.filled(size,0u8)
+    let _ = mac.Sys.copy_out(mut src,Metal.bytes(file),mac.size(size))
+    let skip: u64 = if utx.tagged(src) { 4 } else { 0 }
+    let .Some(v) = utx.numbers(t,src[skip..],index) else { return }
+    for k in v.kinds { mac.Sys.push(row,Metal.words(Metal.data_class(),k,k.len()*4)) }
+    mac.Sys.push(row,Metal.words(Metal.data_class(),v.coefs,v.coefs.len()*4))
+    let last = std.bytes.Bytes.with_capacity(8+v.mask.len())
+    last.push_u32_le(v.grain)
+    last.push_u32_le(std.f32.to_bits(v.step))
+    last.push_bytes(v.mask)
+    mac.Sys.push(row,Metal.data_of(Metal.data_class(),last,last.len()))
+}
+
+/// Cells of 8x8 pixels that take their alpha from `mask`.
+priv fn cover(mut out: Vec<u32>, d: Drawing, mask: u64, pitch: u64, soft: u64) {
+    for y in 0..(d.h+7)/8 { for x in 0..(d.w+7)/8 {
+        for v in [d.out,d.pitch,d.w|(d.h<<16),x|(y<<16),mask,pitch,soft,if d.keep { 1u64 } else { 0 }] { out.push(v.to_u32()) }
+    } }
+}
+
+/// Draw the UTX pictures of these rows. Each finished row ends with its texture.
+/// Rows left without one go through the processor instead.
+priv fn draw_textures(mut r: Renderer, rows: mac.Obj, frozen: [u8]) needs { mac.Sys, Metal } {
+    let wanted = mac.Sys.new(mac.Sys.c_array())
+    defer mac.Sys.release(wanted)
+    let list: Vec<Drawing> = []
+    let pixels: u64 = 0
+    let head = Vec.filled(20,0u8)
+    for i in 0..mac.Sys.count(rows) {
+        let row = mac.Sys.at(rows,i)
+        let file = mac.Sys.at(row,1)
+        if mac.Sys.length(file) < 40 { continue }
+        let _ = mac.Sys.copy_out(mut head,Metal.bytes(file),mac.size(20))
+        if std.bytes.load_u32_be(head,4) == 0x66747970 { continue }
+        let .Some(z) = utx.shape(head[(if utx.tagged(head) { 4u64 } else { 0 })..]) else { continue }
+        if z.w < 16 || z.h < 16 { continue }
+        let pitch = (z.w+7)/8*8
+        let alpha: u64 = if z.flags&4 != 0 { 2 } else { (z.flags&1).to_u64() }
+        list.push(Drawing { row, w: z.w, h: z.h, pitch, out: pixels, root: z.flags&32 != 0, alpha, keep: z.flags&8 != 0 })
+        pixels += pitch*((z.h+7)/8*8)
+        mac.Sys.push(wanted,row)
+        if alpha == 2 {
+            // The soft alpha is a picture of its own at the end of the file.
+            let size = mac.Sys.length(file)
+            let src = Vec.filled(size,0u8)
+            let _ = mac.Sys.copy_out(mut src,Metal.bytes(file),mac.size(size))
+            let skip: u64 = if utx.tagged(src) { 4 } else { 0 }
+            let (at,n) = utx.soft(src[skip..]) ?? (0,0)
+            let two = mac.Sys.new(mac.Sys.c_array())
+            mac.Sys.push(two,mac.Sys.at(row,0))
+            mac.Sys.push(two,Metal.data_of(Metal.data_class(),src[skip+at..skip+at+n],n))
+            mac.Sys.push(wanted,two)
+            mac.Sys.release(two)
+            list.push(Drawing { row: two, w: z.w, h: z.h, pitch, out: pixels, root: false, alpha: 3, keep: false })
+            pixels += pitch*((z.h+7)/8*8)
+        }
+    }
+    if list.is_empty() { return }
+    let work = mac.Sys.new(mac.Sys.c_array())
+    defer mac.Sys.release(work)
+    mac.Sys.push(work,Metal.data_of(Metal.data_class(),frozen,frozen.len()))
+    mac.Sys.push(work,wanted)
+    Metal.decode_all(std.num.min(STRIDE,list.len()),0,work,Metal.numbers_worker())
+
+    let kinds = [mac.Sys.new(Metal.mutable_data()),mac.Sys.new(Metal.mutable_data()),mac.Sys.new(Metal.mutable_data()),
+        mac.Sys.new(Metal.mutable_data()),mac.Sys.new(Metal.mutable_data()),mac.Sys.new(Metal.mutable_data()),mac.Sys.new(Metal.mutable_data())]
+    defer { for i in 0..7u64 { mac.Sys.release(kinds[i]) } }
+    let about: Vec<u32> = []
+    let tail = Vec.filled(8,0u8)
+    let good: Vec<bool> = []
+    let covers: Vec<u32> = []
+    let masks = mac.Sys.new(Metal.mutable_data())
+    defer mac.Sys.release(masks)
+    for d in list {
+        let ok = mac.Sys.count(d.row) == 10
+        // Without its alpha a picture goes the other way, whole.
+        if d.alpha == 3 && !ok { good[good.len()-1] = false }
+        good.push(ok)
+        let first = mac.Sys.length(kinds[6])/4
+        if ok {
+            for k in 0..7u64 { Metal.append(kinds[k],mac.Sys.at(d.row,2+k)) }
+            let _ = mac.Sys.copy_out(mut tail,Metal.bytes(mac.Sys.at(d.row,9)),mac.size(8))
+        }
+        if ok && d.alpha == 1 {
+            let all = mac.Sys.at(d.row,9)
+            if mac.Sys.length(all) == 8+d.w*d.h {
+                cover(mut covers,d,mac.Sys.length(masks)+8,d.w,0)
+                Metal.append(masks,all)
+            } else { good[good.len()-1] = false }
+        }
+        if ok && d.alpha == 3 && good[good.len()-2] { cover(mut covers,list[good.len()-2],d.out,d.pitch,1) }
+        for v in [d.out.to_u32(),d.pitch.to_u32(),first.to_u32(),std.bytes.load_u32_le(tail,0),std.bytes.load_u32_le(tail,4),if d.root { 1u32 } else { 0 },0,0] { about.push(v) }
+    }
+    // Levels: pixels of every size follow the full pictures, codes have their own buffer.
+    let codes: u64 = 0
+    let levels: Vec<Vec<u32>> = []
+    let copies: Vec<(u64,u64,u64,u64,u64,u64,u64)> = []
+    for i in 0..list.len() {
+        if !good[i] || list[i].alpha == 3 { continue }
+        let (w,h,from,pitch) = (list[i].w,list[i].h,list[i].out,list[i].pitch)
+        let packed = w%4 == 0 && h%4 == 0 && list[i].alpha == 0
+        let level: u64 = 0
+        loop {
+            let last = w == 1 && h == 1
+            let next = pixels
+            let nw = std.num.max(w/2,1)
+            if !last { pixels += nw*std.num.max(h/2,1) }
+            let bw = (w+3)/4
+            if levels.len() <= level { levels.push([]) }
+            for y in 0..(h+31)/32 { for x in 0..(w+31)/32 {
+                for v in [from,pitch,w|(h<<16),x|(y<<16),if last { 0xffffffff } else { next },nw,if packed { codes } else { 0xffffffff },bw] { levels[level].push(v.to_u32()) }
+            } }
+            copies.push((i,level,w,h,if packed { codes*16 } else { from*4 },if packed { bw*16 } else { pitch*4 },if packed { 1 } else { 0 }))
+            if packed { codes += bw*((h+3)/4) }
+            if last { break }
+            w = nw
+            h = std.num.max(h/2,1)
+            from = next
+            pitch = nw
+            level += 1
+        }
+    }
+    let .Some(t) = utx.thaw(frozen) else { return }
+    let table = utx.constants(t)
+    let ready = true
+    // Keeps programs and buffers until the work is done.
+    let own = mac.Sys.new(mac.Sys.c_array())
+    defer mac.Sys.release(own)
+    let pipes: Vec<mac.Obj> = []
+    for name in ["utx_block0","utx_block1","utx_block2","utx_block3","utx_block4","utx_block5","utx_level","utx_cover"] {
+        if utx_pipe(r,name) is .Some(p) { mac.Sys.push(own,p); mac.Sys.release(p); pipes.push(p) } else { ready = false }
+    }
+    if !ready { return }
+    let .Some(canvas) = Metal.blank(r.device,pixels*4,32) else { return }
+    mac.Sys.push(own,canvas); mac.Sys.release(canvas)
+    let .Some(code) = Metal.blank(r.device,std.num.max(codes*16,16),32) else { return }
+    mac.Sys.push(own,code); mac.Sys.release(code)
+    let .Some(coefs) = Metal.data_room(r.device,Metal.bytes(kinds[6]),std.num.max(mac.Sys.length(kinds[6]),4),0) else { return }
+    mac.Sys.push(own,coefs); mac.Sys.release(coefs)
+    let .Some(pictures) = Metal.word_room(r.device,about,about.len()*4,0) else { return }
+    mac.Sys.push(own,pictures); mac.Sys.release(pictures)
+    let .Some(constants) = Metal.float_room(r.device,table,table.len()*4,0) else { return }
+    mac.Sys.push(own,constants); mac.Sys.release(constants)
+    let .Some(cmd) = mac.Sys.commands(r.queue) else { return }
+    let .Some(e) = Metal.compute(cmd,1) else { return }
+    let area = [64u64,64,128,128,256,1024]
+    for k in 0..6u64 {
+        let n = mac.Sys.length(kinds[k])/32
+        if n == 0 { continue }
+        let .Some(b) = Metal.data_room(r.device,Metal.bytes(kinds[k]),n*32,0) else { mac.Sys.end_encoding(e); return }
+        mac.Sys.push(own,b); mac.Sys.release(b)
+        Metal.use_compute(e,pipes[k])
+        for (i,o) in [(0u64,b),(1,coefs),(2,pictures),(3,constants),(4,canvas)] { Metal.compute_buffer(e,o,0,i) }
+        Metal.local(e,area[k]*12,0)
+        Metal.local(e,area[k]*12,1)
+        Metal.dispatch(e,Extent { w: n, h: 1, d: 1 },Extent { w: area[k], h: 1, d: 1 })
+    }
+    if !covers.is_empty() {
+        let .Some(b) = Metal.word_room(r.device,covers,covers.len()*4,0) else { mac.Sys.end_encoding(e); return }
+        mac.Sys.push(own,b); mac.Sys.release(b)
+        let .Some(m) = Metal.data_room(r.device,Metal.bytes(if mac.Sys.length(masks) > 0 { masks } else { kinds[6] }),std.num.max(mac.Sys.length(masks),4),0) else { mac.Sys.end_encoding(e); return }
+        mac.Sys.push(own,m); mac.Sys.release(m)
+        Metal.use_compute(e,pipes[7])
+        Metal.barrier(e,1)
+        for (i,o) in [(0u64,b),(1,canvas),(2,m)] { Metal.compute_buffer(e,o,0,i) }
+        Metal.dispatch(e,Extent { w: covers.len()/8, h: 1, d: 1 },Extent { w: 8, h: 8, d: 1 })
+    }
+    Metal.use_compute(e,pipes[6])
+    for tiles in levels {
+        let .Some(b) = Metal.word_room(r.device,tiles,tiles.len()*4,0) else { mac.Sys.end_encoding(e); return }
+        mac.Sys.push(own,b); mac.Sys.release(b)
+        Metal.barrier(e,1)
+        for (i,o) in [(0u64,b),(1,canvas),(2,code)] { Metal.compute_buffer(e,o,0,i) }
+        Metal.dispatch(e,Extent { w: tiles.len()/8, h: 1, d: 1 },Extent { w: 8, h: 8, d: 1 })
+    }
+    mac.Sys.end_encoding(e)
+    let .Some(blit) = Metal.blit(cmd) else { return }
+    let textures: Vec<Option<mac.Obj>> = []
+    for i in 0..list.len() {
+        if !good[i] || list[i].alpha == 3 { textures.push(.None); continue }
+        let d = mac.Sys.describe_texture(mac.Sys.c_texture(),if list[i].w%4 == 0 && list[i].h%4 == 0 && list[i].alpha == 0 { 152 } else { 70 },list[i].w,list[i].h,true)
+        mac.Sys.set_usage(d,1)
+        mac.Sys.set_storage(d,2)
+        textures.push(mac.Sys.texture(r.device,d))
+    }
+    for c in copies {
+        if textures[c.0] is .Some(t) {
+            Metal.copy_level(blit,if c.6 == 1 { code } else { canvas },c.4,c.5,c.5*(if c.6 == 1 { (c.3+3)/4 } else { c.3 }),Extent { w: c.2, h: c.3, d: 1 },t,0,c.1,Origin { x: 0, y: 0, z: 0 })
+        }
+    }
+    mac.Sys.end_encoding(blit)
+    mac.Sys.commit(cmd)
+    for i in 0..list.len() {
+        if textures[i] is .Some(t) {
+            mac.Sys.push(list[i].row,t)
+            mac.Sys.release(t)
+        }
+    }
+    // The open goes on while the GPU draws. `finish_textures` waits before anyone else may use them.
+    r.drawing.push(mac.Sys.retain(cmd))
+}
+
+/// Wait for pictures still being drawn, then share them with other maps.
+pub fn finish_textures(mut r: Renderer) needs { mac.Sys, Metal } fails { wire.Bad } {
+    let fine = true
+    while r.drawing.try_pop() is .Some(cmd) {
+        mac.Sys.wait_done(cmd)
+        if Metal.finished(cmd) != 4 { fine = false }
+        mac.Sys.release(cmd)
+    }
+    let drawn = std.mem.take(mut r.drawn)
+    if !fine { fail wire.Bad { why: "the GPU could not draw the textures" } }
+    for one in drawn { Metal.store(r.cache,one.1,mac.text(one.0),Metal.width(one.1)*Metal.height(one.1)*4/3) }
+}

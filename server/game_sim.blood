@@ -1,0 +1,509 @@
+/// One match lives entirely in its worker. Timers are simulation ticks at 128 Hz.
+namespace uplinkd
+
+struct Fighter {
+    next_skin: u8 = 1, counted: bool = false
+    arena: ArenaState = ArenaState {}
+    q3_pulse: u64 = 0
+    et: EtState = EtState {}
+    cs: CsState = CsState {}
+    tf: Fortress = Fortress {}
+    timing: WeaponTiming = WeaponTiming {}, rewind: Rewind = Rewind {}
+    // Of this tick: whether to move, and whether it is the first time round.
+    moves: bool = true, leads: bool = true, later: u16 = 0
+    // Whether their app sends commands. Tests set what is held instead.
+    steps: bool = false
+    hazard_until: u64 = 0, portal_until: u64 = 0
+    p: wire.GamePlayer, b: wire.Body, cmd: wire.GameInput, score: u64
+    modes: u64 = 0, burst: u16 = 0, recoil: u16 = 0, fired: u64 = 0
+    stamina: u16 = 1024, adrenaline: u64 = 0, ability: u64 = 0
+    charge: u64 = 0, power: u16 = 0, spin: u64 = 0
+    infected: bool = false, infector: u64 = 0, fever: u64 = 0
+    rounds: [u16; 32] = [0; 32]
+    accepted: bool = false, last: u64 = 0, next_role: u8 = 1
+    ready: u64 = 0, reload: u64 = 0, flash: u64 = 0, requested: u8 = 0, painted: u64 = 0, paints: bool = false, picture: u32 = 0, pressed: u16 = 0
+    quad: u64 = 0, haste: u64 = 0, invis: u64 = 0, regen: u64 = 0
+    flight: u64 = 0, suit: u64 = 0, slow: u64 = 0, blind: u64 = 0, burn: u64 = 0, burner: u64 = 0
+}
+struct Score { uid: str, kills: u32 = 0, deaths: u32 = 0, merit: EtMerit = EtMerit {}, tally: EtTally = EtTally {} }
+struct Prize { team: u8 = 0, expires: u64 = 0, ammo_count: u16 = 0, supply: WorldSupply = WorldSupply {}, item: wire.GameItem, value: u16, ready: u64 = 0 }
+@derive(Copy)
+struct Missile { work: u16 = 0, armed: u64 = 0, trod: bool = false, wide: f32 = 0.0, held: u64 = 0, canister: u64 = 0, floor: bool = false, resting: bool = false, launch: u64 = 0, shot: wire.GameShot, owner: u64, expires: u64, damage: u16 }
+@derive(Copy)
+struct Smoke { center: wire.Body, vent: wire.Body, canister: u64 = 0, expires: u64 }
+struct Zone { trigger: WorldTrigger = WorldTrigger {}, lo: wire.Body, hi: wire.Body, dest: wire.Body, hurt: bool }
+pub struct Sim {
+    rigs: Vec<wire.CsRig> = [], surfaces: Vec<CsSurface> = [], ground: wire.EtGround = wire.EtGround {}, bodies: Vec<EtBody> = [], guns: Vec<EtGun> = [], flames: Vec<EtFlame> = []
+    standing: Vec<wire.Stander> = [], lines: Vec<Line> = []
+    // Which tick of four is sent out.
+    beat: u64 = 0
+    game: u8, terrain: wire.Terrain, now: u64 = 0
+    spawns: Vec<wire.Body> = [], angles: Vec<f32> = [], zones: Vec<Zone> = []
+    people: Vec<Fighter> = [], scores: Vec<Score> = []
+    gifts: Vec<TfcGift> = [], bans: Vec<TfcBan> = [], sentries: Vec<Sentry> = [], pending: Vec<Missile> = []
+    armoury: bool = false, prizes: Vec<Prize> = [], missiles: Vec<Missile> = [], smoke: Vec<Smoke> = [], boons: Vec<(f32,f32,Prize)> = [], alcoves: Vec<Alcove> = [], gives: Vec<(str,u64,Prize)> = [], serial: u64 = 0, holes: Vec<(u64,wire.GameShot)> = [], sprays: Vec<(u64,wire.GameShot)> = []
+}
+
+fn distance2(a: wire.Body, b: wire.Body) -> f32 {
+    let (x,y,z) = (a.x-b.x,a.y-b.y,a.z-b.z)
+    x*x+y*y+z*z
+}
+
+fn Fighter.equip(mut f: Fighter, game: u8, weapons: [u8]) {
+    f.p.weapon = weapons[0]
+    for w in weapons {
+        f.p.owned |= 1u64 << w.to_u64()
+        if game == 1 { f.cs_issue(w) } else { f.rounds[w.to_u64()] = gun(game,w).clip }
+    }
+}
+
+fn Sim.spawn(mut s: Sim, i: u64) {
+    let best: f32 = -1.0
+    let at: u64 = 0
+    if s.game == 0 { at = s.q3_start(i) }
+    else { for j in 0..s.spawns.len() {
+        let candidate = (j+s.now+i)%s.spawns.len()
+        let b = s.spawns[candidate]
+        let d: f32 = 1.0e20
+        for p in s.people { if p.p.health > 0 { d = std.f32.min(d,distance2(b,p.b)) } }
+        if d > best { best = d; at = candidate }
+    } }
+    let role = s.people[i].next_role
+    let skin = s.people[i].next_skin
+    let p = wire.GamePlayer { id: s.people[i].p.id, role, skin, health: 100 }
+    let f = Fighter { p, b: s.spawns[at], score: s.people[i].score, cmd: s.people[i].cmd, last: s.people[i].last, accepted: s.people[i].accepted, steps: s.people[i].steps, next_role: role, next_skin: skin }
+    f.cmd.yaw = s.angles[at]; f.cmd.pitch = 0.0
+    match s.game {
+        0 => { f.equip(0,[2,1]); f.p.health = 125; f.q3_pulse = s.now+128; f.arena.entered = s.people[i].arena.entered }
+        1 => { f.cs_spawn(s.people[i].cs.kit); if s.armoury { f.cs_unarmed() } }
+        2 => { f.et.wish = s.people[i].et.wish; f.et.born = s.now; f.et.shield = s.now+384; f.et.skill = s.scores[f.score].merit.levels(); f.et_spawn() }
+        _ => { f.tfc_spawn(); if at < s.gifts.len() { f.tfc_outfit(s.gifts[at]) } }
+    }
+    s.people[i] = move f
+    if s.game == 0 { s.q3_boon(i,s.spawns[at]) }
+}
+
+pub fn Sim.enter(mut s: Sim, id: u16, uid: str) { s.enter_as(id,uid,if s.game == 0 { wire.Q3_SARGE } else { 1 }) }
+fn Sim.enter_as(mut s: Sim, id: u16, uid: str, skin: u8) {
+    let role = wire.character_role(s.game,skin)
+    if role == 0 { return }
+    if s.people.len() >= 64 { return }
+    for f in s.people { if f.p.id == id { return } }
+    let score = s.scores.len()
+    for j in 0..score { if s.scores[j].uid == uid { score = j; break } }
+    if score == s.scores.len() { s.scores.push(Score { uid: uid.clone() }) }
+    let i = s.people.len()
+    s.people.push(Fighter { p: wire.GamePlayer { id }, b: s.spawns[0], cmd: wire.GameInput {}, next_role: role, next_skin: skin, score, arena: ArenaState { entered: s.now } })
+    s.spawn(i)
+}
+pub fn Sim.join(mut s: Sim, id: u16) { s.enter(id,"$id") }
+pub fn Sim.leave(mut s: Sim, id: u16) {
+    s.people.retain { f => f.p.id != id }
+    s.lines.retain { l => l.id != id }
+    s.sentries.retain { gun => gun.id != id }
+    if s.people.is_empty() {
+        s.scores.clear(); s.holes.clear(); s.sprays.clear(); s.missiles.clear(); s.pending.clear(); s.smoke.clear(); s.flames.clear(); s.now = 0
+        for a in mut s.alcoves { a.armed = 0; a.owed.clear() }
+        s.prizes.retain { prize => prize.expires == 0 }
+        for j in 0..s.prizes.len() {
+            s.prizes[j].ready = if s.game == 0 { q3_first_spawn(s.prizes[j].item.kind,j) } else { 0 }
+        }
+        s.q3_turns()
+    }
+}
+pub fn Sim.input(mut s: Sim, id: u16, b: [u8]) {
+    let .Some(cmd) = wire.unpack<wire.GameInput>(b) else { return }
+    if !(std.f32.abs(cmd.pitch) <= 90.0 && std.f32.abs(cmd.yaw) <= 1048576.0) { return }
+    for i in 0..s.people.len() {
+        if s.people[i].p.id != id { continue }
+        if s.people[i].accepted && !wire.before(s.people[i].cmd.seq,cmd.seq) { return }
+        s.people[i].dress(s.game,cmd)
+        s.people[i].obey(s.game,s.now,cmd)
+        s.paint(i)
+        return
+    }
+}
+
+/// Sprays their picture, if they asked for it.
+priv fn Sim.paint(mut s: Sim, i: u64) { if s.people[i].paints { s.people[i].paints = false; s.spray(i,s.people[i].picture) } }
+
+/// What an app sends: its last few commands, each a step of its own clock.
+pub fn Sim.commands(mut s: Sim, id: u16, b: [u8]) {
+    let list = wire.get_commands(b)
+    if list.is_empty() { return }
+    for f in mut s.people {
+        if f.p.id != id { continue }
+        f.steps = true
+        f.dress(s.game,list[list.len()-1])
+        for l in mut s.lines { if l.id == id { l.hear(list); return } }
+        let l = Line { id }
+        l.hear(list)
+        s.lines.push(move l)
+        return
+    }
+}
+
+/// Who the player wants to be. It does not wait its turn.
+priv fn Fighter.dress(mut f: Fighter, game: u8, cmd: wire.GameInput) {
+    if wire.role_name(game,cmd.role) != "" {
+        if game == 3 && f.p.health != 0 && f.accepted && cmd.role != f.next_role { f.tf.word = 68; f.tf.said = cmd.role.to_u16() }
+        f.next_role = cmd.role
+        f.next_skin = if wire.character_role(game,cmd.skin) == cmd.role { cmd.skin } else { cmd.role }
+    }
+    if wire.character_role(game,cmd.skin) == f.p.role {
+        f.p.skin = cmd.skin
+        if f.next_role == f.p.role { f.next_skin = cmd.skin }
+    }
+}
+
+/// One command becomes what the player does now.
+priv fn Fighter.obey(mut f: Fighter, game: u8, now: u64, cmd: wire.GameInput) {
+    if cmd.weapon == wire.GOLD_SPRAY && (game == 1 || game == 3) { f.paints = true; f.picture = cmd.seen }
+    else {
+        if cmd.weapon != 0 { f.requested = cmd.weapon }
+        f.rewind.observe(now,cmd.seen)
+    }
+    // A down/up pair can arrive in one batch between simulation steps.
+    let edge = cmd.buttons & ~f.cmd.buttons & (if game == 3 { 0x7dd0 } else if game == 2 { 0x2dd0 } else if game == 1 { 0x4dd0 } else { 0xdd0 })
+    // What a second command of the same tick starts, the next tick begins with.
+    if f.leads { f.pressed |= edge } else { f.later |= edge }
+    let facing = f.cmd.yaw
+    f.last = now; f.cmd = cmd; f.accepted = true
+    if game == 0 && f.p.health == 0 { f.cmd.yaw = facing; f.cmd.pitch = 0.0 }
+}
+
+pub fn Sim.snapshot(s: Sim) -> Vec<u8> {
+    let frame = wire.GameFrame { tick: s.now.to_u32() }
+    for m in s.terrain.movers {
+        if m.state.phase != m.initial || m.state.rate != 0.0 || m.state.broken { frame.movers.push(m.state) }
+    }
+    for f in s.people {
+        let p = f.p
+        p.seq = f.cmd.seq; p.yaw = f.cmd.yaw; p.pitch = f.cmd.pitch
+        p.x = f.b.x; p.y = f.b.y; p.z = f.b.z
+        p.vx = f.b.vx; p.vy = f.b.vy; p.vz = f.b.vz
+        p.kills = s.scores[f.score].kills
+        p.deaths = s.scores[f.score].deaths
+        if s.game == 0 { f.q3_snapshot(mut p,s.now) }
+        if s.game == 1 {
+            p.owned |= f.cs_snapshot()
+            if p.health == 0 && s.now >= f.ready+371 { p.owned |= wire.CS_GHOST }
+            if f.cs.pain > s.now { p.flags |= 32768 | (f.cs.bearing<<13) }
+            if (p.weapon == 5 || p.weapon == 21) && f.fired != 0 && f.ready > s.now { p.flags |= 1024 }
+        }
+        if s.game == 2 { p.armor = wire.et_pose(f.b); p.owned = p.owned&33554431&~f.et_dry() | f.et_snapshot(s.now,s.et_gun_heat(f)); p.flags |= f.et_feedback(s.now) | f.et_posture()
+            if f.et_peering() { p.flags |= 8 }
+            if f.et.shield > s.now { p.flags |= 16 }
+            if f.et.skill[ET_HEAVY] >= 3 { p.flags |= 64 }
+            if f.et_looks() && p.health != 0 { p.owned |= 1 }
+            p.skin |= f.et.disguise<<4
+            if p.health == 0 { p.owned = f.et.killer.to_u64() | (f.et.cause.to_u64()<<32) } }
+        p.ammo = if s.game == 1 && p.health == 0 { f.cs.fall } else { f.rounds[p.weapon.to_u64()] }
+        if f.b.ground { p.flags |= 1 }
+        if f.b.duck { p.flags |= 2 }
+        if f.flash > s.now { p.flags |= 4 }
+        if f.quad > s.now { p.flags |= 8 }
+        if f.haste > s.now { p.flags |= 16 }
+        if f.invis > s.now { p.flags |= 32 }
+        for cloud in s.smoke { if s.game != 2 && (s.game != 1 || cloud.expires > s.now+1037) && distance2(cloud.center,f.b) < 16384.0 { p.flags |= 32; break } }
+        if f.blind > s.now {
+            p.flags |= 64
+            if s.game == 1 {
+                // Three spare CS bits carry an eight-level opacity envelope.
+                let alpha = f.cs.alpha*std.f32.min(1.0,(f.blind-s.now).to_f32()/std.num.max(1,f.cs.fade).to_f32())
+                let level = std.f32.clamp(alpha*8.0,0.0,7.0).to_u16()
+                p.flags |= (level&3)<<3
+                p.owned |= (level>>2).to_u64()
+            }
+        }
+        if f.burn > s.now { p.flags |= 128 }
+        if f.flight > s.now { p.flags |= 256 }
+        if f.suit > s.now { p.flags |= 512 }
+        if f.regen > s.now { p.flags |= 1024 }
+        if f.reload > s.now { p.flags |= 2048 }
+        if f.alternate() && (s.game != 2 || f.et.unscrew == 0) { p.flags |= 4096 }
+        if s.game == 0 && f.q3_pulse > s.now && f.q3_pulse-s.now > 120 { p.flags |= 8192 }
+        if f.charge != 0 || f.spin != 0 { p.flags |= 8192 }
+        if f.adrenaline > s.now { p.flags |= 16384 }
+        if f.infected || (s.game == 2 && f.et.next != 0) { p.flags |= 32768 }
+        if s.game == 3 {
+            f.tfc_snapshot(mut p,s.now)
+            if p.role == 9 && p.health != 0 { p.owned = (p.owned&~(255u64<<50)) | s.tfc_feed(f.score)<<50 }
+        }
+        frame.players.push(p)
+    }
+    // Preserve player and pickup updates under heavy projectile fire. All
+    // projectiles remain authoritative even if they cannot fit in this packet.
+    let count = std.num.min(s.missiles.len(),1024)
+    for j in 0..count {
+        let m = s.missiles[s.missiles.len()-count+j]
+        // Bombs still aboard the aircraft are nobody's business.
+        if s.game != 2 { frame.shots.push(m.shot) } else if m.launch <= s.now { frame.shots.push(m.et_shown(s.now)) }
+    }
+    for gun in s.sentries {
+        let b = gun.pos
+        frame.shots.push(wire.GameShot { id: gun.id, weapon: gun.shape(), x: b.x, y: b.y, z: b.z,
+            // Buildings never move. Their aim and shot count ride in the
+            // velocity, too small for any receiver to drift by.
+            vx: wire.tfc_stance(gun.yaw,gun.base), vy: wire.tfc_pack(gun.share(),gun.fired.to_u64(),256), vz: if gun.gate != 0 { wire.tfc_pack(gun.share(),gun.state.to_u64(),8) } else { gun.pitch/65536.0 } })
+    }
+    for cloud in s.smoke {
+        let b = cloud.center
+        // A cloud never moves. Its velocity says how far off its canister lies.
+        let v = if s.game == 1 { cloud.vent } else { b }
+        frame.shots.push(wire.GameShot { weapon: 28, x: b.x, y: b.y, z: b.z, vx: v.x-b.x, vy: v.y-b.y, vz: v.z-b.z })
+    }
+    if s.game == 1 {
+        for f in s.people {
+            if f.cs.radio_until > s.now && frame.shots.len() < 1024 { frame.shots.push(wire.GameShot { id: f.p.id, weapon: f.cs.radio, x: f.b.x, y: f.b.y, z: f.b.z }) }
+        }
+        for f in s.people { if f.cs.click != 0 && f.cs.click+4 > s.now && frame.shots.len() < 1023 { frame.shots.push(wire.GameShot { id: f.p.id, weapon: wire.CS_CLICK, x: f.b.x, y: f.b.y, z: f.b.z }) } }
+        for f in s.people { if f.cs.lamp && f.p.health != 0 && frame.shots.len() < 1023 { frame.shots.push(wire.GameShot { id: f.p.id, weapon: wire.CS_LAMP, x: f.cs.charge.to_f32() }) } }
+        for (at,hole) in s.holes { if at+4 > s.now && frame.shots.len() < 1023 { frame.shots.push(hole) } }
+    }
+    for (at,spray) in s.sprays { if at+128 > s.now && frame.shots.len() < 1023 { frame.shots.push(spray) } }
+    if s.game == 2 {
+        for f in s.people {
+            if f.et.impact_until > s.now && frame.shots.len() < 1024 { frame.shots.push(f.et.impact) }
+            if s.et_report(f) is .Some(a) { if frame.shots.len() < 1024 { frame.shots.push(a) } }
+            if f.et.rise_until > s.now && frame.shots.len() < 1024 { frame.shots.push(wire.GameShot { id: f.p.id, weapon: wire.ET_NOTICE, x: f.et.rise.to_f32() }) }
+            if f.et.notice_until > s.now && frame.shots.len() < 1024 { frame.shots.push(wire.GameShot { id: f.p.id, weapon: wire.ET_NOTICE, x: f.et.notice.to_f32() }) }
+            if f.et.voice_until > s.now && frame.shots.len() < 1024 { frame.shots.push(wire.GameShot { id: f.p.id, weapon: wire.ET_VOICE, x: f.et.voice.to_f32() }) }
+            if f.et.sheet_until > s.now { s.et_sheet(f,mut frame.shots) }
+            if f.et.tread_until > s.now && frame.shots.len() < 1024 { frame.shots.push(wire.GameShot { id: f.p.id, weapon: f.et.tread }) }
+        }
+    }
+    if s.game == 0 { s.q3_wounds(mut frame) }
+    for prize in s.prizes { if prize.ready <= s.now { frame.items.push(if s.game == 0 { q3_variant(prize) } else { prize.item }) } }
+    wire.encode_frame(frame)
+}
+
+fn take_prize(mut f: Fighter, prize: Prize, now: u64, game: u8) -> u64 {
+    if game == 0 {
+        let seconds = f.q3_take(prize,now)
+        if seconds != 0 { f.arena.note(q3_pickup_code(prize)) }
+        return seconds
+    }
+    if game == 1 && prize.item.kind <= 30 { return f.cs_take(prize,now) }
+    let k = prize.item.kind
+    let n = prize.value
+    if game == 2 && k < 32 { return if f.et_find(prize,now) { 1 } else { 0 } }
+    if game == 3 && k == 69 { return 0 }
+    if k < 64 {
+        f.p.owned |= 1u64 << k.to_u64()
+        let ammo = f.rounds[k.to_u64()]
+        f.rounds[k.to_u64()] = std.num.max(n,std.num.min(200,ammo+1))
+        f.p.weapon = k
+        return 5
+    }
+    if k == 64 || k == 70 {
+        let cap: u16 = if game == 2 { if f.p.role == 2 { if f.et_hardy() != 0 { 140 } else { 123 } } else { 100+f.et_hardy() } } else if n == 5 || k == 70 { 200 } else { 100 }
+        if f.p.health >= cap { return 0 }
+        f.p.health = std.num.min(cap,f.p.health+n)
+        return if game == 2 { 1 } else { 35 }
+    }
+    if k == 65 || k == 71 {
+        if f.p.armor >= 200 { return 0 }
+        f.p.armor = std.num.min(200,f.p.armor+n)
+        return 25
+    }
+    if game == 2 && k == 69 && n == 0 {
+        let took = f.et_supply(true)
+        // One from a practised field ops holds two clips.
+        if took && prize.ammo_count == 2 { let _ = f.et_supply(true) }
+        return if took { 1 } else { 0 }
+    }
+    if k == 69 {
+        if n == 0 {
+            let changed = false
+            for w in 1..32u64 {
+                if f.p.owned & (1u64 << w) == 0 { continue }
+                let clip = gun(game,w.to_u8()).clip
+                if f.rounds[w] < clip { f.rounds[w] = clip; changed = true }
+            }
+            return if !changed { 0 } else if game == 2 { 1 } else { 5 }
+        }
+        let index = n.to_u64()
+        if f.rounds[index] >= 200 { return 0 }
+        f.rounds[index] = std.num.min(200,f.rounds[index]+gun(0,n.to_u8()).clip/2)
+        return 40
+    }
+    let end = now+n.to_u64()*128
+    match k {
+        66 => f.quad = end, 67 => f.haste = end, 68 => f.invis = end,
+        72 => f.regen = end, 73 => f.flight = end, 74 => f.suit = end,
+        _ => return 0,
+    }
+    120
+}
+
+priv fn Fighter.mend(mut f: Fighter, game: u8, now: u64) {
+    // A Fortress medic heals two every three seconds.
+    if game == 3 && f.p.role == 5 && now%384 == 0 && f.p.health > 0 {
+        let top = wire.tfc_limits(5).0
+        if f.p.health < top { f.p.health = std.num.min(top,f.p.health+2) }
+    }
+    if now%128 == 0 {
+        // Three a second up to all a medic has, then two up to 1.12 times that.
+        if game == 2 && f.p.role == 2 {
+            let top: u16 = if f.et_hardy() != 0 { 140 } else { 123 }
+            if f.p.health < top { f.p.health = std.num.min(top,f.p.health+(if f.p.health < 110+f.et_hardy() { 3 } else { 2 })) }
+        }
+    }
+}
+
+priv fn Fighter.walk(mut f: Fighter, game: u8, terrain: wire.Terrain, now: u64) {
+    if !f.steps && now-f.last > 32 { f.cmd.buttons = 0 }
+    if f.leads {
+        if game == 3 { f.tfc_actions(now) }
+        f.actions(game,now)
+        if game == 0 && now >= f.q3_pulse { f.q3_second(now); f.q3_pulse = now+128 }
+        f.mend(game,now)
+    }
+    // Every command arrives, so what was tapped is in one of them.
+    let buttons = if f.steps { f.cmd.buttons } else { f.cmd.buttons | f.pressed }
+    if f.tf.planting != 0 { buttons &= 0xffe0 }
+    if game == 3 && f.tf.feign != 0 { buttons = 32 }
+    if game == 2 && f.p.weapon == wire.ET_MOUNTED && f.et.mount < terrain.mounts.len() {
+        let m = terrain.mounts[f.et.mount]
+        let (yaw,pitch) = m.hold(f.cmd.yaw,f.cmd.pitch)
+        f.cmd.yaw = yaw; f.cmd.pitch = pitch; f.b.et_lock = 0
+        terrain.et_crew(mut f.b,m,yaw,pitch)
+        return
+    }
+    if !f.moves { return }
+    if game == 2 && f.p.weapon == 6 && !f.b.et_prone { f.cmd.buttons &= 0xff7f }
+    if game == 2 { buttons = terrain.et_stance(mut f.b,f.cmd.yaw,f.p.weapon,buttons); buttons = wire.et_move(mut f.b,f.p.weapon,buttons,f.stamina) }
+    let speed = wire.run_speed(game,f.p.role,f.p.weapon,if game != 2 { buttons } else if f.et.skill[ET_HEAVY] >= 3 { buttons|32768 } else { buttons&32767 },f.haste>now)
+    if f.slow > now { speed *= 0.5 }
+    if game == 3 { speed *= wire.tfc_limp((f.tf.legs+0.5).to_u64()<<29); if f.tf.rooted > now { speed = 0.0 } }
+    if game == 1 { terrain.cs_move(mut f.b,f.cmd.yaw,f.cmd.pitch,buttons,speed); return }
+    let forward: f32 = if buttons&1 != 0 { 1.0 } else if buttons&2 != 0 { -1.0 } else { 0.0 }
+    let right: f32 = if buttons&8 != 0 { 1.0 } else if buttons&4 != 0 { -1.0 } else { 0.0 }
+    if game == 0 {
+        let cmd = f.cmd; cmd.buttons = buttons
+        terrain.q3_move(mut f.b,cmd,speed,f.flight > now)
+        return
+    }
+    if game == 3 { terrain.tfc_move(mut f.b,f.cmd.yaw,f.cmd.pitch,buttons,speed); return }
+    if game == 2 { terrain.et_walk(mut f.b,f.cmd.yaw,f.cmd.pitch,buttons,speed) }
+    else { terrain.run_body(mut f.b,game,f.cmd.yaw,forward,right,buttons&16 != 0,buttons&32 != 0,1.0/128.0,speed) }
+    if game == 2 && f.b.et_jump == 109 && f.adrenaline <= now {
+        if f.stamina < 128 { f.et.recovery = 0 }
+        f.stamina -= std.num.min(f.stamina,128)
+    }
+}
+
+/// One player by one command: the way there, how they land, and what they stand in.
+priv fn Sim.step_player(mut s: Sim, i: u64) {
+    let now = s.now
+    let leads = s.people[i].leads
+    let before = s.people[i].b
+    // Everybody alive is solid to everybody else, as in all four originals.
+    s.terrain.gather(s.people[i].b,i,s.standing)
+    s.people[i].walk(s.game,s.terrain,s.now)
+    s.terrain.crowd.clear()
+    s.standing[i] = wire.stander(s.people[i].b,s.game)
+    if s.game == 0 && !before.ground && s.people[i].b.ground {
+        s.q3_land(i,before)
+        if s.people[i].p.health == 0 { return }
+    }
+    if s.game == 2 {
+        s.et_tread(i,before)
+        if s.people[i].p.health == 0 { return }
+    }
+    if s.game == 3 {
+        if !before.ground && s.people[i].b.ground { s.tfc_land(i,before.vz) }
+        if leads { s.cs_breathe(i) }
+        if s.people[i].p.health == 0 { return }
+    }
+    if s.game == 1 {
+        if !before.ground && s.people[i].b.ground { s.cs_land(i,before.vz) }
+        if leads { s.cs_breathe(i) }
+        if s.people[i].p.health == 0 { return }
+    }
+    if s.game == 0 && leads {
+        s.q3_environment(i)
+        if !s.alcoves.is_empty() && s.people[i].p.health > 0 { s.q3_stand(i) }
+        if s.people[i].p.health == 0 { return }
+    }
+    s.touch_world(i)
+}
+
+pub fn Sim.tick(mut s: Sim) {
+    s.now += 1
+    s.move_brushes()
+    let now = s.now
+    if now%128 == 0 { s.prizes.retain { prize => prize.expires == 0 || prize.expires > now } }
+    s.smoke.retain { cloud => cloud.expires > now }
+    s.standing.clear()
+    for f in s.people { let q = wire.stander(f.b,s.game); if f.p.health == 0 { q.tall = 0.0 }; s.standing.push(q) }
+    for g in s.sentries { if wire.tfc_hull(g.shape(),g.pos.x,g.pos.y,g.pos.z) is .Some(q) { s.standing.push(q) } }
+    for i in 0..s.people.len() {
+        let line = s.lines.len()
+        if s.people[i].steps {
+            line = s.lines.find_index({ l => l.id == s.people[i].p.id }) ?? s.lines.len()
+            s.people[i].steps = line < s.lines.len()
+        }
+        let steps = s.people[i].steps
+        if steps {
+            s.lines[line].grant()
+            s.people[i].leads = true
+            // The dead only ask to rise again.
+            if s.people[i].p.health == 0 { for nth in 0..2u64 { if s.lines[line].take(nth) is .Some(c) { s.people[i].obey(s.game,now,c) } } }
+        }
+        if s.people[i].p.health == 0 {
+            if s.game == 3 { s.tfc_throw(i) }
+            if s.game == 1 && s.now < s.people[i].ready { s.cs_tumble(i) }
+            if s.now < s.people[i].ready || (s.game == 0 && !s.people[i].q3_rise(s.now)) { continue }
+            // Whoever still holds a key stays where they are.
+            if s.game == 1 && s.people[i].cmd.buttons != 0 { continue }
+            if s.game == 2 { s.et_lay(i) }
+            s.spawn(i)
+            s.people[i].arena.rising = s.game == 0
+        }
+        if s.people[i].infected && s.now >= s.people[i].fever {
+            let infector = s.people[i].infector
+            s.people[i].fever = s.now+256
+            s.tfc_contagion(i)
+            s.apply_damage(i,infector,8,18,false)
+            if s.people[i].p.health == 0 { continue }
+        }
+        if s.game == 3 { s.tfc_flames(i); if s.people[i].p.health == 0 { continue } }
+        if s.game == 2 { s.et_sense(i); s.et_smoulder(i); if s.people[i].p.health == 0 { continue } }
+        if s.game < 2 && s.people[i].burn > s.now && s.now%64 == 0 {
+            let burner = s.people[i].burner
+            s.apply_damage(i,burner,5,12,false)
+            if s.people[i].p.health == 0 { continue }
+        }
+        for nth in 0..2u64 {
+            if steps {
+                s.people[i].leads = nth == 0
+                if s.lines[line].take(nth) is .Some(c) { s.people[i].moves = true; s.people[i].obey(s.game,now,c) }
+                else if nth > 0 { break }
+                else {
+                    // Nothing has come. A moment later it will, so the player waits for it.
+                    s.people[i].moves = s.lines[line].absent()
+                    if s.people[i].moves { s.people[i].cmd.buttons = 0 }
+                }
+            }
+            s.step_player(i)
+            s.paint(i)
+            if s.people[i].p.health == 0 || !steps { break }
+        }
+    }
+    // Rotate the first shooter so simultaneous lethal shots do not always favor the first joiner.
+    for j in 0..s.people.len() {
+        let i = (s.now+j)%s.people.len()
+        if s.game == 1 { s.cs_drop(i) }
+        if s.people[i].p.health > 0 { s.fire(i) }
+    }
+    s.fly()
+    if s.game == 2 { s.et_cool(); s.et_burn() }
+    if !s.sentries.is_empty() { s.defenses() }
+    if s.game == 1 { s.cs_animate() }
+    for f in mut s.people {
+        if f.p.health == 0 && !f.counted { s.scores[f.score].deaths += 1; f.counted = true }
+        f.pressed = f.later; f.later = 0; f.record_pose(now,now%4 == s.beat)
+    }
+}

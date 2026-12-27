@@ -1,0 +1,16 @@
+namespace wire
+
+/// For tests: everything in a frame as text, and the hash of its bytes. Two
+/// machines that print the same line hold the same match.
+pub fn digest(f: GameFrame) -> str {
+    let hash = 14695981039346656037u64
+    for b in encode_frame(f) { hash = (hash^b.to_u64()).wrapping_mul(1099511628211) }
+    let line = "${f.tick} $hash"
+    for p in f.players { line.push(" p${p.id}:${p.flags}:${p.owned}:${p.armor}:${p.weapon}:${p.ammo}:${p.health}:${p.vx}:${p.vy}:${p.vz}:${p.pitch}:${p.skin}") }
+    for i in f.items { line.push(" i${i.kind}:${i.x}:${i.y}:${i.z}") }
+    for a in f.shots {
+        line.push(" s${a.weapon}:${a.id}:${a.x}:${a.y}:${a.z}")
+        if a.weapon == GOLD_SPRAY { if a.spray() is .Some((_,choice)) { line.push(":$choice") } }
+    }
+    line
+}

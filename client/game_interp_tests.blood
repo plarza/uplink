@@ -1,0 +1,58 @@
+namespace uplink
+
+priv fn remote_poses(n: u64) -> Vec<gamerender.Pose> {
+    Vec.filled(n,gamerender.Pose { x: -1.0, y: 0.0, z: 0.0, yaw: 0.0, pitch: 0.0 })
+}
+
+test "remote interpolation follows short yaw arc and bridges loss then freezes" {
+    let h = Interpolation {}
+    let poses = remote_poses(1)
+    let f = wire.GameFrame { tick: 4294967292, players: [wire.GamePlayer { id: 2, health: 1, yaw: 359.0, vx: 256.0 }] }
+    h.sample(f,1,0,mut poses)
+    f.tick = 0
+    f.players[0].x = 8.0
+    f.players[0].yaw = 1.0
+    h.sample(f,1,31250000,mut poses)
+    h.sample(f,1,46875000,mut poses)
+    assert poses[0].x == 4.0 && poses[0].yaw == 360.0
+    h.sample(f,1,125000000,mut poses)
+    assert poses[0].x == 16.0
+    f.tick = 12
+    f.players[0].x = 512.0
+    h.sample(f,1,125000000,mut poses)
+    assert poses[0].x == 512.0
+}
+
+test "remote interpolation matches reordered missiles and respects hidden players and pickups" {
+    let h = Interpolation {}
+    let poses = remote_poses(4)
+    let f = wire.GameFrame { tick: 4, players: [wire.GamePlayer { id: 1, health: 1 },wire.GamePlayer { id: 2, health: 1, flags: 32 },wire.GamePlayer { id: 3, health: 1 }],
+        items: [wire.GameItem {}], shots: [wire.GameShot { id: 1, vx: 1024.0 },wire.GameShot { id: 1, x: 64.0, vx: 1024.0 }] }
+    h.sample(f,1,0,mut poses)
+    f.tick = 8
+    f.players[2].id = 4
+    f.players[2].x = 8.0
+    f.shots[0].x = 96.0
+    f.shots[1].x = 32.0
+    h.sample(f,1,31250000,mut poses)
+    h.sample(f,1,46875000,mut poses)
+    assert poses[0].x == 8.0 && poses[1].x == -1.0
+    assert poses[2].x == 80.0 && poses[3].x == 16.0
+}
+
+test "remote interpolation delivers evenly spaced 120 Hz motion at 32 Hz authority" {
+    let h = Interpolation {}
+    let poses = remote_poses(1)
+    let f = wire.GameFrame { players: [wire.GamePlayer { id: 2, health: 1, vx: 256.0 }] }
+    for i in 0..256u64 {
+        let n = i*32/120
+        f.tick = n.to_u32()*4
+        f.players[0].x = n.to_f32()*8.0
+        let prev = poses[0].x
+        h.sample(f,1,i*1000000000/120,mut poses)
+        if i > 8 {
+            let step = poses[0].x-prev
+            assert step > 2.133 && step < 2.134
+        }
+    }
+}

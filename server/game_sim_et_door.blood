@@ -1,0 +1,265 @@
+namespace uplinkd
+
+/// Use_BinaryMover on a func_door_rotating: open it away from this soldier, or
+/// hold it open two seconds more. In a free for all the team locks stay off.
+fn Sim.et_knock(mut s: Sim, person: u64) -> bool {
+    let b = s.people[person].b
+    let c = s.people[person].cmd
+    let (yaw,pitch) = (c.yaw.to_f64()*0.017453292519943295,c.pitch.to_f64()*0.017453292519943295)
+    let ahead = std.f64.cos(pitch)*96.0
+    let look = wire.GameShot { x: b.x, y: b.y, z: b.eye(2), vx: (std.f64.cos(yaw)*ahead).to_f32(), vy: (std.f64.sin(yaw)*ahead).to_f32(), vz: (std.f64.sin(pitch)*96.0).to_f32() }
+    if s.terrain.switch_at(look) is .Some(k) { s.et_throw(k); return true }
+    let frac = s.terrain.ray(look.x,look.y,look.z,look.vx,look.vy,look.vz)
+    if frac >= 1.0 { return false }
+    let .Some(i) = s.terrain.mover_hit(look,frac) else { return false }
+    let m = s.terrain.movers[i]
+    if m.kind != 15 { return false }
+    if m.state.rate != 0.0 { return true }
+    if m.state.phase != 0.0 { s.terrain.movers[i].until = s.now+(m.wait*128.0).to_u64(); return true }
+    // IsBinaryMoverBlocked: is the way it turns by itself the way they stand?
+    let (x,y,_,px,py) = m.leaf()
+    let toward = (py-y)*(b.x-x)+(x-px)*(b.y-y)
+    s.terrain.movers[i].state.rate = if toward >= 0.0 { -m.step } else { m.step }
+    true
+}
+
+/// A switch sends all that hangs on it to its other end, each after its wait.
+fn Sim.et_throw(mut s: Sim, k: u64) {
+    // A lever is dead while its gate moves, and the track's while a tug is upon it.
+    for m in s.terrain.movers { if m.kind == 19 && m.target.to_u64() == k && m.state.rate != 0.0 { return } }
+    for g in s.terrain.shapes.tugs {
+        let run = s.terrain.movers[g.leader].run()
+        if g.switch == k && run > g.near && run < g.far { return }
+    }
+    for m in mut s.terrain.movers {
+        if (m.kind != 17 && m.kind != 19) || m.target.to_u64() != k { continue }
+        m.activated = !m.activated
+        m.until = s.now+(m.wait*128.0).to_u64()
+    }
+}
+
+/// G_Script's gotomarker: at an even pace, and waiting for whoever is in the way.
+fn Sim.et_slide(mut s: Sim, i: u64) {
+    let m = s.terrain.movers[i]
+    let goal = if m.activated { 1.0-m.initial } else { m.initial }
+    if m.state.phase == goal { return }
+    if s.now < m.until { return }
+    m.state.rate = if goal > m.state.phase { m.step } else { 0.0-m.step }
+    let rest = m
+    m.advance()
+    s.terrain.movers[i].state.broken = true
+    let stuck = false
+    for f in s.people { if f.p.health > 0 && s.terrain.blocked(m,f.b,2) { stuck = true; break } }
+    if stuck { m = rest; m.state.rate = 0.0 }
+    s.terrain.movers[i] = m
+}
+
+/// G_Script's followpath and followspline: all that hangs together goes together,
+/// and none of it goes where somebody stands who cannot be moved along.
+fn Sim.et_track(mut s: Sim, i: u64) {
+    let group = s.terrain.movers[i].health
+    for k in 0..i { if s.terrain.movers[k].kind == 19 && s.terrain.movers[k].health == group { return } }
+    let m = s.terrain.movers[i]
+    let goal = if m.activated { 1.0-m.initial } else { m.initial }
+    let tug = s.terrain.shapes.tugs.view_of().find_index({ g => g.leader == i })
+    if tug is .Some(n) { goal = s.et_drive(n) }
+    if m.state.phase == goal || s.now < m.until {
+        if m.state.rate != 0.0 || m.previous != m.state.phase {
+            for k in i..s.terrain.movers.len() {
+                let q = s.terrain.movers[k]
+                if q.kind != 19 || q.health != group { continue }
+                q.state.rate = 0.0; q.previous = q.state.phase; s.terrain.shapes.settle(mut q); s.terrain.movers[k] = q
+            }
+        }
+        return
+    }
+    let members: Vec<(u64,wire.Mover)> = []
+    for k in i..s.terrain.movers.len() {
+        let q = s.terrain.movers[k]
+        if q.kind != 19 || q.health != group { continue }
+        members.push((k,q))
+        q.state.phase = m.state.phase
+        q.state.rate = if goal > m.state.phase { q.step } else { 0.0-q.step }
+        s.terrain.shapes.advance(mut q)
+        s.terrain.movers[k] = q
+    }
+    // A tug shoves whoever is before it along. A door waits.
+    let stuck = false
+    for j in 0..s.people.len() {
+        if s.people[j].p.health == 0 { continue }
+        for (k,_) in members {
+            let q = s.terrain.movers[k]
+            s.terrain.movers[k].state.broken = true
+            let hit = s.terrain.blocked(q,s.people[j].b,2)
+            s.terrain.movers[k].state.broken = false
+            if !hit { continue }
+            let b = s.people[j].b
+            if tug.is_some() && s.terrain.shove(q,mut b,2) { s.people[j].b = b } else { stuck = true }
+        }
+    }
+    if !stuck { return }
+    for (k,old) in members {
+        let q = old
+        q.state.rate = 0.0; q.previous = q.state.phase; s.terrain.shapes.settle(mut q); s.terrain.movers[k] = q
+    }
+}
+
+/// Railgun's first tug goes for whoever stands in its cab: the Axis fetch with it
+/// and bring home, the Allies take it back. Both at once hold it. Left alone it
+/// rolls on to the end of its length of track. Nothing is loaded in a free for
+/// all, so either end only turns the errand round.
+priv fn Sim.et_drive(mut s: Sim, n: u64) -> f32 {
+    let g = s.terrain.shapes.tugs[n]
+    let m = s.terrain.movers[g.leader]
+    let (axis,allies) = (false,false)
+    for f in s.people { if f.p.health > 0 && g.holds(m,f.b) { if f.p.skin > 5 { axis = true } else { allies = true } } }
+    if m.state.phase >= 1.0 { s.terrain.shapes.tugs[n].laden = true; g.laden = true }
+    if m.state.phase <= 0.0 { s.terrain.shapes.tugs[n].laden = false; g.laden = false }
+    let run = m.run()
+    let goal = m.state.phase
+    if axis != allies { goal = if axis != g.laden { 1.0 } else { 0.0 } }
+    else if m.state.rate != 0.0 && (run/128.0).to_u64() == ((run+m.travel_by(m.state.rate))/128.0).to_u64() { goal = if m.state.rate > 0.0 { 1.0 } else { 0.0 } }
+    if goal == m.state.phase || g.switch >= s.terrain.movers.len() { return goal }
+    // The barrier is down: up to it and no further.
+    if s.et_shut(g.switch) {
+        let next = run+m.travel_by(if goal > m.state.phase { m.step } else { 0.0-m.step })
+        if (run <= g.near && next > g.near) || (run >= g.far && next < g.far) { return m.state.phase }
+    }
+    goal
+}
+
+/// Whether what hangs on a switch is where it was at the start.
+priv fn Sim.et_shut(s: Sim, k: u64) -> bool {
+    for m in s.terrain.movers { if m.kind == 17 && m.target.to_u64() == k { return !m.activated } }
+    false
+}
+
+fn Sim.et_door(mut s: Sim, i: u64) {
+    let m = s.terrain.movers[i]
+    if m.state.rate == 0.0 {
+        if m.state.phase == 0.0 || s.now < m.until { return }
+        m.state.rate = if m.state.phase > 0.0 { -m.step } else { m.step }
+    }
+    m.advance()
+    // Nobody is crushed: it turns back from whoever stands in its way.
+    let open = s.terrain.movers[i]
+    s.terrain.movers[i].state.broken = true
+    let stuck = false
+    for f in s.people { if f.p.health > 0 && s.terrain.blocked(m,f.b,2) { stuck = true; break } }
+    s.terrain.movers[i] = open
+    if stuck {
+        m.state.phase = m.previous
+        m.state.rate = if m.state.rate == 0.0 { 0.0-open.state.rate } else { 0.0-m.state.rate }
+        if m.state.phase == 0.0 { m.state.rate = 0.0 }
+    } else if m.state.rate == 0.0 && m.state.phase != 0.0 { m.until = s.now+(m.wait*128.0).to_u64() }
+    s.terrain.movers[i] = m
+}
+
+test "ET doors open on use, away from whoever opens them, and shut by themselves" {
+    let s = Sim { game: 2, now: 1024, terrain: wire.Terrain.new([])? }
+    s.spawns.push(wire.Body { x: 0.0, y: 0.0, z: 0.0 }); s.angles.push(0.0)
+    s.join(1); s.spawn(0)
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([85u8,77,86,49]); b.push_u32_le(1)
+    for n in [15u32,1,0,0xffffffff] { b.push_u32_le(n) }
+    for v in [64.0f32,0.0,0.0,68.0,48.0,96.0, 0.0,0.0,0.0, 66.0,0.0,0.0, 0.0,0.0,90.0, 90.0,2.0,0.0,2.0,0.0] { b.push_u32_le(v.to_bits()) }
+    s.terrain.load_movers(b.view_of())?
+    for side in [1.0f32,-1.0] {
+        s.people[0].b = wire.Body { x: 66.0-side*50.0, y: 24.0, z: 0.0, ground: true }
+        s.people[0].cmd = wire.GameInput { yaw: if side > 0.0 { 0.0 } else { 180.0 }, pitch: 0.0 }
+        assert s.et_knock(0)
+        for _ in 0..130u64 { s.now += 1; s.et_door(0) }
+        // The leaf now lies on the far side of the frame.
+        assert s.terrain.movers[0].state.phase == 0.0-side
+        assert s.terrain.ray(66.0+side*24.0,-20.0,48.0,0.0,40.0,0.0) < 1.0
+        for _ in 0..390u64 { s.now += 1; s.et_door(0) }
+        assert s.terrain.movers[0].state.phase == 0.0 && s.terrain.movers[0].state.rate == 0.0
+    }
+}
+
+test "ET switch opens its gate after a moment, shuts it again, and waits for whoever stands there" {
+    let s = Sim { game: 2, now: 1024, terrain: wire.Terrain.new([])? }
+    s.spawns.push(wire.Body { x: 0.0, y: 0.0, z: 0.0 }); s.angles.push(0.0)
+    s.join(1); s.spawn(0)
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([85u8,77,86,49]); b.push_u32_le(2)
+    for n in [18u32,1,0,0xffffffff] { b.push_u32_le(n) }
+    for v in [40.0f32,-16.0,0.0,48.0,16.0,96.0, 0.0,0.0,0.0, 0.0,0.0,0.0, 0.0,0.0,0.0, 1.0,0.0,0.0,0.0,0.0] { b.push_u32_le(v.to_bits()) }
+    for n in [17u32,2,2,0] { b.push_u32_le(n) }
+    for v in [200.0f32,-64.0,0.0,208.0,64.0,96.0, 0.0,128.0,0.0, 200.0,0.0,0.0, 0.0,0.0,0.0, 32.0,0.5,0.0,0.0,0.0] { b.push_u32_le(v.to_bits()) }
+    s.terrain.load_movers(b.view_of())?
+    s.people[0].b = wire.Body { x: 0.0, y: 0.0, z: 0.0, ground: true }
+    s.people[0].cmd = wire.GameInput { yaw: 0.0, pitch: 0.0 }
+    assert s.et_knock(0)
+    for _ in 0..60u64 { s.now += 1; s.et_slide(1) }
+    assert s.terrain.movers[1].state.phase == 0.0
+    for _ in 0..520u64 { s.now += 1; s.et_slide(1) }
+    assert s.terrain.movers[1].state.phase == 1.0 && s.terrain.movers[1].state.rate == 0.0
+    // Back again, but not through somebody.
+    s.people[0].b.x = 204.0
+    s.et_throw(0)
+    for _ in 0..600u64 { s.now += 1; s.et_slide(1) }
+    let held = s.terrain.movers[1].state.phase
+    assert held > 0.5 && held < 1.0
+    s.people[0].b.x = 0.0
+    for _ in 0..600u64 { s.now += 1; s.et_slide(1) }
+    assert s.terrain.movers[1].state.phase == 0.0
+}
+
+priv fn et_row_of(mut b: std.bytes.Bytes, h: [u32;4], v: [f32;20]) {
+    for n in h { b.push_u32_le(n) }
+    for x in v { b.push_u32_le(x.to_bits()) }
+}
+
+/// A path along x that turns up at the end, a box of eight units following it, and a tug's cab upon it.
+priv fn et_rail(cab: bool) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    let rows = if cab { 8u32 } else { 7u32 }
+    b.push_bytes([85u8,77,86,49]); b.push_u32_le(rows)
+    et_row_of(mut b,[18,1,0,0xffffffff],[40.0,-16.0,0.0,48.0,16.0,96.0, 0.0,0.0,0.0, 0.0,0.0,0.0, 0.0,0.0,0.0, 1.0,0.0,0.0,0.0,0.0])
+    et_row_of(mut b,[17,2,1,0],[900.0,900.0,0.0,908.0,908.0,8.0, 0.0,0.0,8.0, 900.0,900.0,0.0, 0.0,0.0,0.0, 64.0,0.0,0.0,0.0,0.0])
+    et_row_of(mut b,[19,3,0,if cab { 0xffffffffu32 } else { 0 }],[-64.0,-64.0,0.0,64.0,64.0,8.0, 0.0,512.0,10.0, 0.0,0.0,0.0, 0.0,0.0,1.0, 128.0,0.0,3.0,64.0,0.0])
+    et_row_of(mut b,[20,5,0,2],[1.0,0.0,0.0,64.0, -1.0,0.0,0.0,64.0, 0.0,1.0,0.0,64.0, 0.0,-1.0,0.0,64.0, 0.0,0.0,1.0,8.0])
+    et_row_of(mut b,[20,1,0,2],[0.0,0.0,-1.0,0.0, 0.0,0.0,0.0,0.0, 0.0,0.0,0.0,0.0, 0.0,0.0,0.0,0.0, 0.0,0.0,0.0,0.0])
+    et_row_of(mut b,[21,5,0,2],[0.0,0.0,0.0,0.0, 64.0,0.0,0.0,0.0, 128.0,0.0,0.0,0.0, 192.0,0.0,0.0,0.0, 256.0,0.0,0.0,0.0])
+    et_row_of(mut b,[21,5,0,2],[320.0,0.0,0.0,0.0, 384.0,0.0,0.0,45.0, 448.0,0.0,0.0,90.0, 512.0,0.0,0.0,90.0, 576.0,0.0,0.0,90.0])
+    if cab { et_row_of(mut b,[22,0,0,2],[-32.0,-32.0,8.0,32.0,32.0,100.0, 128.0,256.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]) }
+    b
+}
+
+test "ET tug goes for whoever stands in its cab, carries them, and stops at a closed switch" {
+    let s = Sim { game: 2, now: 1024, terrain: wire.Terrain.new([])? }
+    s.spawns.push(wire.Body { x: 0.0, y: 0.0, z: 0.0 }); s.angles.push(0.0)
+    s.join(1); s.spawn(0); s.join(2); s.spawn(1)
+    s.terrain.load_movers(et_rail(true).view_of())?
+    s.people[1].b = wire.Body { x: 0.0, y: 900.0, z: 0.0 }
+    s.people[0].p.skin = 6
+    s.people[0].b = wire.Body { x: 0.0, y: 0.0, z: 8.03125, ground: true }
+    for _ in 0..512u64 { s.now += 1; s.move_brushes() }
+    // One unit a tick, and the barrier at 128.
+    assert std.f32.abs(s.terrain.movers[2].run()-128.0) < 1.5 && std.f32.abs(s.people[0].b.x-s.terrain.movers[2].run()) < 1.0
+    s.et_throw(0)
+    for _ in 0..512u64 { if s.terrain.movers[2].state.phase < 1.0 { s.now += 1; s.move_brushes() } }
+    assert s.terrain.movers[2].state.phase == 1.0 && std.f32.abs(s.people[0].b.x-512.0) < 2.0
+    // Loaded, the same driver brings it home. The other side at his elbow holds it.
+    for _ in 0..64u64 { s.now += 1; s.move_brushes() }
+    let run = s.terrain.movers[2].run()
+    assert run < 450.0
+    s.people[1].p.skin = 1; s.people[1].b = s.people[0].b
+    for _ in 0..256u64 { s.now += 1; s.move_brushes() }
+    assert run-s.terrain.movers[2].run() <= 130.0
+}
+
+test "ET door on a path turns with it, bears weight, and is a wall when it hangs" {
+    let s = Sim { game: 2, now: 1024, terrain: wire.Terrain.new([])? }
+    s.terrain.load_movers(et_rail(false).view_of())?
+    assert s.terrain.ray(0.0,0.0,100.0,0.0,0.0,-200.0) > 0.45 && s.terrain.ray(300.0,0.0,100.0,0.0,0.0,-200.0) == 1.0
+    s.et_throw(0)
+    for _ in 0..600u64 { s.now += 1; s.move_brushes() }
+    let m = s.terrain.movers[2]
+    assert m.state.phase == 1.0 && m.state.rate == 0.0
+    // A quarter turn on, the same square slab.
+    assert s.terrain.ray(512.0,60.0,100.0,0.0,0.0,-200.0) < 0.5 && s.terrain.ray(0.0,0.0,100.0,0.0,0.0,-200.0) == 1.0
+    let ((x,_,_),turn) = wire.track_spot(et_rail(false).view_of(),2,1.0)
+    assert x == 512.0 && turn == 90.0
+}

@@ -1,0 +1,112 @@
+namespace wire
+
+/// Game in the high byte, alphabetical map index in the low byte. Zero is a real map.
+pub const NO_MAP: u16 = 65535
+pub const MAP_CAP: u64 = 64
+pub const GAME_ROOM: u64 = BODY - 3 - 2
+
+/// Gameplay is opaque to the link. Every packet names its map so an in-flight
+/// datagram cannot cross a map switch. The authenticated connection identifies the player.
+pub fn game_body(mut body: std.bytes.Bytes, kind: u8, map: u16, data: [u8]) -> bool {
+    body.clear()
+    if map == NO_MAP || data.len() > GAME_ROOM { return false }
+    let at = begin_media(mut body, kind)
+    body.push_u16_le(map)
+    body.push_bytes(data)
+    end_media(mut body, at)
+    true
+}
+
+pub fn game_packet(move data: std.bytes.Bytes) -> Option<(u16, std.bytes.Bytes)> {
+    if data.len() < 2 || data.len() > GAME_ROOM + 2 { return .None }
+    let map = std.bytes.load_u16_le(data, 0)
+    if map == NO_MAP { return .None }
+    data.consume(2)
+    .Some((map, move data))
+}
+
+pub const GAME_CHUNK: u64 = 1024
+pub const GAME_LIMIT: u64 = 65536
+
+pub fn snapshot_part(mut body: std.bytes.Bytes, map: u16, frame: u32, part: u64, data: [u8]) {
+    body.clear()
+    let at = begin_media(mut body, F_SNAPSHOT)
+    body.push_u16_le(map)
+    body.push_u32_le(frame)
+    body.push_byte(part.to_u8())
+    body.push_byte(((data.len() + GAME_CHUNK - 1) / GAME_CHUNK).to_u8())
+    let start = part * GAME_CHUNK
+    body.push_bytes(data[start..std.num.min(start + GAME_CHUNK, data.len())])
+    end_media(mut body, at)
+}
+
+/// Four consecutive frame numbers share a ring. The server increments the
+/// number across map switches. A switch invalidates the entire old window.
+priv const SNAP_WINDOW: u64 = 4
+priv struct Assembly {
+    frame: u32
+    count: u64
+    seen: u64 = 0
+    left: u64
+    data: std.bytes.Bytes
+}
+pub struct Snapshots {
+    frame: u32 = 0
+    map: u16 = NO_MAP
+    floor: Option<u32> = .None
+    slots: Vec<Option<Assembly>> = []
+}
+
+pub fn Snapshots.take(mut s: Snapshots, move packet: std.bytes.Bytes) -> Option<(u16, std.bytes.Bytes)> {
+    if packet.len() <= 8 || packet.len() > GAME_CHUNK + 8 { return .None }
+    let map = std.bytes.load_u16_le(packet, 0)
+    let frame = std.bytes.load_u32_le(packet, 2)
+    let part = packet.byte(6).to_u64()
+    let count = packet.byte(7).to_u64()
+    if map == NO_MAP || part >= count || count > GAME_LIMIT / GAME_CHUNK { return .None }
+    if part + 1 < count && packet.len() != GAME_CHUNK + 8 { return .None }
+    if s.map == NO_MAP || before(s.frame, frame) {
+        if map != s.map || frame.wrapping_sub(s.frame).to_u64() >= SNAP_WINDOW {
+            s.slots.clear()
+            // On a return to the same map, even a delayed frame from its
+            // previous visit must stay behind the map boundary.
+            if map != s.map && s.map != NO_MAP { s.floor = .Some(frame.wrapping_sub(1)) }
+            else { s.floor = .None }
+        } else if !s.slots.is_empty() {
+            for slot in mut s.slots {
+                if slot is .Some(a) && frame.wrapping_sub(a.frame).to_u64() >= SNAP_WINDOW { slot = .None }
+            }
+        }
+        s.map = map
+        s.frame = frame
+    } else if map != s.map || s.frame.wrapping_sub(frame).to_u64() >= SNAP_WINDOW { return .None }
+    if s.floor is .Some(last) && !before(last, frame) { return .None }
+    let i = frame.to_u64() % SNAP_WINDOW
+    if !s.slots.is_empty() {
+        if s.slots[i] is .Some(a) && a.frame == frame && a.count != count { return .None }
+    }
+    if count == 1 {
+        packet.consume(8)
+        s.floor = .Some(frame)
+        return .Some((map, move packet))
+    }
+    while s.slots.len() < SNAP_WINDOW { s.slots.push(.None) }
+    let old = std.mem.replace(mut s.slots[i], .None)
+    let a = match move old {
+        .Some(x) if x.frame == frame => move x
+        _ => Assembly { frame, count, left: count, data: std.bytes.Bytes.with_capacity(count * GAME_CHUNK) }
+    }
+    let bit = 1u64 << part
+    if (a.seen & bit) == 0 {
+        // Append sequential fragments directly. Only fill gaps on reordering.
+        let start = part * GAME_CHUNK
+        if a.data.len() < start { a.data.resize(start, 0) }
+        if a.data.len() == start { a.data.push_bytes(packet.view_range(8, packet.len())) }
+        else { a.data.copy_from_slice(start, packet, 8, packet.len() - 8) }
+        a.seen = a.seen | bit
+        a.left -= 1
+    }
+    if a.left != 0 { s.slots[i] = .Some(move a); return .None }
+    s.floor = .Some(frame)
+    .Some((map, move a.data))
+}

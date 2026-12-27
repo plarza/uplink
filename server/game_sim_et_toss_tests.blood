@@ -1,0 +1,31 @@
+/// What the dead leave, and who may have it.
+namespace uplinkd
+
+test "ET dead drop their gun with its rounds, and only who may carry it takes it, leaving their own" {
+    let floor = std.bytes.Bytes.new()
+    floor.push_u32_le(6)
+    let planes: [f32; 24] = [-1.0,0.0,0.0,1024.0, 1.0,0.0,0.0,1024.0, 0.0,-1.0,0.0,1024.0, 0.0,1.0,0.0,1024.0, 0.0,0.0,-1.0,64.0, 0.0,0.0,1.0,0.0]
+    for x in planes { floor.push_u32_le(x.to_bits()) }
+    let s = Sim { game: 2, now: 8192, terrain: wire.Terrain.new(floor.view_of())? }
+    s.spawns.push(wire.Body { x: 0.0, y: 0.0, z: 0.0 }); s.angles.push(0.0)
+    s.join(1); s.join(2); s.spawn(0); s.spawn(1)
+    s.people[0].p.role = 5; s.people[0].p.skin = 5; s.people[0].et.wish = 12; s.people[0].p.owned = 0; s.people[0].et_spawn()
+    s.people[1].p.role = 1; s.people[1].p.skin = 6; s.people[1].et.wish = 3; s.people[1].p.owned = 0; s.people[1].et_spawn(); s.people[1].p.weapon = 3
+    s.people[0].rounds[12] = 7
+    s.people[0].b = wire.Body { x: 0.0, y: 0.0, z: 0.03125, ground: true }
+    s.people[0].et.shield = 0
+    let killer = s.people[1].score
+    s.apply_damage(0,killer,999,3,false)
+    assert s.prizes.len() == 1 && s.prizes[0].item.kind == 12 && s.prizes[0].value == 7 && s.prizes[0].item.x == 40.0 && std.f32.abs(s.prizes[0].item.z-1.0) < 0.1
+    // A soldier has no use for a Sten.
+    let sten = s.prizes[0]
+    assert !s.people[1].et_find(sten,s.now)
+    // A Thompson he takes for an MP40, which he lays down with the eleven rounds in it.
+    s.people[1].rounds[3] = 11
+    sten.item.kind = 4; sten.value = 20
+    assert s.people[1].et_find(sten,s.now) && s.people[1].p.weapon == 4 && s.people[1].rounds[4] == 20 && s.people[1].et.left == 3 && s.people[1].et.left_rounds == 11
+    assert s.people[1].p.owned&(1u64<<3) == 0
+    // More of the same is only rounds.
+    let had = s.people[1].et.reserve[4]
+    assert s.people[1].et_find(sten,s.now+1) && s.people[1].et.reserve[4] == had+20
+}

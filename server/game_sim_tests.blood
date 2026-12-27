@@ -1,0 +1,257 @@
+namespace uplinkd
+
+priv fn duel(game: u8) -> Sim fails { wire.Bad } {
+    let s = Sim { game, terrain: wire.Terrain.new([])? }
+    s.entities("[{\"classname\":\"info_player_deathmatch\",\"origin\":\"0 0 24\",\"angle\":\"90\"},{\"classname\":\"info_player_start\",\"origin\":\"256 0 24\"}]")?
+    s.enter(1,"first"); s.enter(2,"second")
+    move s
+}
+
+test "game ignores stale, malformed and nonfinite input, caps participation" {
+    let s = duel(0)?
+    s.input(1,wire.pack(wire.GameInput { seq: 8, buttons: 1 }))
+    s.input(1,wire.pack(wire.GameInput { seq: 7, buttons: 2 }))
+    s.input(1,wire.pack(wire.GameInput { seq: 9, pitch: std.f32.from_bits(0x7fc00000) }))
+    s.input(1,[0xff])
+    assert s.people[0].cmd.seq == 8
+    for i in 3..66u64 { s.join(i.to_u16()) }
+    for _ in 0..64 { s.tick() }
+    assert s.people[0].cmd.buttons == 0
+    let .Some(frame) = wire.decode_frame(s.snapshot()) else { assert false; return }
+    assert frame.players.len() == 64 && frame.players[0].seq == 8
+}
+
+test "game rail pickup, lethal hitscan, respawn and reconnect preserve kills until empty" {
+    let s = duel(0)?
+    s.prizes.push(Prize { item: wire.GameItem { kind: 7, z: 24.0 }, value: 10 })
+    s.people[1].p.health = 100
+    s.input(1,wire.pack(wire.GameInput { seq: 1, buttons: 64 }))
+    s.tick()
+    assert s.people[0].rounds[7] == 10
+    for _ in 0..50 { s.tick() }
+    s.input(1,wire.pack(wire.GameInput { seq: 2, buttons: 64 }))
+    s.tick()
+    assert s.people[0].p.weapon == 7 && s.people[0].rounds[7] == 9
+    assert s.prizes[0].ready > s.now && s.people[1].p.health == 0
+    s.input(2,wire.pack(wire.GameInput { seq: 3, buttons: 64 })) // Quake III waits for fire
+    for _ in 0..220 { s.tick() }
+    assert s.people[1].p.health > 0
+    s.leave(1); s.enter(3,"first")
+    let .Some(frame) = wire.decode_frame(s.snapshot()) else { assert false; return }
+    assert frame.players[1].id == 3 && frame.players[1].kills == 1
+    s.leave(2); s.leave(3)
+    assert s.now == 0 && s.scores.is_empty() && s.prizes[0].ready == 0
+}
+
+test "game class loadouts and input cannot equip forbidden weapons" {
+    let s = duel(3)?
+    s.input(1,wire.pack(wire.GameInput { seq: 1, role: 3, weapon: 6 }))
+    s.tick()
+    assert s.people[0].p.weapon == 4
+    s.damage(0,1,512)
+    for _ in 0..128 { s.tick() }
+    assert s.people[0].p.weapon == 6 && s.people[0].p.armor == 100
+    let et = duel(2)?
+    et.input(1,wire.pack(wire.GameInput { seq: 1, role: 2 }))
+    et.spawn(0)
+    assert et.people[0].p.health == 110 && et.people[0].p.owned & (1u64 << 21) != 0
+}
+
+test "game rockets sweep against a solid floor and lift their owner" {
+    let floor = std.bytes.Bytes.new()
+    floor.push_u32_le(6)
+    let planes: [f32; 24] = [-1.0,0.0,0.0,1024.0, 1.0,0.0,0.0,1024.0, 0.0,-1.0,0.0,1024.0, 0.0,1.0,0.0,1024.0, 0.0,0.0,-1.0,64.0, 0.0,0.0,1.0,0.0]
+    for x in planes { floor.push_u32_le(x.to_bits()) }
+    let s = duel(0)?
+    s.terrain = wire.Terrain.new(floor)?
+    s.people[0].equip(0,[5])
+    s.input(1,wire.pack(wire.GameInput { seq: 1, buttons: 64, pitch: -90.0 }))
+    // Missiles start 50 ms along their path, so this one lands at once.
+    s.tick()
+    assert s.missiles.is_empty() && s.people[0].b.vz > 256.0
+    assert s.people[0].p.health > 0 && s.people[0].p.health < 125 && s.scores[0].kills == 0
+}
+
+test "game cabinet restores ammo and a tap between ticks still fires" {
+    let s = duel(2)?
+    s.entities("[{\"classname\":\"trigger_ammo\",\"mins\":\"-16 -16 0\",\"maxs\":\"16 16 48\"}]")?
+    s.people[0].rounds[4] = 1
+    s.input(1,wire.pack(wire.GameInput { seq: 1, buttons: 64 }))
+    s.input(1,wire.pack(wire.GameInput { seq: 2, buttons: 0 }))
+    s.tick()
+    assert s.people[0].rounds[4] == 1 && s.people[0].et.reserve[4] == 90
+    for _ in 0..13u64 { s.tick() }
+    assert s.people[0].rounds[4] == 0
+    assert s.prizes[0].ready == 129
+}
+
+test "game pipebomb waits for its owner's remote detonation" {
+    let s = duel(3)?
+    s.people[0].equip(3,[8])
+    s.input(1,wire.pack(wire.GameInput { seq: 1, buttons: 64 }))
+    s.tick()
+    assert s.missiles.len() == 1
+    s.input(1,wire.pack(wire.GameInput { seq: 2, buttons: 128 }))
+    s.tick()
+    assert s.missiles.is_empty()
+}
+
+test "game solid brushes block rail damage and blast pressure" {
+    let wall = std.bytes.Bytes.new()
+    wall.push_u32_le(6)
+    let planes: [f32; 24] = [-1.0,0.0,0.0,-64.0, 1.0,0.0,0.0,65.0, 0.0,-1.0,0.0,128.0, 0.0,1.0,0.0,128.0, 0.0,0.0,-1.0,64.0, 0.0,0.0,1.0,128.0]
+    for x in planes { wall.push_u32_le(x.to_bits()) }
+    let s = duel(0)?
+    s.terrain = wire.Terrain.new(wall)?
+    s.people[1].b.x = 96.0
+    s.people[0].equip(0,[7])
+    s.input(1,wire.pack(wire.GameInput { seq: 1, buttons: 64 }))
+    s.missiles.push(Missile { shot: wire.GameShot { id: 1, weapon: 5, x: 63.0, z: 24.0, vx: 900.0 }, owner: 0, expires: 128, damage: 100 })
+    s.tick()
+    assert s.people[0].rounds[7] == 9 && s.missiles.is_empty()
+    assert s.people[1].p.health == 125 && s.people[1].b.vx == 0.0
+}
+
+test "game projectile bursts stay within transport size while all remain simulated" {
+    let s = duel(0)?
+    for i in 3..65u64 { s.join(i.to_u16()) }
+    for j in 0..2048u64 {
+        s.missiles.push(Missile { shot: wire.GameShot { id: 1, weapon: 8, x: j.to_f32(), z: 256.0, vx: 2000.0 }, owner: 0, expires: 128, damage: 20 })
+    }
+    s.tick()
+    let bytes = s.snapshot()
+    assert s.missiles.len() == 2048 && bytes.len() <= wire.GAME_LIMIT
+    let .Some(frame) = wire.decode_frame(bytes) else { assert false; return }
+    assert frame.players.len() == 64 && frame.shots.len() == 1024
+}
+
+test "game CS burst finishes after trigger release without draining the magazine" {
+    let s = duel(1)?
+    s.people[0].equip(1,[10])
+    s.input(1,wire.pack(wire.GameInput { seq: 1, buttons: 128 }))
+    for _ in 0..32 { s.tick() }
+    s.input(1,wire.pack(wire.GameInput { seq: 2, buttons: 64 }))
+    s.tick()
+    s.input(1,wire.pack(wire.GameInput { seq: 3 }))
+    for _ in 0..64 { s.tick() }
+    assert s.people[0].rounds[10] == 17 && s.people[0].burst == 0
+}
+
+test "game CS shotgun can interrupt shell loading" {
+    let s = duel(1)?
+    s.people[0].equip(1,[8])
+    s.people[0].rounds[8] = 1
+    s.input(1,wire.pack(wire.GameInput { seq: 1, buttons: 256 }))
+    for _ in 0..129 { s.tick() }
+    assert s.people[0].rounds[8] == 2 && s.people[0].reload > s.now
+    s.input(1,wire.pack(wire.GameInput { seq: 2, buttons: 64 }))
+    s.tick()
+    assert s.people[0].rounds[8] == 1 && s.people[0].reload == 0
+}
+
+test "game TFC sniper holds a round until release and charges to full power" {
+    let s = duel(3)?
+    s.people[0].equip(3,[10])
+    for n in 0..38u32 {
+        s.input(1,wire.pack(wire.GameInput { seq: n, buttons: 64 }))
+        for _ in 0..24 { s.tick() }
+    }
+    assert s.people[0].rounds[10] == 25 && s.people[0].charge != 0
+    s.people[0].b.ground = true
+    s.people[0].cmd.buttons = 0
+    s.fire(0)
+    assert s.people[0].power == 400 && s.people[0].rounds[10] == 24
+    assert s.scores[0].kills == 1
+}
+
+test "game ET adrenaline halves incoming damage and preserves sprint" {
+    let s = duel(2)?
+    s.people[0].next_role = 2
+    s.spawn(0)
+    s.people[0].equip(2,[20])
+    s.input(1,wire.pack(wire.GameInput { seq: 1, buttons: 641 }))
+    s.tick()
+    s.people[0].et.shield = 0
+    s.damage(0,1,64)
+    assert s.people[0].p.health == 78 && s.people[0].stamina == 1024
+    assert s.people[0].rounds[20] == 9 && s.people[0].adrenaline > s.now
+}
+
+test "game rail crosses consecutive bodies in one tick" {
+    let s = duel(0)?
+    s.join(3)
+    s.people[2].b.x = 512.0
+    s.people[1].p.health = 100; s.people[2].p.health = 100
+    s.people[0].equip(0,[7])
+    s.input(1,wire.pack(wire.GameInput { seq: 1, buttons: 64 }))
+    s.tick()
+    assert s.scores[0].kills == 2
+}
+
+test "game spanner builds one targetable sentry and the gun respects owner identity" {
+    let floor = std.bytes.Bytes.new()
+    floor.push_u32_le(6)
+    let planes: [f32; 24] = [-1.0,0.0,0.0,1024.0, 1.0,0.0,0.0,1024.0, 0.0,-1.0,0.0,1024.0, 0.0,1.0,0.0,1024.0, 0.0,0.0,-1.0,64.0, 0.0,0.0,1.0,0.0]
+    for x in planes { floor.push_u32_le(x.to_bits()) }
+    let s = duel(3)?
+    s.terrain = wire.Terrain.new(floor)?
+    s.people[0].b.z = 0.0; s.people[1].b.z = 0.0
+    s.people[0].p.role = 9
+    s.people[0].tf.metal = 130
+    s.people[0].equip(3,[17])
+    s.input(1,wire.pack(wire.GameInput { seq: 1, buttons: 128 }))
+    s.tick()
+    assert s.sentries.len() == 1 && s.sentries[0].pos.x == 64.0
+    assert s.people[1].p.health == 75
+    for _ in 0..704 { s.tick() }
+    assert s.people[1].p.health < 75 && s.people[0].p.health == 75
+    let shot = wire.GameShot { x: 256.0, y: 0.0, z: 24.0, vx: -256.0 }
+    assert s.hit_sentry(shot,1,1.0,150)
+    s.tick()
+    assert s.sentries.is_empty()
+}
+
+test "game spy gets up to attack, medic infection continues after contact" {
+    let s = duel(3)?
+    s.people[0].next_role = 8
+    s.spawn(0)
+    s.people[0].p.weapon = 15
+    s.people[0].b.ground = true
+    s.input(1,wire.pack(wire.GameInput { seq: 1, buttons: 128 }))
+    s.tick()
+    assert s.people[0].tf.feign == 1 && s.people[0].invis == 0
+    s.input(1,wire.pack(wire.GameInput { seq: 2, buttons: 64 }))
+    s.tick()
+    assert s.people[0].tf.feign == 0
+    let m = duel(3)?
+    m.people[0].equip(3,[18])
+    m.people[1].b.x = 32.0
+    m.input(1,wire.pack(wire.GameInput { seq: 1, buttons: 64 }))
+    m.tick()
+    assert m.people[1].infected
+    let hp = m.people[1].p.health
+    for _ in 0..256 { m.tick() }
+    assert m.people[1].p.health < hp
+}
+
+test "game MIRV splits only once and covered markers cannot call an airstrike" {
+    let s = duel(3)?
+    s.missiles.push(Missile { shot: wire.GameShot { weapon: 21, z: 1024.0 }, owner: 0, expires: 1, damage: 220 })
+    s.tick()
+    assert s.missiles.len() == 4 && s.missiles[0].shot.weapon == 19
+    for _ in 0..384 { s.tick() }
+    assert s.missiles.is_empty()
+    let et = duel(2)?
+    let marker = Missile { shot: wire.GameShot { weapon: 23, z: 32.0 }, owner: 0, expires: 1, damage: 400 }
+    et.airstrike(marker)
+    // Ten bombs, after the marker itself and the sound of the aircraft.
+    assert et.pending.len() == 12 && et.pending[2].launch < et.pending[9].launch
+    et.pending.clear()
+    let roof = std.bytes.Bytes.new()
+    roof.push_u32_le(6)
+    let planes: [f32; 24] = [-1.0,0.0,0.0,128.0, 1.0,0.0,0.0,128.0, 0.0,-1.0,0.0,128.0, 0.0,1.0,0.0,128.0, 0.0,0.0,-1.0,-128.0, 0.0,0.0,1.0,144.0]
+    for x in planes { roof.push_u32_le(x.to_bits()) }
+    et.terrain = wire.Terrain.new(roof)?
+    et.airstrike(marker)
+    assert et.pending.len() == 2
+}

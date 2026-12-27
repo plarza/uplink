@@ -15,6 +15,7 @@ pub enum Order {
     File { conn: u32, job: u32, path: str, size: u64 }
     /// A finished media frame.
     Media { conn: u32, body: std.bytes.Bytes }
+    Game { conn: u32, map: u16, data: std.bytes.Bytes }
     Quit
 }
 pub enum News {
@@ -22,6 +23,7 @@ pub enum News {
     Met { key: str }
     Heard { down: wire.Down }
     Failed { why: str, again: bool }
+    Game { map: u16, data: std.bytes.Bytes }
     Lost
     Sent { job: u32, done: u64 }
     Pulse { ping: u32, lost: u64, got: u64, bulk: u64 }
@@ -48,6 +50,8 @@ priv struct Call {
     link: Option<wire.Link>
     began: u64
     sent: u64
+    pending: Option<News>
+    snapshots: wire.Snapshots
     told: u64
 }
 
@@ -120,18 +124,29 @@ pub fn run(l: Lines, bells: std.sync.Sink<Bell>) needs { std.sys.Net, std.sys.Po
     let got = std.bytes.Bytes.with_capacity(4096)
     let wait: u64 = 0
     let files: Vec<Parcel> = []
+    let inputs: Vec<(u32, u16, std.bytes.Bytes)> = []
+    let pictures: Vec<(u32, std.bytes.Bytes)> = []
+    let more4 = false
+    let more6 = false
+    let body = std.bytes.Bytes.with_capacity(wire.BODY)
+    let packet = std.bytes.Bytes.with_capacity(2048)
     let quit = false
     while !quit {
         events.clear()
         let _ = try std.sys.Poll.wait(mut poll, mut events, .Some(wait))
         let now = std.sys.Clock.now()
-        // Voices first: what is here to be sent goes at once.
-        loop {
-            let o = match l.orders.try_recv() { .Ok(x) => x, .Err(_) => break }
+        // Bound each turn even if a producer continuously fills the queue.
+        // A full batch must repoll immediately: wakes may have coalesced.
+        let busy = true
+        for _ in 0..64u64 {
+            let o = match l.orders.try_recv() { .Ok(x) => x, .Err(_) => { busy = false; break } }
             match move o {
                 .Media { conn, body } => {
-                    for c in mut calls { if c.conn == conn && c.phase is .Live { let k = std.mem.replace(mut c.link, .None); if move k is .Some(x) { let y = move x; let d = std.bytes.Bytes.with_capacity(body.len() + 32); y.wrap(body, mut d); w.send(c.to, d); c.link = .Some(move y) } } }
+                    if !body.is_empty() && body.byte(0) == wire.F_VOICE {
+                        transmit(mut calls, conn, body, w, mut packet)
+                    } else { pictures.push((conn, move body)) }
                 }
+                .Game { conn, map, data } => inputs.push((conn, map, move data))
                 .Say { conn, up } => say(mut calls, conn, wire.RAIL_TALK, up)
                 .Bulk { conn, up } => say(mut calls, conn, wire.RAIL_BULK, up)
                 .File { conn, job, path, size } => files.push(Parcel { conn, job, path, size, at: 0 })
@@ -143,30 +158,51 @@ pub fn run(l: Lines, bells: std.sync.Sink<Bell>) needs { std.sys.Net, std.sys.Po
                 }
                 .Close { conn, reason } => {
                     say(mut calls, conn, wire.RAIL_TALK, .Bye { reason })
-                    for c in mut calls { if c.conn == conn { pump(mut c, w, now) } }
+                    for c in mut calls { if c.conn == conn { let _ = pump(mut c, w, now) } }
                     calls.retain { c => c.conn != conn }
                 }
                 .Quit => quit = true
                 _ => {}
             }
         }
-        let (heard, seen) = (false, false)
+        // Remember readiness ourselves when the budget expires, including
+        // on edge-triggered pollers. Give both address families a turn.
         for e in events {
-            if e.token.raw != 4 && e.token.raw != 6 { continue }
-            for _ in 0..512u64 {
+            if e.token.raw == 4 { more4 = true }
+            if e.token.raw == 6 { more6 = true }
+        }
+        let seen = false
+        for family in 0..2u64 {
+            if !(if family == 0 { more4 } else { more6 }) { continue }
+            let more = true
+            for _ in 0..64u64 {
                 got.clear()
-                let from = if e.token.raw == 4 { std.sys.Net.recv_from(w.v4, mut got, 2048) catch { _ => break } } else { std.sys.Net.recv_from(w.v6, mut got, 2048) catch { _ => break } }
-                let kinds = hear(l, mut calls, w, from.addr, got, std.sys.Clock.now())
-                heard = heard || kinds.0
-                seen = seen || kinds.1
+                let from = if family == 0 { std.sys.Net.recv_from(w.v4, mut got, 2048) catch { _ => { more = false; break } } } else { std.sys.Net.recv_from(w.v6, mut got, 2048) catch { _ => { more = false; break } } }
+                let video = hear(l, mut calls, w, from.addr, got, std.sys.Clock.now())
+                seen = seen || video
+            }
+            if family == 0 { more4 = more } else { more6 = more }
+        }
+        if seen { let _ = mac.Low.signal(l.video_bell) }
+        // Keep input edges in order, including one-shot weapon changes.
+        for input in inputs {
+            if wire.game_body(mut body, wire.F_INPUT, input.1, input.2) {
+                transmit(mut calls, input.0, body, w, mut packet)
             }
         }
-        // Whoever is meant is woken once, however many came.
-        if heard { let _ = mac.Low.signal(l.audio_bell) }
-        if seen { let _ = mac.Low.signal(l.video_bell) }
+        inputs.clear()
+        for picture in pictures { transmit(mut calls, picture.0, picture.1, w, mut packet) }
+        pictures.clear()
+        // Post only the newest complete snapshot per connection. UI contention
+        // must never delay waking the mixer for another packet in this batch.
+        for c in mut calls {
+            if c.pending.is_some() {
+                let ready = std.mem.replace(mut c.pending, .None)
+                if move ready is .Some(news) { tell(c.conn, move news) }
+            }
+        }
         let now = std.sys.Clock.now()
-        wait = 3600000 * MS
-        load(mut files, mut calls)
+        wait = if busy || more4 || more6 { 0 } else { 3600000 * MS }
         for c in mut calls {
             match c.phase {
                 .Calling | .Proving => {
@@ -175,12 +211,15 @@ pub fn run(l: Lines, bells: std.sync.Sink<Bell>) needs { std.sys.Net, std.sys.Po
                 }
                 .Live => {}
             }
-            pump(mut c, w, now)
+            let due = pump(mut c, w, now)
             if c.link is .Some(k) {
-                if c.phase is .Live { wait = std.num.min(wait, std.num.max(k.due(now), MS)) }
+                if c.phase is .Live { wait = std.num.min(wait, std.num.max(due, MS)) }
                 if c.phase is .Live && wire.since(now, c.told) > 2000 * MS { c.told = now; tell(c.conn, .Pulse { ping: (k.rtt / MS).to_u32(), lost: k.lost, got: k.got, bulk: k.bulk_left() }) }
             }
         }
+        // Flush acknowledgements and reliable control before any disk I/O.
+        // Repoll after staging a piece, even the final piece of the last file.
+        if load(mut files, mut calls) { wait = 0 }
         let over: Vec<(u32, bool)> = []
         for c in calls {
             if !(c.phase is .Live) && wire.since(now, c.began) > 6000 * MS { over.push((c.conn, false)) }
@@ -191,7 +230,7 @@ pub fn run(l: Lines, bells: std.sync.Sink<Bell>) needs { std.sys.Net, std.sys.Po
             if o.1 { tell(o.0, .Lost) } else { tell(o.0, .Failed { why: "no response", again: true }) }
         }
     }
-    for c in mut calls { pump(mut c, w, std.sys.Clock.now()) }
+    for c in mut calls { let _ = pump(mut c, w, std.sys.Clock.now()) }
     let Wires { v4: a, v6: b } = move w
     std.sys.Net.close_quiet(move a)
     std.sys.Net.close_quiet(move b)
@@ -201,24 +240,26 @@ pub fn run(l: Lines, bells: std.sync.Sink<Bell>) needs { std.sys.Net, std.sys.Po
 
 priv struct Parcel { conn: u32, job: u32, path: str, size: u64, at: u64 }
 /// Reads more of the files on their way out while the line has room.
-priv fn load(mut files: Vec<Parcel>, mut calls: Vec<Call>) needs { std.sys.Fs, mac.Sys } {
+priv fn load(mut files: Vec<Parcel>, mut calls: Vec<Call>) -> bool needs { std.sys.Fs, mac.Sys } {
+    let loaded = false
     for f in mut files {
-        loop {
-            let left: Option<u64> = .None
-            for c in calls { if c.conn == f.conn { if c.link is .Some(k) { left = .Some(k.bulk_left()) } } }
-            let .Some(n) = left else { f.at = f.size + 1; break }
-            if n > 512 || f.at > f.size { break }
-            let b = std.bytes.Bytes.new()
-            let ok = try { let fd = std.sys.Fs.open(f.path, .Read)?; defer std.sys.Fs.close_quiet(move fd); let _ = std.sys.Fs.read_at(fd, f.at, 32768, mut b)?; true } catch { _ => false }
-            if !ok || (b.is_empty() && f.at < f.size) { f.at = f.size + 1; break }
-            f.at += b.len()
-            let last = f.at >= f.size
-            say(mut calls, f.conn, wire.RAIL_BULK, .Piece { job: f.job, bytes: b.into_vec(), last })
-            tell(f.conn, .Sent { job: f.job, done: f.at })
-            if last { f.at = f.size + 1 }
-        }
+        let left: Option<u64> = .None
+        for c in calls { if c.conn == f.conn { if c.link is .Some(k) { left = .Some(k.bulk_left()) } } }
+        let .Some(n) = left else { f.at = f.size + 1; continue }
+        if n > 512 || f.at > f.size { continue }
+        let b = std.bytes.Bytes.new()
+        let ok = try { let fd = std.sys.Fs.open(f.path, .Read)?; defer std.sys.Fs.close_quiet(move fd); let _ = std.sys.Fs.read_at(fd, f.at, 32768, mut b)?; true } catch { _ => false }
+        if !ok || (b.is_empty() && f.at < f.size) { f.at = f.size + 1; continue }
+        f.at += b.len()
+        let last = f.at >= f.size
+        say(mut calls, f.conn, wire.RAIL_BULK, .Piece { job: f.job, bytes: b.into_vec(), last })
+        tell(f.conn, .Sent { job: f.job, done: f.at })
+        if last { f.at = f.size + 1 }
+        loaded = true
+        break
     }
     files.retain { f => f.at <= f.size }
+    loaded
 }
 
 priv fn start(conn: u32, places: Vec<std.sys.SocketAddr>, key: str, secret: str, hello: wire.Hello, now: u64) -> Call needs { std.sys.Random } fails { wire.Bad } {
@@ -233,50 +274,75 @@ priv fn start(conn: u32, places: Vec<std.sys.SocketAddr>, key: str, secret: str,
     shake.write1(mut one)?
     packet.push_bytes(one)
     packet.resize(1200, 0)
-    Call { conn, app, phase: .Calling, places: places.clone(), to: places[0], key: key.clone(), shake, hello: hello.clone(), packet, link: .None, began: now, sent: 0, told: 0 }
+    Call { conn, app, phase: .Calling, places: places.clone(), to: places[0], key: key.clone(), shake, hello: hello.clone(), packet, link: .None, began: now, sent: 0, pending: .None, snapshots: wire.Snapshots {}, told: 0 }
 }
 
 priv fn say(mut calls: Vec<Call>, conn: u32, rail: u64, up: wire.Up) {
     for c in mut calls { if c.conn == conn { let k = std.mem.replace(mut c.link, .None); if move k is .Some(x) { let y = move x; y.send(rail, wire.pack(up)); c.link = .Some(move y) } } }
 }
-priv fn pump(mut c: Call, w: Wires, now: u64) needs { std.sys.Net } {
+priv fn transmit(mut calls: Vec<Call>, conn: u32, body: [u8], w: Wires, mut packet: std.bytes.Bytes) needs { std.sys.Net } {
+    for c in mut calls {
+        if c.conn != conn || !(c.phase is .Live) { continue }
+        let k = std.mem.replace(mut c.link, .None)
+        if move k is .Some(x) {
+            let y = move x
+            y.wrap(body, mut packet)
+            w.send(c.to, packet)
+            c.link = .Some(move y)
+        }
+        break
+    }
+}
+
+priv fn pump(mut c: Call, w: Wires, now: u64) -> u64 needs { std.sys.Net } {
     // Until the server has answered once, only the handshake goes out.
-    if !(c.phase is .Live) { return }
+    if !(c.phase is .Live) { return std.u64.MAX }
+    if c.link is .Some(link) { let due = link.due(now); if due > 0 { return due } }
     let k = std.mem.replace(mut c.link, .None)
     if move k is .Some(x) {
         let y = move x
         let out: Vec<std.bytes.Bytes> = []
         y.flush(now, mut out)
         for d in out { w.send(c.to, d) }
+        let due = y.due(now)
         c.link = .Some(move y)
+        return due
     }
+    std.u64.MAX
 }
 
-priv fn hear(l: Lines, mut calls: Vec<Call>, w: Wires, from: std.sys.SocketAddr, d: [u8], now: u64) -> (bool, bool) needs { std.sys.Net, mac.Sys, mac.Low } {
-    let .Some(app) = wire.addressed(d) else { return (false, false) }
-    let .Some(i) = calls.find_index({ c => c.app == app }) else { return (false, false) }
+priv fn hear(l: Lines, mut calls: Vec<Call>, w: Wires, from: std.sys.SocketAddr, d: [u8], now: u64) -> bool needs { std.sys.Net, mac.Sys, mac.Low } {
+    let .Some(app) = wire.addressed(d) else { return false }
+    let .Some(i) = calls.find_index({ c => c.app == app }) else { return false }
     if d[0] == wire.REPLY && calls[i].phase is .Calling && d.len() > 9 {
         let done = try { prove(mut calls[i], from, d, now)?; true } catch { wire.Bad { why } => { tell(calls[i].conn, .Failed { why, again: false }); calls[i].began = 0; calls[i].conn = std.u32.MAX; false } }
         if done { w.send(from, calls[i].packet); calls[i].sent = now }
-        return (false, false)
+        return false
     }
-    if d[0] != wire.DATA { return (false, false) }
+    if d[0] != wire.DATA { return false }
     let k = std.mem.replace(mut calls[i].link, .None)
-    let .Some(x) = move k else { return (false, false) }
+    let .Some(x) = move k else { return false }
     let link = move x
     let t = link.take(d, now)
     calls[i].link = .Some(move link)
-    if !t.ok { return (false, false) }
+    if !t.ok { return false }
     calls[i].phase = .Live
     if t.newest { calls[i].to = from }
     let conn = calls[i].conn
-    let (heard, seen) = (false, false)
-    for m in t.media {
-        if m.kind == wire.F_VOICE { let _ = l.audio.try_send(.Packet { conn, data: m.data.clone(), at: now }); heard = true }
-        else { let _ = l.video.try_send(.Frame { conn, kind: m.kind, data: m.data.clone(), at: now }); seen = true }
+    let seen = false
+    for m in move t.media {
+        if m.kind == wire.F_VOICE {
+            if l.audio.try_send(.Packet { conn, data: move m.data, at: now }) is .Ok(_) {
+                let _ = mac.Low.signal(l.audio_bell)
+            }
+        }
+        else if m.kind == wire.F_SNAPSHOT {
+            if move calls[i].snapshots.take(move m.data) is .Some((map, data)) { calls[i].pending = .Some(.Game { map, data: move data }) }
+        }
+        else if m.kind != wire.F_INPUT { let _ = l.video.try_send(.Frame { conn, kind: m.kind, data: move m.data, at: now }); seen = true }
     }
     for m in t.messages { let down: Option<wire.Down> = wire.unpack(m.1); if move down is .Some(x) { tell(conn, .Heard { down: x }) } }
-    (heard, seen)
+    seen
 }
 
 priv fn prove(mut c: Call, from: std.sys.SocketAddr, d: [u8], now: u64) needs { mac.Sys } fails { wire.Bad } {

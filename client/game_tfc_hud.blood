@@ -1,0 +1,116 @@
+namespace gamerender
+
+/// All gauges share the additive GoldSrc sprite batch. The divider is also
+/// a vertically clipped meter, so no textures or draw calls are needed.
+fn tfc_shade(color: u32, a: f32) -> u32 {
+    let red = ((color>>16&255).to_f32()*a).to_u32()
+    let green = ((color>>8&255).to_f32()*a).to_u32()
+    let blue = ((color&255).to_f32()*a).to_u32()
+    red<<16 | green<<8 | blue
+}
+
+fn tfc_hud(mut b: std.bytes.Bytes, width: f32, p: wire.GamePlayer, lamp: TfcLamp) {
+    let glow = lamp.glow
+    let gold = tfc_shade(0xffa000,glow[2])
+    let vest = tfc_shade(0xffa000,glow[1])
+    let bombs = tfc_shade(0xffa000,glow[3])
+    let (maxhp,cap) = wire.tfc_limits(p.role)
+    let hp = tfc_shade(if p.health <= 25 { 0xfa0000 } else { 0xffa000 },if p.health <= 15 { 1.0 } else { glow[0] })
+    sprite(mut b,10,16.0,-36.0,32.0,32.0,hp,1.0,1.0)
+    digits(mut b,p.health,104.0,-32.0,20.0,24.0,hp)
+    if cap != 0 {
+        sprite(mut b,13,112.0,-32.0,2.0,24.0,vest,1.0,0.5)
+        sprite(mut b,11,121.0,-40.0,40.0,40.0,vest,1.0,1.0)
+        if p.armor != 0 {
+            sprite(mut b,12,121.0,-40.0,40.0,40.0,vest,std.f32.min(1.0,p.armor.to_f32()/cap.to_f32()),1.0)
+        }
+        digits(mut b,p.armor,224.0,-32.0,20.0,24.0,vest)
+    }
+    let fuse = (p.owned>>40)&511
+    for j in 0..2u64 {
+        let w = wire.tfc_grenade(p.role,j == 1)
+        if w == 0 { continue }
+        let n = ((p.owned>>(32+j*4))&15).to_u16()
+        let active = fuse != 0 && ((p.owned>>49)&1) == j
+        let x = width-114.0+j.to_f32()*40.0
+        if (j == 0 && (fuse == 0 || ((p.owned>>49)&1) == 0)) || active {
+            sprite(mut b,35,width-44.0,-72.0,24.0,24.0,bombs,1.0,0.75)
+        } else {
+            sprite(mut b,13,width-84.0,-72.0,2.0,24.0,bombs,1.0,0.5)
+        }
+        digits(mut b,n,x+20.0,-72.0,20.0,24.0,bombs)
+    }
+    if p.weapon > 1 && p.weapon <= 16 && p.weapon != 15 {
+        if wire.tfc_tube(p.weapon) {
+            let reserve = ((p.owned>>19)&255).to_u16()
+            digits(mut b,p.ammo,width-124.0,-32.0,20.0,24.0,gold)
+            sprite(mut b,13,width-114.0,-32.0,2.0,24.0,gold,1.0,0.5)
+            digits(mut b,reserve,width-42.0,-32.0,20.0,24.0,gold)
+        } else { digits(mut b,p.ammo,width-42.0,-32.0,20.0,24.0,gold) }
+        sprite(mut b,16+p.weapon.to_u32(),width-42.0,-32.0,24.0,24.0,gold,1.0,1.0)
+    }
+    // CHudHealth::DrawDamage: the newest tile lowest, all on one pulse.
+    let y: f32 = -128.0
+    for cell in lamp.tiles {
+        if cell == 0 { break }
+        sprite(mut b,cell.to_u32(),8.0,y,64.0,64.0,tfc_shade(0xffa000,lamp.pulse),1.0,1.0)
+        y -= 64.0
+    }
+}
+
+/// HistoryResource: ammunition just picked up, climbing the right edge.
+fn tfc_picks(mut b: std.bytes.Bytes, width: f32, lamp: TfcLamp) {
+    for i in 0..12u64 {
+        let p = lamp.picks[i]
+        if p.cell == 0 || p.light <= 0.0 { continue }
+        let y = -122.0-50.0*i.to_f32()
+        let color = tfc_shade(0xffa000,p.light)
+        sprite(mut b,p.cell.to_u32(),width-28.0,y,24.0,24.0,color,1.0,1.0)
+        digits(mut b,p.n,width-38.0,y+4.0,9.0,13.0,color)
+    }
+}
+
+/// CHudStatusIcons: a column that grows upward from the middle of the left edge.
+fn tfc_column(mut b: std.bytes.Bytes, height: f32, lamp: TfcLamp) {
+    let y = -height*0.5
+    for cell in lamp.column {
+        if cell == 0 { continue }
+        let (w,h): (f32,f32) = if cell == 34 { (32.0,16.0) } else if cell < 43 && cell != 40 { (24.0,24.0) } else { (64.0,64.0) }
+        y -= h+5.0
+        sprite(mut b,cell.to_u32(),5.0,y,w,h,0xffa000,1.0,1.0)
+    }
+}
+
+test "TFC HUD draws grenades, damage tiles and the status column and nothing else" {
+    let b = std.bytes.Bytes.with_capacity(4096)
+    let p = wire.GamePlayer { role: 6, health: 100, armor: 300, ammo: 200, weapon: 9, flags: 65535,
+        owned: (128u64<<50)|(384u64<<40)|(2u64<<36)|(4u64<<32) }
+    let lamp = TfcLamp { column: [34,40,0,59], tiles: [14,40,0,0,0], pulse: 1.0 }
+    tfc_hud(mut b,640.0,p,lamp)
+    tfc_column(mut b,480.0,lamp)
+    assert b.len() == 23*32
+    b.clear()
+    tfc_hud(mut b,640.0,wire.GamePlayer { role: 10, health: 50, weapon: 1 },TfcLamp {})
+    assert b.len() == 3*32
+}
+
+/// Reticles use the weapon's own 640 entry. Melee weapons have no crosshair.
+fn tfc_sight(mut b: std.bytes.Bytes, width: f32, height: f32, p: wire.GamePlayer) {
+    let (x,y) = (width*0.5,-height*0.5)
+    if p.weapon == 10 && p.flags&4096 != 0 {
+        sprite(mut b,61,x-52.0,y-8.0,104.0,16.0,0xffa000,1.0,1.0)
+    } else if p.weapon > 1 && p.weapon <= 16 && p.weapon != 15 {
+        sprite(mut b,42+p.weapon.to_u32(),x-12.0,y-12.0,24.0,24.0,0xffa000,1.0,1.0)
+    }
+}
+
+test "TFC draws one sight, a wider one through the scope and none for a knife" {
+    let b = std.bytes.Bytes.with_capacity(4096)
+    let p = wire.GamePlayer { role: 2, weapon: 10, flags: 12288, health: 90 }
+    tfc_sight(mut b,640.0,480.0,p)
+    assert b.len() == 32 && std.bytes.load_u32_le(b,16) == 61
+    b.clear()
+    p.weapon = 15
+    tfc_sight(mut b,640.0,480.0,p)
+    assert b.len() == 0
+}

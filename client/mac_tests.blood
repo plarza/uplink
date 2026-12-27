@@ -1,0 +1,29 @@
+namespace mac
+
+test "a length goes inline up to 4096 bytes and no further" {
+    assert few(0).is_some() && few(4096).is_some() && few(4097).is_none() && few(1048576).is_none()
+}
+
+test "the vertices and the pixels take bytes of any length" {
+    provide { Sys } {
+        let pool = Sys.pool_push()
+        defer Sys.pool_pop(pool)
+        if Sys.gpu() is .Some(device) {
+            let .Some(queue) = Sys.queue(device) else { assert false; return }
+            let d = Sys.describe_texture(Sys.c_texture(),80,16,16,false)
+            Sys.set_usage(d,4)
+            let .Some(target) = Sys.texture(device,d) else { assert false; return }
+            let .Some(cmd) = Sys.commands(queue) else { assert false; return }
+            let pass = Sys.pass(Sys.c_pass())
+            let color = Sys.slot(Sys.attachments(pass),0)
+            Sys.set_target(color,target); Sys.set_load(color,2); Sys.set_store(color,1)
+            let .Some(e) = Sys.encoder(cmd,pass) else { assert false; return }
+            let data = Vec.filled(1048576,7u8)
+            for n in [0u64,1,4096,4097,65536,1048576,2097152] { vertex_bytes(e,data,n,0); fragment_bytes(e,data,n,0) }
+            Sys.end_encoding(e)
+            Sys.commit(cmd)
+            Sys.wait_done(cmd)
+            Sys.release(target); Sys.release(queue); Sys.release(device)
+        }
+    }
+}

@@ -1,0 +1,51 @@
+namespace wire
+
+// ET has no armour. This is the snapshot copy only, never combat state.
+// low bit prone, seven lock bits, signed quarter-unit lean in the high byte.
+pub fn et_pose(b: Body) -> u16 {
+    let mag = (std.f32.abs(b.et_lean)*4.0+0.5).to_u16()
+    (if b.et_prone { 1u16 } else { 0u16 }) | (b.et_lock.to_u16()<<1) | (mag<<8) | (if b.et_lean < 0.0 { 32768u16 } else { 0u16 })
+}
+
+pub fn et_restore(mut b: Body, pose: u16) {
+    b.et_prone = pose&1 != 0
+    b.et_lock = ((pose>>1)&127).to_u8()
+    b.et_lean = ((pose>>8)&127).to_f32()*(if pose&32768 != 0 { -0.25 } else { 0.25 })
+}
+
+pub fn et_offset(yaw: f32, lean: f32) -> (f32,f32) {
+    let a = yaw.to_f64()*0.017453292519943295
+    (std.f64.sin(a).to_f32()*lean,-std.f64.cos(a).to_f32()*lean)
+}
+
+pub fn Terrain.et_stance(t: Terrain, mut b: Body, yaw: f32, w: u8, input: u16) -> u16 {
+    // An MG42 stands on its bipod only in front of someone lying down.
+    let buttons = if w == 6 && !b.et_prone { input&0xff7f } else { input }
+    if b.et_lock > 0 { b.et_lock -= 1 }
+    let want = buttons&1024 != 0 && buttons&16 == 0 && !(w == 8 && et_braced(w,buttons))
+    if b.et_lock == 0 && want != b.et_prone {
+        let p = xyz(b.x,b.y,b.z)
+        let clear = !t.sweep(p,xyz(0.0,0.0,0.0),18.0,48.0).inside
+        if want && clear {
+            let a = yaw.to_f64()*0.017453292519943295
+            let back = xyz(-std.f64.cos(a).to_f32()*32.0,-std.f64.sin(a).to_f32()*32.0,0.0)
+            let legs = t.sweep(p,back,18.0,24.0)
+            if !legs.inside && legs.f == 1.0 { b.et_prone = true; b.et_lock = 97 }
+        } else if !want && clear {
+            b.et_prone = false; b.et_lock = 97
+            buttons = (buttons&0xffef)|32
+        }
+    }
+    if b.et_prone { buttons = (buttons&0xfdef)|32 }
+    let dir: f32 = if b.et_prone || buttons&83 != 0 || et_braced(w,buttons) { 0.0 }
+        else if buttons&6144 == 2048 { -1.0 } else if buttons&6144 == 4096 { 1.0 } else { 0.0 }
+    let rate: f32 = if dir == 0.0 { 28.0/(0.3*128.0) } else { 28.0/(0.2*128.0) }
+    b.et_lean += std.f32.clamp(28.0*dir-b.et_lean,-rate,rate)
+    if b.et_lean != 0.0 {
+        let (dx,dy) = et_offset(yaw,b.et_lean)
+        let hit = t.sweep(xyz(b.x,b.y,b.eye(2)-7.0),xyz(dx,dy,0.0),8.0,11.0)
+        b.et_lean *= if hit.inside { 0.0 } else { hit.f }
+        buttons &= 0xfff3
+    }
+    buttons
+}

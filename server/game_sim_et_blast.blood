@@ -1,0 +1,154 @@
+namespace uplinkd
+
+/// G_Damage's push: five units a second for every point, along the way of the
+/// hit. Nobody pushes himself, and someone behind a planted gun moves half as much.
+fn Sim.et_shove(mut s: Sim, i: u64, owner: u64, x: f32, y: f32, z: f32, harm: u16, half: bool) {
+    let length = std.f32.sqrt(x*x+y*y+z*z)
+    if s.people[i].score == owner || harm == 0 || length == 0.0 || s.now < s.people[i].et.shield { return }
+    let knock = std.num.min(harm,200)
+    if half { knock /= 2 }
+    if s.people[i].et_planted() { knock /= 2 }
+    let push = knock.to_f32()*5.0/length
+    s.people[i].b.vx += x*push; s.people[i].b.vy += y*push; s.people[i].b.vz += z*push
+    // Less than ten off the floor and the feet stay on it.
+    let up = s.people[i].b.vz
+    if s.people[i].b.ground && up > 0.0 && up <= 10.0 { s.people[i].b.vz = 0.0 }
+    // PMF_TIME_KNOCKBACK: no grip for twice as many milliseconds, 50 to 200.
+    if s.people[i].b.et_push == 0 { s.people[i].b.et_push = (std.num.clamp(knock.to_u64()*2,50,200)*16/125).to_u8() }
+}
+
+fn Fighter.et_planted(f: Fighter) -> bool { (f.p.weapon == 6 || f.p.weapon == 8) && f.et_posture() != 0 }
+
+// CanDamage: the origin, or any corner of the hull.
+priv fn Sim.et_reaches(s: Sim, a: wire.GameShot, b: wire.Body) -> bool {
+    let (x,y,z) = (b.x-a.x,b.y-a.y,b.z+24.0-a.z)
+    if s.terrain.ray(a.x,a.y,a.z,x,y,z) == 1.0 { return true }
+    for top in [true,false] { for u in [18.0f32,-18.0] { for v in [18.0f32,-18.0] {
+        if s.terrain.ray(a.x,a.y,a.z,x+u,y+v,if top { b.z+b.height(2)-a.z } else { b.z-a.z }) == 1.0 { return true }
+    } } }
+    false
+}
+
+/// G_RadiusDamage, measured to the origin of a body, 24 over its feet. What was
+/// struck directly takes all of it once. The thrower is not spared.
+fn Sim.et_blast(mut s: Sim, m: Missile, direct: u64) {
+    let a = m.shot
+    if a.weapon == 17 { a.z += 4.0 }
+    let radius = if m.wide > 0.0 { m.wide } else { gun(2,a.weapon).radius }
+    let half = a.weapon == 18 || a.weapon == 19
+    if direct < s.people.len() {
+        s.et_shove(direct,m.owner,a.vx,a.vy,a.vz,m.damage,false)
+        s.apply_damage(direct,m.owner,m.damage,a.weapon,false)
+    }
+    if radius == 0.0 { return }
+    for k in 0..s.terrain.movers.len() {
+        let q = s.terrain.movers[k]
+        if q.kind != 16 || q.state.broken { continue }
+        let far = q.away(a.x,a.y,a.z)
+        if far >= radius { continue }
+        s.terrain.movers[k].health = std.f32.max(0.0,q.health-m.damage.to_f32()*(1.0-far/radius))
+        if s.terrain.movers[k].health == 0.0 { s.trigger_brush(k) }
+    }
+    for i in 0..s.people.len() {
+        if i == direct || s.people[i].p.health == 0 { continue }
+        let b = s.people[i].b
+        let (x,y,z) = (b.x-a.x,b.y-a.y,b.z+24.0-a.z)
+        let far = std.f32.sqrt(x*x+y*y+z*z)
+        if far >= radius { continue }
+        let points = m.damage.to_f32()*(1.0-far/radius)
+        if !s.et_reaches(a,b) {
+            // Behind something, but right beside it, a tenth comes through.
+            let mid = b.z+b.height(2)*0.5-a.z
+            if x*x+y*y+mid*mid >= radius*radius*0.04 { continue }
+            points *= 0.1
+        }
+        let harm = points.to_u16()
+        s.et_shove(i,m.owner,x,y,z+24.0,harm,half)
+        s.apply_damage(i,m.owner,harm,a.weapon,false)
+    }
+}
+
+// G_BuildHead on a server without models: twelve wide, on a neck that follows
+// three quarters of the view. A lean does not move it.
+priv fn et_skull(pose: AimPose) -> wire.Body {
+    let (yaw,pitch) = (pose.yaw.to_f64()*0.017453292519943295,pose.pitch.to_f64()*0.75*0.017453292519943295)
+    let (ahead,over): (f32,f32) = if pose.b.et_prone { (24.0,-8.0) } else if pose.b.duck { (5.0,26.0) } else { (5.0,44.0) }
+    let (c,s) = (std.f64.cos(pitch).to_f32(),std.f64.sin(pitch).to_f32())
+    let out = ahead*c-18.0*s
+    wire.Body { x: pose.b.x+std.f64.cos(yaw).to_f32()*out, y: pose.b.y+std.f64.sin(yaw).to_f32()*out, z: pose.b.z+over+ahead*s+18.0*c }
+}
+
+/// Where a round enters a soldier: the hull, the head and, lying down, the legs behind.
+fn et_figure(shot: wire.GameShot, pose: AimPose, limit: f32) -> f32 {
+    let b = pose.b
+    let near = box_entry(shot,shot.vx,shot.vy,shot.vz,b,18.0,b.z,b.z+b.height(2),limit)
+    let head = et_skull(pose)
+    near = box_entry(shot,shot.vx,shot.vy,shot.vz,head,6.0,head.z-2.0,head.z+10.0,near)
+    if b.et_prone {
+        let yaw = pose.yaw.to_f64()*0.017453292519943295
+        let legs = wire.Body { x: b.x-std.f64.cos(yaw).to_f32()*32.0, y: b.y-std.f64.sin(yaw).to_f32()*32.0, z: b.z }
+        near = box_entry(shot,shot.vx,shot.vy,shot.vz,legs,13.5,b.z,b.z+9.6,near)
+    }
+    near
+}
+
+/// IsHeadShot: the head lies within 64 units past the point of entry.
+fn et_headshot(shot: wire.GameShot, pose: AimPose, at: f32) -> bool {
+    let head = et_skull(pose)
+    let length = std.f32.sqrt(shot.vx*shot.vx+shot.vy*shot.vy+shot.vz*shot.vz)
+    let limit = at+64.0/std.f32.max(1.0,length)
+    box_entry(shot,shot.vx,shot.vy,shot.vz,head,6.0,head.z-2.0,head.z+10.0,limit) < limit
+}
+
+/// G_RunMissile on a mortar shell: it leaves through the sky, flies on where there
+/// is no map, and comes back in where it falls below the sky again.
+fn Sim.et_aloft(s: Sim, mut m: Missile) -> bool {
+    if m.held == 0 {
+        if m.shot.vz <= 0.0 { return false }
+        let way = m.shot
+        way.vx /= 128.0; way.vy /= 128.0; way.vz /= 128.0
+        let f = s.terrain.ray(way.x,way.y,way.z,way.vx,way.vy,way.vz)
+        if f >= 1.0 || s.ground.struck(s.terrain,way,f)&wire.ET_VOID == 0 { return false }
+        m.held = 1
+    }
+    let a = m.shot
+    m.shot.x += a.vx/128.0; m.shot.y += a.vy/128.0; m.shot.z += a.vz/128.0
+    m.shot.vz -= gun(2,8).gravity/256.0
+    if a.vz >= 0.0 { return true }
+    // Falling: back in the map once there is open air around it.
+    if !s.terrain.sweep(wire.xyz(m.shot.x,m.shot.y,m.shot.z),wire.xyz(0.0,0.0,0.0),0.0,0.0).inside &&
+       s.terrain.ray(m.shot.x,m.shot.y,m.shot.z,0.0,0.0,-8192.0) < 1.0 &&
+       s.ground.struck(s.terrain,wire.GameShot { x: m.shot.x, y: m.shot.y, z: m.shot.z, vx: 0.0, vy: 0.0, vz: 8192.0 },s.terrain.ray(m.shot.x,m.shot.y,m.shot.z,0.0,0.0,8192.0))&wire.ET_VOID != 0 { m.held = 0 }
+    // Beside the map there is nothing to land on. It is gone, without a burst.
+    if m.shot.z < -16384.0 { m.expires = s.now }
+    m.held != 0
+}
+
+test "ET window goes at the first round and a crate in the next blast, and neither comes back" {
+    let b = std.bytes.Bytes.new()
+    // The second and third of three boxes can be shot to pieces.
+    for x in [512.0f32,64.0,128.0] {
+        b.push_u32_le(6)
+        for v in [1.0f32,0.0,0.0,x+8.0,-1.0,0.0,0.0,-x,0.0,1.0,0.0,64.0,0.0,-1.0,0.0,64.0,0.0,0.0,1.0,96.0,0.0,0.0,-1.0,0.0] { b.push_u32_le(v.to_bits()) }
+    }
+    let s = Sim { game: 2, now: 1024, terrain: wire.Terrain.new(b.view_of())? }
+    let m = std.bytes.Bytes.new()
+    m.push_bytes([85u8,77,86,49]); m.push_u32_le(2)
+    for k in 0..2u64 {
+        let x: f32 = if k == 0 { 64.0 } else { 128.0 }
+        for n in [16u32,k.to_u32()+1,0,0xffffffff] { m.push_u32_le(n) }
+        for v in [x,-64.0f32,0.0,x+8.0,64.0,96.0, 0.0,0.0,0.0, k.to_f32()+1.0,1.0,1.0-k.to_f32(), 0.0,0.0,0.0, 1.0,0.0,if k == 0 { 10.0 } else { 100.0 },2.0,0.0] { m.push_u32_le(v.to_bits()) }
+    }
+    s.terrain.load_movers(m.view_of())?
+    let shot = wire.GameShot { z: 48.0, vx: 1024.0 }
+    let f = s.terrain.ray(0.0,0.0,48.0,1024.0,0.0,0.0)
+    assert f == 0.0625
+    s.strike_brush(shot,f,18)
+    assert s.terrain.movers[0].state.broken && s.terrain.ray(0.0,0.0,48.0,1024.0,0.0,0.0) == 0.125
+    assert s.terrain.fits(wire.Body { x: 68.0, y: 0.0, z: 0.0 },2)
+    s.strike_brush(shot,0.125,18)
+    assert !s.terrain.movers[1].state.broken
+    s.et_blast(Missile { shot: wire.GameShot { weapon: 9, x: 100.0, z: 40.0 }, owner: 0, damage: 250, expires: 0 },0)
+    assert s.terrain.movers[1].state.broken && s.terrain.ray(0.0,0.0,48.0,1024.0,0.0,0.0) == 0.5
+    assert s.terrain.movers[1].rubble() is .Some((x,_,_,made)) && x == 132.0 && made == 0
+}

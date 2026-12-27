@@ -1,0 +1,129 @@
+namespace uplink
+
+/// One picture of an app: its clock makes the commands, its prediction runs them.
+priv fn Prediction.frame(mut r: Prediction, mut s: Steps, game: u8, tick: u32, p: wire.GamePlayer, held: u16, now: u64, states: [wire.MoverState]) -> wire.Body {
+    let next = wire.GameInput {}
+    let (_,phase) = s.run(now,p.seq,held,0,next)
+    next.buttons = held; next.seq = s.seq.wrapping_add(1)
+    r.advance(game,tick,p,s.list,next,phase,now,states)
+}
+priv fn floating() -> wire.GamePlayer { wire.GamePlayer { id: 1, health: 100, z: 256.0, vx: 128.0 } }
+
+test "prediction draws the same path at every display rate" {
+    let paths: Vec<f32> = []
+    for hz in [30u64,60,120,240] {
+        let (r,s) = (Prediction.new([])?,Steps {})
+        for i in 0..hz+1 { let b = r.frame(mut s,0,4,floating(),1,1000000000+i*1000000000/hz,[]); if i == hz { paths.push(b.x) } }
+        assert s.seq == 129
+    }
+    for x in paths { assert std.f32.abs(x-paths[0]) < 0.01 && x > 100.0 }
+}
+
+test "prediction and server agree to the bit whatever the network does" {
+    for game in 0u8..4u8 { for display in [60u64,120] {
+        let (r,s,server) = (Prediction.new([])?,Steps {},Prediction.new([])?)
+        let truth = floating()
+        server.body = authoritative(truth)
+        let kept: Vec<(u32,wire.GamePlayer)> = [(4u32,truth)]
+        let dice: u64 = 88172645463325252
+        let worst: f32 = 0.0
+        for i in 0..display*4 {
+            let now = 1000000000+i*1000000000/display
+            // Turning back and jumping all the time, answered between 0 and 7 snapshots late, at times not at all.
+            let held: u16 = if (now/300000000)%2 == 0 { 4 } else { 8 }
+            if (now/700000000)%3 == 0 { held |= 16 }
+            dice ^= dice << 13; dice ^= dice >> 7; dice ^= dice << 17
+            let late = std.num.min(dice%8,kept.len()-1)
+            let (tick,p) = kept[kept.len()-1-late]
+            let _ = r.frame(mut s,game,tick,p,held,now,[])
+            if i > 0 { worst = std.f32.max(worst,r.error_units()) }
+            for c in s.list {
+                if !wire.before(truth.seq,c.seq) { continue }
+                predict_step(server.terrain,mut server.body,game,truth,c)
+                truth.seq = c.seq
+                let b = server.body
+                truth.x = b.x; truth.y = b.y; truth.z = b.z; truth.vx = b.vx; truth.vy = b.vy; truth.vz = b.vz
+                if game == 0 { truth.flags = if b.ground { 1 } else { 0 } }
+                if c.seq%4 == 0 { kept.push((c.seq+4,truth)) }
+            }
+        }
+        assert worst < 0.001
+    } }
+}
+
+test "prediction smooths a small correction and shows a teleport at once" {
+    let (r,s) = (Prediction.new([])?,Steps {})
+    let p = floating()
+    let _ = r.frame(mut s,0,4,p,0,1000000000,[])
+    let _ = r.frame(mut s,0,4,p,0,1031250000,[])
+    p.seq = s.seq; p.x = 6.0+4.0
+    let before = r.body.x
+    let view = r.frame(mut s,0,8,p,0,1031250000,[])
+    assert std.f32.abs(view.x-before) < 0.001 && r.error_units() > 4.0
+    let settled = r.frame(mut s,0,8,p,0,1062500000,[])
+    assert std.f32.abs(settled.x-14.0) < 0.001
+    p.seq = s.seq; p.x = 4096.0
+    assert r.frame(mut s,0,12,p,0,1062500000,[]).x == 4096.0
+}
+
+test "prediction starts over after death and after a pause" {
+    let (r,s) = (Prediction.new([])?,Steps {})
+    let p = floating()
+    let _ = r.frame(mut s,0,4,p,1,1000000000,[])
+    p.health = 0
+    assert r.frame(mut s,0,8,p,1,1031250000,[]).x == 0.0
+    p.health = 100; p.x = 16.0; p.seq = s.seq
+    let alive = r.frame(mut s,0,12,p,1,1031250000,[])
+    assert alive.x == 16.0
+    // Two seconds in the background: no two hundred steps at once.
+    let made = s.seq
+    let _ = r.frame(mut s,0,12,p,1,3031250000,[])
+    assert s.seq == made+wire.COMMANDS_MOST.to_u32()
+}
+
+test "prediction survives wrapping counters and an old snapshot" {
+    let (r,s) = (Prediction.new([])?,Steps {})
+    let p = floating()
+    p.seq = 4294967290
+    let _ = r.frame(mut s,0,4294967292,p,0,1000000000,[])
+    let far = r.frame(mut s,0,4294967292,p,0,1078125000,[])
+    assert s.seq < 16 && s.seq > 0
+    p.seq = 2; p.x = 128.0
+    let caught = r.frame(mut s,0,0,p,0,1078125000,[])
+    let old = r.frame(mut s,0,4294967292,floating(),0,1078125000,[])
+    assert r.body.x == 128.0+(s.seq-2).to_f32() && old.x == caught.x && far.x > 9.0
+}
+
+test "prediction knows from the answered command whether jump was held" {
+    let (r,s) = (Prediction.new([])?,Steps {})
+    let p = floating()
+    let _ = r.frame(mut s,0,4,p,16,1000000000,[])
+    p.seq = s.seq
+    let _ = r.frame(mut s,0,8,p,16,1000000000,[])
+    assert r.body.held
+    let _ = r.frame(mut s,0,8,p,0,1062500000,[])
+    p.seq = s.seq
+    let _ = r.frame(mut s,0,12,p,0,1062500000,[])
+    assert !r.body.held
+}
+
+test "a slow picture plays all of its time, a pause no more than a quarter of a second" {
+    let s = Steps {}
+    let made: u64 = 0
+    let now: u64 = 1000000000
+    // Five pictures a second, for eight seconds, with a weapon chosen before each.
+    for _ in 0..40u64 { now += 200000000; made += s.run(now,0,1,0,wire.GameInput { weapon: 5 }).0 }
+    assert made >= 995 && made <= 1000
+    now += 60000000000
+    assert s.run(now,0,1,0,wire.GameInput {}).0 == wire.COMMANDS_MOST
+    // Three slow pictures before one packet: the weapon chosen first still gets there.
+    let late = Steps {}
+    let _ = late.run(now,0,0,0,wire.GameInput {})
+    let first = std.bytes.Bytes.new()
+    late.parcel(mut first)
+    for i in 0..3u64 { now += 200000000; let _ = late.run(now,0,0,0,wire.GameInput { weapon: if i == 0 { 7 } else { 0 } }) }
+    let b = std.bytes.Bytes.new()
+    late.parcel(mut b)
+    let sent = wire.get_commands(b)
+    assert sent.len() == wire.COMMANDS_MOST && sent[0].weapon == 7
+}

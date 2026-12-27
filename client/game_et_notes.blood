@@ -1,0 +1,289 @@
+namespace gamerender
+
+// cg_popupmessages.c and the centre print: who died of what, down the left, and
+// whom you killed, in the middle. The letters are the original's two fonts.
+priv const PLAIN: u64 = 95
+
+/// CG_Obituary.
+fn et_obituary(victim: str, killer: str, cause: u8) -> str {
+    let scoped = cause >= 64 && cause < 96
+    let w = if scoped { cause-64 } else { cause }
+    if killer.is_empty() {
+        return match cause {
+            100 => "$victim drowned.", 101 => "$victim fell to his death.", 102 => "$victim was killed.",
+            17 => "$victim dynamited himself to pieces.", 9 => "$victim dove on his own grenade.", 5 => "$victim vaporized himself.",
+            7 => "$victim played with fire.", 27 => "$victim fired-for-effect on himself.", 26 => "$victim obliterated himself.", 23 => "$victim danced on his airstrike marker.", 24 => "$victim ate his own rifle grenade.",
+            18 => "$victim failed to spot his own landmine.", 19 => "$victim embraced his own satchel explosion.",
+            8 => "$victim never saw his own mortar round coming.", _ => "$victim killed himself.",
+        }
+    }
+    if scoped { return "$victim was ${if w == 11 { "sniped" } else { "silenced" }} by $killer's ${match w { 11 => "FG42", 13 => "Garand", _ => "K43" }}" }
+    let (how,what) = match w {
+        26 => ("was blasted by","'s support fire"), 27 => ("was shelled by","'s artillery support"),
+        1 => ("was stabbed by","'s knife"), 2 => ("was killed by","'s Luger 9mm"), 14 => ("was killed by","'s .45ACP 1911"),
+        3 => ("was killed by","'s MP40"), 4 => ("was killed by","'s Thompson"), 12 => ("was killed by","'s Sten"),
+        17 => ("was blasted by","'s dynamite"), 5 => ("was blasted by","'s Panzerfaust"), 9 => ("was exploded by","'s grenade"),
+        7 => ("was cooked by","'s flamethrower"), 8 => ("never saw","'s mortar round coming"), 25 => ("was perforated by","'s crew-served MG"),
+        23 => ("stood on","'s airstrike marker"), 10 | 15 => ("was killed by","'s K43"), 13 | 16 => ("was killed by","'s Garand"),
+        24 => ("was killed by","'s rifle grenade"), 18 => ("failed to spot","'s Landmine"), 6 => ("was mown down by","'s Mobile MG42"),
+        11 => ("was killed by","'s FG42"), 19 => ("was blasted by","'s Satchel Charge"), _ => ("was killed by",""),
+    }
+    "$victim $how $killer$what"
+}
+
+@derive(Copy)
+struct EtText { sheet: mac.Obj, letters: [u32;285], size: f32 }
+
+fn EtText.open(device: mac.Obj, dir: str) -> Option<EtText> needs { mac.Sys, Metal } {
+    let .Some(pixels) = uplink.atlas_bytes("$dir/../et/text.rgba",1048576) else { return .None }
+    let .Some(table) = uplink.atlas_bytes("$dir/../et/text.dat",1144) else { return .None }
+    let desc = mac.Sys.describe_texture(mac.Sys.c_texture(),70,512,512,false)
+    let .Some(sheet) = mac.Sys.texture(device,desc) else { return .None }
+    mac.Sys.fill(sheet,mac.Region { x: 0,y: 0,z: 0,w: 512,h: 512,d: 1 },0,pixels,2048)
+    let t = EtText { sheet, letters: [0;285], size: std.f32.from_bits(std.bytes.load_u32_le(table,1140)) }
+    for i in 0..285u64 { t.letters[i] = std.bytes.load_u32_le(table,4*i) }
+    .Some(t)
+}
+
+/// The two sizes of Arial Black the statistics are headed with, on the same sheet.
+fn EtText.titles(t: EtText, dir: str) -> [EtText;2] needs { mac.Sys, Metal } {
+    let .Some(table) = uplink.atlas_bytes("$dir/../et/titles.dat",2288) else { return [t,t] }
+    let out = [t,t]
+    for k in 0..2u64 {
+        for i in 0..285u64 { out[k].letters[i] = std.bytes.load_u32_le(table,1144*k+4*i) }
+        out[k].size = std.f32.from_bits(std.bytes.load_u32_le(table,1144*k+1140))
+    }
+    out
+}
+
+/// CG_Text_Paint_Ext. `y` is the line the letters stand on, up from the bottom.
+fn EtText.write(t: EtText, mut b: std.bytes.Bytes, text: str, x: f32, y: f32, scale: f32, alpha: f32, ink: u32 = 0xffffff, high: f32 = 0.0) -> f32 {
+    let k = scale*t.size
+    let tall = if high == 0.0 { k } else { high*t.size }
+    let at = x
+    for c in std.bytes.of_str(text) {
+        let i = if c >= 32 && c < 127 { (c-32).to_u64() } else { 31u64 }
+        let (cell,top,skip) = (t.letters[3*i],t.letters[3*i+1].to_f32(),t.letters[3*i+2].to_f32())
+        if c != 32 { sprite(mut b,cell,at,y-tall*top,k*((cell>>18)&63).to_f32(),tall*((cell>>24)&63).to_f32(),ink,1.0,alpha) }
+        at += k*skip
+    }
+    at
+}
+
+/// What the server tells one player, by number.
+fn et_words(code: u8) -> str {
+    match code {
+        wire.ET_SAY_SET => "Dynamite is set, but NOT armed!",
+        wire.ET_SAY_ARMING => "Arming dynamite...",
+        wire.ET_SAY_ARMED => "Dynamite is now armed with a 30 second timer!",
+        wire.ET_SAY_DEFUSING => "Defusing dynamite...",
+        wire.ET_SAY_BURYING => "Arming landmine...",
+        wire.ET_SAY_BURIED => "Landmine armed...",
+        wire.ET_SAY_LIFTING => "Defusing landmine",
+        wire.ET_SAY_LIFTED => "Landmine defused...",
+        wire.ET_SAY_HARD => "Landmine cannot be armed here...",
+        wire.ET_SAY_MANY => "Your team has too many landmines placed...",
+        wire.ET_SAY_DISARMING => "Disarming satchel charge...",
+        wire.ET_SAY_DISARMED => "Satchel charge disarmed...",
+        wire.ET_SAY_AIR_ABORT | wire.ET_SAY_GUNS_ABORT => "Aborting, can't see target.",
+        wire.ET_SAY_GUNS => "Firing for effect!",
+        _ => if code >= wire.ET_SAY_SKILL && code < wire.ET_SAY_SKILL+28 { "You have been rewarded with ${ET_REWARDS[(code-wire.ET_SAY_SKILL).to_u64()]}" } else { "" },
+    }
+}
+
+priv const ET_REWARDS: [str;28] = [
+    "Binoculars","Improved Physical Fitness","Improved Health","Trap Awareness",
+    "Improved use of Explosive Ammunition","Improved Dexterity","Improved Construction and Destruction","a Flak Jacket",
+    "Medic Ammo","Improved Resources","Full Revive","Adrenalin Self",
+    "Improved Resources","Improved Signals","Improved Air and Ground Support","Enemy Recognition",
+    "Improved use of Light Weapon Ammunition","Faster Reload","Improved Light Weapon Handling","Dual-Wield Pistols",
+    "Improved Projectile Resources","Heavy Weapon Proficiency","Improved Dexterity","Improved Weapon Handling",
+    "Improved use of Scoped Weapon Ammunition","Improved use of Sabotage and Misdirection","Breath Control","Assassin"]
+priv const ET_SKILLS: [str;7] = ["Battle Sense","Engineering","First Aid","Signals","Light Weapons","Heavy Weapons","Covert Ops"]
+priv const ET_RANKS: [str;20] = [
+    "Private 1st Class","Corporal","Sergeant","Lieutenant","Captain","Major","Colonel","Brigadier General","Lieutenant General","General",
+    "Oberschutze","Gefreiter","Feldwebel","Leutnant","Hauptmann","Major","Oberst","Generalmajor","Generalleutnant","General"]
+
+/// CG_DrawPMItemsBig: one promotion at a time, two and a half seconds each if
+/// more wait. The code, how clear it is, and how long it has been up.
+fn et_rise(notices: [CsNotice], tick: u32) -> Option<(u8,f32,i64)> {
+    let (due,first) = (0i64,true)
+    let shown: Option<(u8,f32,i64)> = .None
+    for a in notices {
+        if a.weapon <= 216 { continue }
+        let came = 0i64-tick.wrapping_sub(a.tick).to_i64()
+        due = if first { came } else { std.num.max(came,due+320) }
+        first = false
+        let age = 0i64-due
+        if age >= 0 { shown = if age < 896 { .Some((a.weapon-200,if age <= 768 { 1.0 } else { 1.0-(age-768).to_f32()/128.0 },age)) } else { .None } }
+    }
+    shown
+}
+
+fn et_rise_words(code: u8, axis: bool) -> str {
+    if code >= wire.ET_SAY_SKILL { let k = (code-wire.ET_SAY_SKILL).to_u64(); return "Increased ${ET_SKILLS[k/4]} skill to level ${k%4+1}!" }
+    "Promoted to rank ${ET_RANKS[(code-wire.ET_SAY_RANK-1).to_u64()+(if axis { 10 } else { 0 })]}!"
+}
+
+fn EtText.span(t: EtText, text: str, scale: f32) -> f32 {
+    let at: f32 = 0.0
+    for c in std.bytes.of_str(text) { let i = if c >= 32 && c < 127 { (c-32).to_u64() } else { 31u64 }; at += scale*t.size*t.letters[3*i+2].to_f32() }
+    at
+}
+
+/// CG_DrawStringExt: the console letters, 16 to a side, over their own shadow.
+fn et_console(mut b: std.bytes.Bytes, text: str, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
+    for shade in 0..2u64 {
+        let at = x+(if shade == 0 { 1.0 } else { 0.0 })
+        for c in std.bytes.of_str(text) {
+            if c > 32 { sprite(mut b,0x80000000|((c%16).to_u32()*16)|((256+(c/16).to_u32()*16)<<9)|(16<<18)|(16<<24),at,y+(if shade == 0 { 1.0 } else { 0.0 }),w,h,if shade == 0 { 0 } else { 0xffffff },1.0,alpha) }
+            at += w
+        }
+    }
+}
+
+/// When each line comes up: one a second, however fast they come in.
+fn et_queue(notices: [CsNotice], tick: u32) -> Vec<(u64,f32)> {
+    let out: Vec<(u64,f32)> = []
+    let (due,first) = (0i64,true)
+    for i in 0..notices.len() {
+        if notices[i].weapon >= 200 { continue }
+        // Ticks ago, so that nothing depends on where the count began.
+        let came = 0i64-tick.wrapping_sub(notices[i].tick).to_i64()
+        let shown = if first { came } else { std.num.max(came,due+128) }
+        due = shown; first = false
+        let age = 0i64-shown
+        if age < 0 || age >= 704 { continue }
+        out.push((i,if age <= 384 { 1.0 } else { 1.0-(age-384).to_f32()/320.0 }))
+    }
+    move out
+}
+
+fn et_notes(hud: Hud, mut b: std.bytes.Bytes, e: mac.Obj, w: f32, h: f32, notices: [CsNotice], tick: u32, axis: bool, wide: u64, talk: u8, sheets: EtSheets, rank: u8, spied: bool = false) needs { mac.Sys, Metal } {
+    let .Some(t) = hud.words else { return }
+    if (notices.is_empty() && wide == 0 && talk == 0 && !sheets.shown() && !spied) || w <= 0.0 || h <= 0.0 { return }
+    let scale = std.f32.min(w/640.0,h/480.0)
+    let width = w/scale
+    b.clear()
+    sprite(mut b,0,2.0/width,-2.0*scale/h,0.0,0.0,0,0.0,0.0)
+    let shown = et_queue(notices,tick)
+    let y: f32 = -120.0
+    let from = shown.len()-std.num.min(shown.len(),5)
+    let n = shown.len()
+    while n > from {
+        n -= 1
+        let (i,alpha) = shown[n]
+        let a = notices[i]
+        // gfx/hud/pm_death, kept beside the letters.
+        sprite(mut b,0x80000000|256|(256<<9)|(62<<18)|(62<<24),4.0,y,20.0,20.0,0xffffff,1.0,alpha)
+        let _ = t.write(mut b,et_obituary(a.victim,a.killer,a.weapon),26.0,y+12.0,0.2,alpha)
+        y -= 22.0
+    }
+    for k in 0..notices.len() {
+        let a = notices[notices.len()-1-k]
+        if !a.mine { continue }
+        let age = tick.wrapping_sub(a.tick)
+        if age < 640 {
+            let text = "You killed ${a.victim}"
+            et_console(mut b,text,(width-text.len().to_f32()*9.0)*0.5,-128.0,9.0,13.0,std.f32.min(1.0,(640-age).to_f32()/25.6))
+        }
+        break
+    }
+    // The middle of the screen has one line at a time, the newest. What comes
+    // over the radio stands with the chat and fades over eight seconds.
+    let line: f32 = -3.0
+    let middle = false
+    for k in 0..notices.len() {
+        let a = notices[notices.len()-1-k]
+        if a.weapon < 200 { continue }
+        let age = tick.wrapping_sub(a.tick)
+        if a.weapon == 200 {
+            // CG_VoiceChat to all: a name, then green words.
+            if age < 1024 {
+                let alpha = 1.0-age.to_f32()/1024.0
+                let x = t.write(mut b,"${a.victim}: ",161.0,line,0.2,alpha)
+                let _ = t.write(mut b,a.killer,x,line,0.2,alpha,0x00ff00)
+                line -= 9.0
+            }
+            continue
+        }
+        let text = et_words(a.weapon-200)
+        if text.is_empty() { continue }
+        if a.weapon >= 213 && a.weapon <= 216 {
+            if age < 1024 {
+                let alpha = 1.0-age.to_f32()/1024.0
+                let x = t.write(mut b,if a.weapon <= 214 { "Pilot: " } else { "Fire Mission: " },161.0,line,0.2,alpha)
+                let _ = t.write(mut b,text,x,line,0.2,alpha,0xffff00)
+                line -= 9.0
+            }
+        } else if !middle && age < 640 {
+            middle = true
+            et_console(mut b,text,(width-text.len().to_f32()*8.0)*0.5,-104.0,8.0,12.0,std.f32.min(1.0,(640-age).to_f32()/25.6))
+        }
+    }
+    et_squares(t,mut b,width,h/scale,hud.et_map,wide,std.perf.now_ns())
+    if talk != 0 { et_talk_lines(t,mut b,talk,h/scale) }
+    let rise = et_rise(notices,tick)
+    if rise is .Some((code,alpha,_)) {
+        let text = et_rise_words(code,axis)
+        let _ = t.write(mut b,text,width-4.0-t.span(text,0.22),-154.0,0.22,alpha)
+    }
+    if spied { et_console(mut b,"Disguised Enemy!",width*0.5-64.0,170.0-h/scale,8.0,16.0,1.0) }
+    let plates = std.bytes.Bytes.with_capacity(1024)
+    if sheets.shown() {
+        plates.push_bytes(b.view_of()[0..32])
+        et_sheets(t,hud.titles,mut plates,mut b,sheets,width,h/scale,rank,axis)
+    }
+    if b.len() <= 32 { return }
+    mac.Sys.use_pipeline(e,hud.pipeline)
+    Metal.use_depth(e,hud.depth)
+    if talk != 0 {
+        let one = std.bytes.Bytes.with_capacity(160)
+        one.push_bytes(b.view_of()[0..32])
+        et_talk_panel(mut one,h/scale)
+        mac.Sys.use_texture(e,.Some(hud.atlas),0)
+        mac.vertex_bytes(e,one,one.len(),0)
+        mac.Sys.draw(e,4,0,4,one.len()/32-1,0)
+    }
+    if plates.len() > 32 {
+        mac.Sys.use_texture(e,.Some(hud.atlas),0)
+        mac.vertex_bytes(e,plates,plates.len(),0)
+        mac.Sys.draw(e,4,0,4,plates.len()/32-1,0)
+    }
+    if rise is .Some((code,alpha,_)) {
+        // Its picture is on the other sheet.
+        let one = std.bytes.Bytes.with_capacity(64)
+        one.push_bytes(b.view_of()[0..32])
+        let cell = if code >= wire.ET_SAY_SKILL { ET_SKILL_CELL[((code-wire.ET_SAY_SKILL)/4).to_u64()] } else if code == wire.ET_SAY_RANK+10 { 41u32 } else { 53+(code-wire.ET_SAY_RANK).to_u32() }
+        sprite(mut one,cell,width-56.0,-210.0,48.0,48.0,0xffffff,1.0,alpha)
+        mac.Sys.use_texture(e,.Some(hud.atlas),0)
+        mac.vertex_bytes(e,one,one.len(),0)
+        mac.Sys.draw(e,4,0,4,1,0)
+    }
+    mac.Sys.use_texture(e,.Some(t.sheet),0)
+    // Four kilobytes at a time is all a pass takes inline.
+    let head = b.view_of()[0..32].clone()
+    let at: u64 = 32
+    while at < b.len() {
+        let end = std.num.min(b.len(),at+4064)
+        let part = std.bytes.Bytes.with_capacity(4096)
+        part.push_bytes(head)
+        part.push_bytes(b.view_of()[at..end])
+        mac.vertex_bytes(e,part,part.len(),0)
+        mac.Sys.draw(e,4,0,4,part.len()/32-1,0)
+        at = end
+    }
+}
+
+test "ET kill messages say it as the original does, one a second and five at once" {
+    assert et_obituary("Ann","Bob",3) == "Ann was killed by Bob's MP40"
+    assert et_obituary("Ann","Bob",74) == "Ann was silenced by Bob's K43"
+    assert et_obituary("Ann","",100) == "Ann drowned." && et_obituary("Ann","",9) == "Ann dove on his own grenade."
+    assert et_obituary("Ann","Bob",25) == "Ann was perforated by Bob's crew-served MG"
+    let list: Vec<CsNotice> = []
+    for _ in 0..3u64 { list.push(CsNotice { tick: 1000, killer: "a", victim: "b", weapon: 3 }) }
+    assert et_queue(list,1000).len() == 1 && et_queue(list,1128).len() == 2 && et_queue(list,1300).len() == 3
+    let late = et_queue(list,1000+544)
+    assert late[0].1 == 0.5 && late[1].1 > 0.89 && late[2].1 == 1.0
+    assert et_queue(list,1000+704).len() == 2
+}

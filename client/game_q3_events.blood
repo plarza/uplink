@@ -1,0 +1,68 @@
+namespace uplink
+
+
+// The sex line of each retail animation.cfg, for the pronouns.
+fn q3_sex(skin: u8) -> u8 {
+    let s = if skin == 0 || skin.to_u64() > Q3_PEOPLE.len() { wire.Q3_SARGE } else { skin }
+    match Q3_PEOPLE[s.to_u64()-1].0 {
+        "crash" | "hunter" | "lucy" | "major" | "mynx" | "slash" | "sorlag" => 1,
+        "klesk" | "orbb" | "tankjr" => 2, _ => 0,
+    }
+}
+
+fn q3_deaths(mut notices: Vec<gamerender.CsNotice>, c: Conn, old: wire.GameFrame) needs { mac.Sys } {
+    let tick = c.snapshot.tick
+    notices.retain { n => tick.wrapping_sub(n.tick) < 384 }
+    for p in c.snapshot.players {
+        if p.health != 0 { continue }
+        let .Some(i) = old.players.find_index({ q => q.id == p.id }) else { continue }
+        if old.players[i].health == 0 { continue }
+        let id = p.owned.to_u16()
+        let cause = (p.owned>>32).to_u8()
+        if notices.len() >= 4 { let _ = notices.try_remove(0) }
+        notices.push(gamerender.CsNotice { tick, victim: game_name(c,p.id),
+            killer: if id == 0 || id == p.id { "" } else { game_name(c,id) }, weapon: cause, sex: q3_sex(p.skin), mine: id == c.you && id != p.id })
+    }
+}
+
+fn q3_event_sample(code: u8) -> str {
+    if code >= 2 && code <= 9 { return "q3/sound/misc/w_pkup" }
+    if code >= 10 && code <= 17 { return "q3/sound/misc/am_pkup" }
+    match code {
+        18 => "q3/sound/items/s_health", 19 => "fx0_health", 20 => "q3/sound/items/l_health",
+        21 => "q3/sound/items/m_health", 22 => "q3/sound/misc/ar1_pkup",
+        23 | 24 => "fx0_armor", 25 => "fx0_quad", 26 => "q3/sound/items/haste",
+        27 => "q3/sound/items/invisibility", 28 => "q3/sound/items/regeneration",
+        29 => "q3/sound/items/flight", 30 => "q3/sound/items/protect", 31 | 32 => "fx0_pickup",
+        33 => "q3/sound/feedback/excellent", 34 => "q3/sound/feedback/impressive",
+        35 => "q3/sound/feedback/humiliation", 36 => "q3/sound/items/use_medkit",
+        _ => "",
+    }
+}
+
+fn q3_lead(frame: wire.GameFrame, you: u16) -> u8 {
+    let best = 0u32
+    let own = 0u32
+    for p in frame.players {
+        if p.id == you { own = p.kills } else { best = std.num.max(best,p.kills) }
+    }
+    if own > best { 2 } else if own == best { 1 } else { 0 }
+}
+
+fn q3_feedback(mut orders: Vec<audio.Order>, start: u64, you: u16, old: wire.GameFrame, now: wire.GameFrame, p: wire.GamePlayer, q: wire.GamePlayer) {
+    if p.role != q.role {
+        let sample = q3_event_sample(p.role&63)
+        if !sample.is_empty() { cue(mut orders,start,sample) }
+    }
+    if now.players.len() > 1 && old.players.len() == now.players.len() {
+        let lead = q3_lead(now,you)
+        if lead != q3_lead(old,you) {
+            cue(mut orders,start,if lead == 2 { "q3/sound/feedback/takenlead" } else if lead == 1 { "q3/sound/feedback/tiedlead" } else { "q3/sound/feedback/lostlead" })
+        }
+    }
+    for i in 0..6u64 {
+        let shift = 34+i*5
+        let sec = (p.owned>>shift)&31
+        if sec > 0 && sec <= 5 && sec < ((q.owned>>shift)&31) { cue(mut orders,start,"q3/sound/items/wearoff"); break }
+    }
+}

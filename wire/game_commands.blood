@@ -1,0 +1,95 @@
+/// What a player asks for, cut into commands.
+/// A command is one step of 1/128 s. It has a number, the app moves its own player
+/// by it at once, and the server moves them by the same command, once and in order.
+/// Every packet repeats the last few, so that a lost one costs nothing.
+namespace wire
+
+pub const STEP_NS: u64 = 7812500
+/// How many a packet carries at least, if there are that many.
+pub const COMMANDS_AGAIN: u64 = 16
+pub const COMMANDS_MOST: u64 = 32
+
+/// The first whole, of the others what changed. Numbers follow each other.
+pub fn put_commands(mut b: std.bytes.Bytes, list: [GameInput]) {
+    if list.is_empty() || list.len() > COMMANDS_MOST { return }
+    b.push_byte(list.len().to_u8())
+    let old = list[0]
+    b.push_u32_le(old.seq); b.push_u32_le(old.yaw.to_bits()); b.push_u32_le(old.pitch.to_bits()); b.push_u16_le(old.buttons)
+    b.push_byte(old.weapon); b.push_u32_le(old.seen); b.push_byte(old.role); b.push_byte(old.skin)
+    for i in 1..list.len() {
+        let c = list[i]
+        let what: u8 = (if c.yaw != old.yaw { 1u8 } else { 0 }) | (if c.pitch != old.pitch { 2 } else { 0 }) | (if c.buttons != old.buttons { 4 } else { 0 }) |
+            (if c.weapon != 0 { 8 } else { 0 }) | (if c.seen != old.seen { 16 } else { 0 }) | (if c.role != old.role || c.skin != old.skin { 32 } else { 0 })
+        b.push_byte(what)
+        if what&1 != 0 { b.push_u32_le(c.yaw.to_bits()) }
+        if what&2 != 0 { b.push_u32_le(c.pitch.to_bits()) }
+        if what&4 != 0 { b.push_u16_le(c.buttons) }
+        if what&8 != 0 { b.push_byte(c.weapon) }
+        if what&16 != 0 { b.push_u32_le(c.seen) }
+        if what&32 != 0 { b.push_byte(c.role); b.push_byte(c.skin) }
+        old = c
+    }
+}
+
+pub fn get_commands(data: [u8]) -> Vec<GameInput> {
+    let r = std.bytes.Reader.new(data)
+    let out: Vec<GameInput> = []
+    let .Some(n) = r.u8() else { return out }
+    if n == 0 || n.to_u64() > COMMANDS_MOST { return out }
+    let .Some(whole) = r.take(21) else { return out }
+    let c = GameInput { seq: std.bytes.load_u32_le(whole,0), yaw: std.f32.from_bits(std.bytes.load_u32_le(whole,4)), pitch: std.f32.from_bits(std.bytes.load_u32_le(whole,8)),
+        buttons: std.bytes.load_u16_le(whole,12), weapon: whole[14], seen: std.bytes.load_u32_le(whole,15), role: whole[19], skin: whole[20] }
+    let ok = command_fits(c)
+    out.push(c)
+    for _ in 1..n.to_u64() {
+        c.seq = c.seq.wrapping_add(1); c.weapon = 0
+        let .Some(what) = r.u8() else { return [] }
+        if what&1 != 0 { let .Some(v) = r.u32_le() else { return [] }; c.yaw = std.f32.from_bits(v) }
+        if what&2 != 0 { let .Some(v) = r.u32_le() else { return [] }; c.pitch = std.f32.from_bits(v) }
+        if what&4 != 0 { let .Some(v) = r.u16_le() else { return [] }; c.buttons = v }
+        if what&8 != 0 { let .Some(v) = r.u8() else { return [] }; c.weapon = v }
+        if what&16 != 0 { let .Some(v) = r.u32_le() else { return [] }; c.seen = v }
+        if what&32 != 0 { let .Some(v) = r.u8() else { return [] }; let .Some(k) = r.u8() else { return [] }; c.role = v; c.skin = k }
+        ok = ok && command_fits(c)
+        out.push(c)
+    }
+    if ok && r.remaining() == 0 { out } else { [] }
+}
+
+pub fn command_fits(c: GameInput) -> bool { std.f32.abs(c.pitch) <= 90.0 && std.f32.abs(c.yaw) <= 1048576.0 }
+
+/// Hands the last weapon chosen in list[from..to] on to the command after them.
+pub fn shed(mut list: Vec<GameInput>, from: u64, to: u64) {
+    if to >= list.len() { return }
+    for i in from..to {
+        let c = list[i]
+        if c.weapon != 0 && list[i+1].weapon == 0 { list[i+1].weapon = c.weapon; list[i+1].seen = c.seen }
+    }
+}
+
+test "commands that are let go hand on the last weapon they chose" {
+    let list: Vec<GameInput> = []
+    for i in 0u32..8 { list.push(GameInput { seq: i, weapon: if i == 1 { 4 } else if i == 3 { 9 } else { 0 }, seen: i }) }
+    shed(mut list,0,6)
+    assert list[6].weapon == 9 && list[6].seen == 3 && list[6].seq == 6 && list[7].weapon == 0
+}
+
+test "commands survive the packet, whatever changes between them" {
+    let list: Vec<GameInput> = []
+    for i in 0u32..32 { list.push(GameInput { seq: (4294967290u32).wrapping_add(i), yaw: (i/3).to_f32(), pitch: (i/5).to_f32(), buttons: (i/2).to_u16(), weapon: if i%7 == 0 { 3 } else { 0 }, seen: i/4, role: (i/9).to_u8(), skin: 2 }) }
+    let b = std.bytes.Bytes.new()
+    put_commands(mut b,list)
+    let back = get_commands(b)
+    assert back.len() == 32
+    for i in 0..32u64 {
+        let (x,y) = (list[i],back[i])
+        assert x.seq == y.seq && x.yaw == y.yaw && x.pitch == y.pitch && x.buttons == y.buttons && x.weapon == y.weapon && x.seen == y.seen && x.role == y.role && x.skin == y.skin
+    }
+    // Cut short, too long, out of bounds: nothing at all.
+    for n in 0..b.len() { assert get_commands(b.view_range(0,n)).is_empty() }
+    b.push_byte(0)
+    assert get_commands(b).is_empty()
+    let bad = std.bytes.Bytes.new()
+    put_commands(mut bad,[GameInput { seq: 1 },GameInput { seq: 2, pitch: 91.0 }])
+    assert get_commands(bad).is_empty()
+}

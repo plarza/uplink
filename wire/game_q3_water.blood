@@ -1,0 +1,52 @@
+namespace wire
+
+struct LiquidPlane { n: Axis3, d: f32 }
+struct LiquidBrush { kind: u32, sides: Vec<LiquidPlane> }
+
+pub fn Terrain.q3_liquids(mut t: Terrain, data: [u8]) fails { Bad } {
+    let at = 0u64
+    let brushes: Vec<LiquidBrush> = []
+    while at < data.len() {
+        if data.len()-at < 8 { fail Bad { why: "short Arena liquid header" } }
+        let kind = std.bytes.load_u32_le(data,at)
+        let count = std.bytes.load_u32_le(data,at+4).to_u64()
+        at += 8
+        if kind == 0 || kind&56 != kind || count < 4 || count > (data.len()-at)/16 {
+            fail Bad { why: "invalid Arena liquid brush" }
+        }
+        let sides: Vec<LiquidPlane> = []
+        for _ in 0..count {
+            let v: [f32;4] = [0.0;4]
+            for j in 0..4u64 {
+                v[j] = std.f32.from_bits(std.bytes.load_u32_le(data,at+j*4))
+                if !(std.f32.abs(v[j]) <= 1048576.0) { fail Bad { why: "invalid liquid plane" } }
+            }
+            sides.push(LiquidPlane { n: xyz(v[0],v[1],v[2]), d: v[3] })
+            at += 16
+        }
+        brushes.push(LiquidBrush { kind, sides: move sides })
+    }
+    t.liquids = move brushes
+}
+
+fn Terrain.q3_contents(t: Terrain, p: Axis3) -> u32 {
+    let kind = 0u32
+    for brush in t.liquids {
+        let inside = true
+        for side in brush.sides {
+            if side.n.dot(p) > side.d { inside = false; break }
+        }
+        if inside { kind |= brush.kind }
+    }
+    kind
+}
+
+pub fn Terrain.q3_depth(t: Terrain, b: Body) -> (u32,u32) {
+    if t.liquids.is_empty() { return (0,0) }
+    let kind = t.q3_contents(xyz(b.x,b.y,b.z+1.0))
+    if kind == 0 { return (0,0) }
+    let eye = b.eye(0)
+    if t.q3_contents(xyz(b.x,b.y,(b.z+eye)*0.5)) == 0 { return (1,kind) }
+    if t.q3_contents(xyz(b.x,b.y,eye)) == 0 { return (2,kind) }
+    (3,kind)
+}

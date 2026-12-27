@@ -1,0 +1,158 @@
+namespace uplink
+
+struct CsKeys {
+    zoom: u8 = 0, secondary: bool = false
+    keys: u64 = 0, previous: u8 = 0, active: u8 = 0
+    // gpActiveSel: the gun marked in the open list, 255 in an empty slot. A
+    // click takes it and does not fire until it is let go of.
+    marked: u8 = 0, mute: bool = false, click: str = ""
+    radio: u8 = 0, goggles: bool = false, high: u64 = 0
+    low: bool = false, sunk: u64 = 0
+    // What each gun had when it was last in hand: 32 magazines, then what was
+    // beside them. Only buying changes a gun put away. NEW means never seen.
+    stock: [u16; 64] = [NEW; 64]
+}
+priv const NEW: u16 = 65535
+
+/// How full the bar over a gun is, from 0 to 1, below 0 for one with nothing left at all.
+fn cs_filled(stock: [u16; 64], w: u8) -> f32 {
+    let (clip,beside,most) = (stock[w.to_u64()],stock[w.to_u64()+32],wire.cs_supply(w))
+    // A grenade is its own ammunition.
+    if most == 0 || beside == NEW { return 1.0 }
+    if clip == 0 && beside == 0 { -1.0 } else { std.f32.min(1.0,beside.to_f32()/most.to_f32()) }
+}
+
+/// Ammunition was bought for every gun of a slot.
+fn CsKeys.refill(mut k: CsKeys, slot: u8) {
+    for w in 1..32u8 { if wire.cs_slot(w) == slot { k.stock[w.to_u64()+32] = wire.cs_supply(w) } }
+}
+
+fn CsKeys.count(mut k: CsKeys, p: wire.GamePlayer) {
+    for w in 1..32u8 { if !wire.cs_owned(p.owned,w) { k.stock[w.to_u64()] = NEW; k.stock[w.to_u64()+32] = NEW } }
+    if p.weapon == 0 || p.weapon > 31 { return }
+    k.stock[p.weapon.to_u64()] = p.ammo
+    k.stock[p.weapon.to_u64()+32] = wire.cs_reserve(p)
+}
+
+priv fn cs_wheel(mask: u64, current: u8, reverse: bool) -> u8 {
+    // Primary, sidearm, knife, HE, flash, smoke. Skip spent utility.
+    let order: [u8; 8] = [wire.cs_select(mask,1,0),wire.cs_select(mask,2,0),1,9,27,28,0,0]
+    let at: u64 = 0
+    for i in 0..8u64 { if order[i] == current { at = i } }
+    for step in 1..9u64 {
+        let w = order[(at+if reverse { 8-step } else { step })%8]
+        if wire.cs_owned(mask,w) { return w }
+    }
+    0
+}
+
+/// WeaponsResource::SelectSlot with hud_fastswitch 0, as it ships.
+priv fn CsKeys.mark(mut k: CsKeys, owned: u64, slot: u8) {
+    if k.marked != 0 && k.marked != 255 && wire.cs_slot(k.marked) == slot {
+        k.click = "common/wpn_moveselect"
+        if slot == 4 { k.marked = wire.cs_select(owned,4,k.marked) }
+        return
+    }
+    k.click = "common/wpn_hudon"
+    let first = if slot > 4 { 0u8 } else { wire.cs_select(owned,slot,0) }
+    k.marked = if first == 0 { 255 } else { first }
+}
+
+fn CsKeys.select(mut k: CsKeys, input: game_host.Input, p: wire.GamePlayer, mut buttons: u16) -> u8 {
+    k.click = ""
+    if buttons&64 == 0 { k.mute = false } else if k.mute { buttons &= ~64 }
+    if !input.captured || p.health == 0 { k = CsKeys { low: k.low, sunk: k.sunk, goggles: k.goggles && p.health != 0, keys: input.keys, stock: if p.health == 0 { [NEW; 64] } else { k.stock } }; if p.health != 0 { k.count(p) }; return 0 }
+    k.count(p)
+    if k.active != p.weapon {
+        if wire.cs_owned(p.owned,k.active) { k.previous = k.active }
+        else if k.active != 0 && (!wire.cs_owned(p.owned,k.previous) || k.previous == p.weapon) {
+            k.previous = wire.cs_select(p.owned,if wire.cs_slot(p.weapon) == 1 { 2 } else { 1 },0)
+        }
+        k.active = p.weapon
+    }
+    let edge = input.keys & ~k.keys
+    k.keys = input.keys
+    for i in 0..3u8 {
+        // Z, X and C. The same key closes its menu again.
+        let menu = i+1
+        if edge & (1u64<<(6+i.to_u64())) != 0 { k.radio = if k.radio == menu { 0 } else { menu } }
+    }
+    if k.radio != 0 {
+        let digits: [u64; 10] = [18,19,20,21,23,22,26,28,25,29]
+        let (first,count) = wire.cs_radio_menu(k.radio)
+        for i in 0..10u64 {
+            if edge & (1u64<<digits[i]) == 0 { continue }
+            if i == 9 { k.radio = 0 }
+            else if i < count.to_u64() { k.radio = 0; return wire.CS_RADIO+first+i.to_u8() }
+        }
+        // An open menu owns the number keys, as in the original.
+        return 0
+    }
+    // N puts the goggles on or takes them off. F asks for the flashlight,
+    // comma and full stop for ammunition, F1 for a rifle, F2 for all of it again.
+    if edge & (1u64<<45) != 0 { k.goggles = !k.goggles }
+    let high = input.high & ~k.high
+    k.high = input.high
+    if edge & (1u64<<3) != 0 { return 32 }
+    if edge & (1u64<<17) != 0 { return wire.GOLD_SPRAY }
+    if edge & (1u64<<43) != 0 { k.refill(1); return 29 }
+    if edge & (1u64<<47) != 0 { k.refill(2); return 30 }
+    if high & (1u64<<58) != 0 { return if p.skin%2 == 0 { 4 } else { 3 } }
+    if high & (1u64<<56) != 0 { return if wire.cs_slot(p.weapon) == 2 { 30 } else { 29 } }
+    // G throws down the gun in hand.
+    if edge & (1u64<<5) != 0 { return 31 }
+    let w: u8 = 0
+    if edge & (1u64<<12) != 0 && wire.cs_owned(p.owned,k.previous) { w = k.previous }
+    let slots: [u64; 5] = [18,19,20,21,23]
+    for i in 0..5u64 { if edge & (1u64<<slots[i]) != 0 { k.mark(p.owned,i.to_u8()+1) } }
+    if input.wheel != 0.0 { k.marked = cs_wheel(p.owned,if k.marked == 0 || k.marked == 255 { p.weapon } else { k.marked },input.wheel > 0.0) }
+    if k.marked != 0 && buttons&64 != 0 {
+        if k.marked != 255 { w = k.marked }
+        k.marked = 0; k.mute = true; k.click = "common/wpn_select"
+        buttons &= ~64
+    }
+    w
+}
+
+/// Going down on the ground the eye takes four tenths of a second. Standing
+/// up, and ducking in the air, are immediate.
+fn CsKeys.height(mut k: CsKeys, p: wire.GamePlayer, now: u64) -> f32 {
+    let duck = p.flags&2 != 0
+    if duck && !k.low { k.sunk = if p.flags&1 != 0 { now } else { 0 } }
+    k.low = duck
+    if !duck { return 53.0 }
+    let t = std.f32.min(1.0,(now-std.num.min(now,k.sunk)).to_f32()/400000000.0)
+    53.0-23.0*t*t*(3.0-2.0*t)
+}
+
+// A held direction is a level. Preserve short taps only for actions, so a
+// reversal between sends cannot turn into two opposing directions.
+fn cs_motion(buttons: u16) -> u16 {
+    let result = buttons
+    if buttons&3 == 3 { result &= 0xfffc }
+    if buttons&12 == 12 { result &= 0xfff3 }
+    result
+}
+
+fn cs_pending(pending: u16, buttons: u16, weapon: u8) -> u16 {
+    // Secondary is a held lens state for scopes, an action on other weapons.
+    let taps: u16 = if wire.cs_scope(weapon) == 0 { 16 | 64 | 128 | 256 | 16384 } else { 16 | 64 | 256 | 16384 }
+    (pending | buttons) & taps
+}
+
+/// Keep scope state local so projection, sensitivity and movement respond
+/// on the same frame. Transmit the selected level, never a toggle event.
+fn CsKeys.aim(mut k: CsKeys, p: wire.GamePlayer, buttons: u16) -> u16 {
+    let down = buttons&128 != 0
+    let levels = wire.cs_scope(p.weapon)
+    if p.health == 0 || k.active != p.weapon || p.flags&2048 != 0 { k.zoom = 0 }
+    else if levels != 0 && down && !k.secondary { k.zoom = (k.zoom+1)%(levels+1) }
+    k.secondary = down
+    if levels == 0 { return buttons }
+    let result = buttons & 0xff7f
+    // Keep the selected lens while the bolt cycles, then restore it.
+    if p.flags&1024 != 0 { return result }
+    if k.zoom != 0 { result |= 128 }
+    if k.zoom == 2 { result |= 1024 }
+    result
+}

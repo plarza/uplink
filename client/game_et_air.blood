@@ -1,0 +1,191 @@
+namespace uplink
+
+// The sound scripts of the maps (cg_sound.c): wind, rain on tents, radios,
+// far guns. Each cell of 128 units knows which of them can be heard there.
+const ET_BANK: u64 = 2049
+priv const LOOP: f32 = 0.3515625 // 90 of 256, S_AddLoopSounds on a sphere
+@derive(Copy)
+struct EtSpeaker { x: f32, y: f32, z: f32, range: f32, volume: f32, clip: u64, everywhere: bool, looped: bool, wait: f32, chance: f32, next: f64 = 0.0 }
+struct EtAir {
+    map: u16 = wire.NO_MAP, tick: u32 = 0, asked: bool = false, quiet: bool = true, seed: u64 = 1
+    water: Option<wire.Terrain> = .None
+    list: Vec<EtSpeaker> = [], names: Vec<str> = [], data: Vec<u8> = []
+    size: [u64;3] = [0,0,0], rows: u64 = 0, low: [f32;3] = [0.0,0.0,0.0], cell: f32 = 128.0
+}
+
+@derive(Copy) struct EtEar { id: u16, x: f32, y: f32, z: f32, sin: f32, cos: f32 }
+fn et_ear(p: wire.GamePlayer) -> EtEar {
+    let yaw = p.yaw.to_f64()*0.017453292519943295
+    let b = wire.Body { x: p.x, y: p.y, z: p.z, duck: p.flags&2 != 0, et_prone: p.armor&1 != 0 }
+    EtEar { id: p.id, x: p.x, y: p.y, z: b.eye(2), sin: std.f64.sin(yaw).to_f32(), cos: std.f64.cos(yaw).to_f32() }
+}
+
+/// S_SpatializeOrigin. Full within 0.064 of the range, nothing a range beyond
+/// that, and the same power whichever side it comes from.
+fn EtEar.gains(e: EtEar, x: f32, y: f32, z: f32, volume: f32, range: f32) -> (f32,f32) {
+    let (dx,dy,dz) = (x-e.x,y-e.y,z-e.z)
+    let far = std.f32.sqrt(dx*dx+dy*dy+dz*dz)
+    let near = volume*(1.0-std.f32.max(0.0,far-range*0.064)/range)
+    if near <= 0.0 { return (0.0,0.0) }
+    let left = if far < 1.0 { 0.0 } else { std.f32.clamp((dy*e.cos-dx*e.sin)/far,-1.0,1.0) }
+    (near*std.f32.sqrt(1.0+left),near*std.f32.sqrt(1.0-left))
+}
+
+priv fn EtAir.read(mut a: EtAir, data: [u8]) -> bool {
+    if data.len() < 36 { return false }
+    let n = std.bytes.load_u32_le(data,0).to_u64()
+    for i in 0..3u64 { a.size[i] = std.bytes.load_u32_le(data,4+4*i).to_u64(); a.low[i] = std.f32.from_bits(std.bytes.load_u32_le(data,20+4*i)) }
+    a.rows = std.bytes.load_u32_le(data,16).to_u64()
+    a.cell = std.f32.from_bits(std.bytes.load_u32_le(data,32))
+    if n > 4096 || a.rows > 65536 || a.size[0] > 1024 || a.size[1] > 1024 || a.size[2] > 1024 || !(a.cell >= 1.0) { return false }
+    if data.len() != 36+40*n+a.rows*((n+7)/8)+2*a.size[0]*a.size[1]*a.size[2] { return false }
+    for i in 0..n {
+        let v: [f32;10] = [0.0;10]
+        for j in 0..10u64 { v[j] = std.f32.from_bits(std.bytes.load_u32_le(data,36+40*i+4*j)); if !(std.f32.abs(v[j]) < 1048576.0) { return false } }
+        if v[3] < 1.0 || v[5] < 0.0 { return false }
+        a.list.push(EtSpeaker { x: v[0], y: v[1], z: v[2], range: v[3], volume: v[4], clip: v[5].to_u64(), everywhere: v[6] == 1.0, looped: v[7] != 0.0, wait: v[8], chance: v[9] })
+    }
+    for b in data { a.data.push(b) }
+    true
+}
+
+// Where the row of this place starts, or nowhere.
+priv fn EtAir.row(a: EtAir, e: EtEar) -> Option<u64> {
+    let at: [f32;3] = [e.x,e.y,e.z]
+    let k: u64 = 0
+    for i in 0..3u64 {
+        let c = (at[i]-a.low[i])/a.cell
+        if !(c >= 0.0) || c >= a.size[i].to_f32() { return .None }
+        k = k*a.size[i]+c.to_u64()
+    }
+    let (n,wide) = (a.list.len(),(a.list.len()+7)/8)
+    let which = std.bytes.load_u16_le(a.data,36+40*n+a.rows*wide+2*k).to_u64()
+    if which >= a.rows { .None } else { .Some(36+40*n+which*wide) }
+}
+
+fn EtAir.hear(mut a: EtAir, mut orders: Vec<audio.Order>, e: EtEar, frame: wire.GameFrame, now: f64) {
+    let loops: Vec<(str,f32,f32)> = []
+    let row = a.row(e)
+    for i in 0..a.list.len() {
+        let s = a.list[i]
+        let open = s.everywhere || (row is .Some(at) && a.data[at+i/8]&(1u8<<(i%8).to_u8()) != 0)
+        if !s.looped {
+            if now < s.next { continue }
+            a.seed = (a.seed*1664525+1013904223)%4294967296
+            a.list[i].next = now+(s.wait+s.chance*((a.seed>>8).to_f32()/8388608.0-1.0)).to_f64()
+        }
+        if !open || s.clip >= a.names.len() { continue }
+        let (l,r) = if s.everywhere { (s.volume,s.volume) } else { e.gains(s.x,s.y,s.z,if s.looped { LOOP*s.volume } else { s.volume },s.range) }
+        if l+r < 0.004 { continue }
+        if s.looped { loops.push((a.names[s.clip].clone(),l,r)) }
+        else { orders.push(.Q3Spot { name: a.names[s.clip].clone(), left: l, right: r }) }
+    }
+    // The flamethrower roars for as long as it burns, smoke hisses out of its can.
+    for p in frame.players {
+        if p.health == 0 || p.weapon != 7 || p.flags&4 == 0 { continue }
+        let (l,r) = e.gains(p.x,p.y,p.z+48.0,2.0*LOOP,1250.0)
+        if l+r > 0.004 { loops.push(("air/weapons/flamethrower/flame_fire",l,r)) }
+    }
+    for p in frame.players {
+        if p.health == 0 || p.flags&128 == 0 { continue }
+        let (l,r) = e.gains(p.x,p.y,p.z+24.0,(if p.id == e.id { 1.0 } else { 0.3 })*LOOP,1250.0)
+        if l+r > 0.004 { loops.push(("air/weapons/flamethrower/flame_burn",l,r)) }
+    }
+    // A garage door rattles while it runs. A tug idles or pulls.
+    if a.water is .Some(t) {
+        for w in t.movers {
+            if w.kind != 19 || !w.leads(t.movers) { continue }
+            let m = w
+            let rate = 0.0f32
+            for q in frame.movers { if q.id == m.state.id { rate = q.rate; m.state.phase = q.phase } }
+            let tug = w.target == 0xffffffff
+            if !tug && rate == 0.0 { continue }
+            m.previous = m.state.phase
+            t.shapes.settle(mut m)
+            let (x,y,z) = m.spot()
+            let (l,r) = e.gains(x,y,z,LOOP,1250.0)
+            if l+r > 0.004 { loops.push((if !tug { "air/movers/misc/garage_door_loop_01" } else if rate != 0.0 { "air/vehicles/tug/tug_move" } else { "air/vehicles/tug/tug_idle" },l,r)) }
+        }
+    }
+    for c in frame.shots {
+        if c.weapon == 17 && c.vx == wire.ET_ARMED {
+            let (l,r) = e.gains(c.x,c.y,c.z,LOOP,1250.0)
+            if l+r > 0.004 { loops.push(("air/weapons/dynamite/dynamite_timer",l,r)) }
+        }
+        if c.weapon != 28 || c.id != 0 { continue }
+        let (l,r) = e.gains(c.x,c.y,c.z,0.8*LOOP,1250.0)
+        if l+r > 0.004 { loops.push(("air/weapons/grenade/gren_smoke",l,r)) }
+    }
+    orders.push(.Q3Loops { list: move loops })
+}
+
+/// Load the bank and the map on the way in, and fall silent on the way out.
+fn et_air_sync(mut a: App) needs { mac.Sys, gamerender.Metal } {
+    let map = if a.live() { a.conns[a.at].arena } else { wire.NO_MAP }
+    let on = a.prepared && !a.sound_muted && a.set.sounds != 0 && map != wire.NO_MAP && map/256 == 2
+    if !on {
+        if !a.et_air.quiet { a.et_air = EtAir { asked: a.et_air.asked }; a.sounds.push(.Q3Loops { list: [] }) }
+        return
+    }
+    if !a.et_air.asked { a.et_air.asked = true; a.pack_queue.push(ET_BANK) }
+    if a.et_air.map != map {
+        let fresh = EtAir { asked: true, map, quiet: false }
+        let root = "${pack_root(a.dir)}/Games"
+        if et_file("$root/et/air.txt") is .Some(text) { for name in std.text.from_utf8_lossy(text).lines() { fresh.names.push(name.clone()) } }
+        if et_file("$root/et/$map.air") is .Some(data) { if !fresh.read(data) { fresh.list.clear() } }
+        if (try wire.Terrain.new([])).ok() is .Some(wet) {
+            if et_file("$root/$map/et-places.bin") is .Some(data) { let _ = try wet.et_places(data) }
+            if et_file("$root/$map/movers.bin") is .Some(data) { let _ = try wet.load_movers(data) }
+            fresh.water = .Some(move wet)
+        }
+        a.et_air = move fresh
+    }
+    let frame = a.conns[a.at].snapshot
+    if frame.tick == a.et_air.tick { return }
+    a.et_air.tick = frame.tick
+    let you = a.conns[a.at].you
+    let .Some(i) = frame.players.find_index({ p => p.id == you }) else { return }
+    let air = std.mem.replace(mut a.et_air,EtAir {})
+    let e = et_ear(frame.players[i])
+    air.hear(mut a.sounds,e,frame,gamerender.Metal.sky_time())
+    for n in q3_collect() { let (name,volume) = et_drop(n.0); et_say(mut a.sounds,e,name,n.1,n.2,n.3,volume) }
+    a.et_air = move air
+}
+
+pub fn et_file(path: str) -> Option<Vec<u8>> needs { mac.Sys, gamerender.Metal } {
+    let cls = gamerender.Metal.data_class()
+    if gamerender.Metal.data(cls,mac.text("$path.lzma")) is .Some(file) { return (try decode_asset(file)).ok() }
+    let .Some(file) = gamerender.Metal.data(cls,mac.text(path)) else { return .None }
+    let n = mac.Sys.length(file)
+    let out: Vec<u8> = Vec.filled(n,0u8)
+    let _ = mac.Sys.copy_out(mut out,gamerender.Metal.bytes(file),mac.size(n))
+    .Some(move out)
+}
+
+test "ET sound keeps its power from side to side and is gone past its range" {
+    let e = et_ear(wire.GamePlayer { id: 1, z: -64.0 })
+    let (l,r) = e.gains(0.0,60.0,0.0,1.0,1250.0)
+    assert l > 1.41 && r == 0.0
+    let (a,b) = e.gains(705.0,0.0,0.0,1.0,1250.0)
+    assert std.f32.abs(a-0.5) < 0.001 && std.f32.abs(b-0.5) < 0.001
+    let gone = e.gains(1331.0,0.0,0.0,1.0,1250.0)
+    assert gone.0 == 0.0 && gone.1 == 0.0
+}
+
+test "ET ambience is heard only from the cells that can" {
+    let b = std.bytes.Bytes.new()
+    for n in [2u32,2,1,1,2] { b.push_u32_le(n) }
+    for v in [0.0f32,0.0,0.0,128.0] { b.push_u32_le(v.to_bits()) }
+    for clip in [0.0f32,1.0] { for v in [64.0f32,64.0,64.0,1250.0,1.0,clip,0.0,1.0,0.0,0.0] { b.push_u32_le(v.to_bits()) } }
+    b.push_bytes([1u8,2])
+    b.push_u16_le(0); b.push_u16_le(1)
+    let a = EtAir { names: ["wind","rain"] }
+    assert a.read(b.view_of())
+    let orders: Vec<audio.Order> = []
+    a.hear(mut orders,et_ear(wire.GamePlayer { id: 1, x: 32.0, y: 64.0 }),wire.GameFrame {},1.0)
+    a.hear(mut orders,et_ear(wire.GamePlayer { id: 1, x: 160.0, y: 64.0 }),wire.GameFrame {},1.0)
+    a.hear(mut orders,et_ear(wire.GamePlayer { id: 1, x: 900.0, y: 64.0 }),wire.GameFrame {},1.0)
+    assert orders[0] is .Q3Loops { list: x } && x.len() == 1 && x[0].0 == "wind"
+    assert orders[1] is .Q3Loops { list: y } && y.len() == 1 && y[0].0 == "rain"
+    assert orders[2] is .Q3Loops { list: z } && z.is_empty()
+}

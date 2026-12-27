@@ -1,0 +1,191 @@
+namespace gamerender
+
+const FX_SHADER: str = r#"
+#include <metal_stdlib>
+#ifdef CS_ART
+#define combat cs_combat
+#define radiance cs_radiance
+#endif
+using namespace metal;
+struct View { float4 eye, right, up, forward; };
+struct Instance { float4 start, end, paint, timing; };
+struct Varying {
+    float4 clip [[position]];
+    float2 uv;
+    float4 paint;
+    float phase;
+    float age;
+    uint kind [[flat]];
+    float nearPlane [[clip_distance]];
+};
+vertex Varying combat(uint v [[vertex_id]], uint i [[instance_id]],
+                      constant Instance *instances [[buffer(0)]],
+                      constant View &c [[buffer(1)]]) {
+    Instance b = instances[i];
+    Varying o = {};
+    float2 q = float2(v&1,(v>>1)&1)*2-1;
+    o.uv = q;
+    o.kind = uint(b.end.w);
+    o.age = b.timing.x;
+#ifdef CS_ART
+    o.phase = b.timing.y;
+#endif
+    o.paint = b.paint;
+    o.nearPlane = 1;
+    if (o.kind >= 6 && o.kind <= 8) {
+#ifdef CS_ART
+        if (o.kind == 6) q = (q*b.start.w*2+b.end.xy)*float2(c.eye.w,1);
+#else
+        if (o.kind == 6) q = (q*b.start.w+float2(.14f,-.23f))*float2(c.eye.w,1);
+#endif
+        o.clip = float4(q,1,1);
+        return o;
+    }
+    float3 a = b.start.xyz;
+    float w = b.start.w;
+    if (o.kind >= 1 && o.kind <= 3) {
+        float3 d = b.end.xyz-a;
+        float t = q.x*.5f+.5f;
+        float3 axis = cross(d,a-c.eye.xyz);
+        float l2 = dot(axis,axis);
+        axis = l2 < 1e-8f ? normalize(c.right.xyz) : axis*rsqrt(l2);
+        a += t*d+axis*w*q.y;
+        o.phase = t*length(d);
+    } else {
+#ifdef CS_ART
+        if (o.kind == 11) {
+            float dt = .512f*o.age;
+            a += dt*b.end.xyz;
+            a.z -= 400*dt*dt;
+            float angle = 22*dt;
+            q = float2x2(cos(angle),sin(angle),-sin(angle),cos(angle)) * (q*float2(1,.38));
+        }
+        if (o.kind == 12) {
+            float3 n = normalize(b.end.xyz);
+            float3 axis = normalize(cross(n,abs(n.z)>.95 ? float3(1,0,0) : float3(0,0,1)));
+            a += w*(axis*q.x+cross(n,axis)*q.y);
+            // A scorch runs over the steps between slabs, as the original's does.
+            if (w > 24) a = mix(a,c.eye.xyz,min(.5f,10/max(1.f,distance(a,c.eye.xyz))));
+            w = 0;
+        }
+#endif
+        if (o.kind == 13) q.y *= 1.2f;
+        if (o.kind == 17) q.y *= 1.5f;
+        if (o.kind == 19) { float dt = 2*o.age; a += dt*b.end.xyz; a.z -= 50*dt*dt; }
+        else if (o.kind >= 16 || o.kind == 13 || o.kind == 14) a += b.end.xyz*o.age;
+        if (o.kind == 10) {
+            a += b.end.xyz*o.age;
+            a.z -= 24*o.age*o.age;
+            w *= .5f+o.age;
+        }
+        if (o.kind == 0) { w *= .25f+o.age; a.z += o.age*12; }
+        if (o.kind == 5) w *= .25f+.75f*sqrt(o.age);
+        if (o.kind == 20) a += float3(normalize(c.right.xyz).xy*q.x,q.y*w);
+        else a += w*(normalize(c.right.xyz)*q.x+normalize(c.up.xyz)*q.y);
+    }
+    float3 delta = a-c.eye.xyz;
+    float z = dot(delta,c.forward.xyz);
+    o.clip = float4(dot(delta,c.right.xyz),dot(delta,c.up.xyz),.5f,z);
+    o.nearPlane = z-1;
+    return o;
+}
+fragment float4 radiance(Varying o [[stage_in]]
+#ifdef CS_ART
+                         ,texture2d<float> art [[texture(0)]]
+#endif
+                         ) {
+    float t = o.age, fade = 1-t;
+    float3 rgb = o.paint.rgb;
+    float2 p = o.uv;
+    float r2 = dot(p,p);
+#ifdef CS_ART
+    constexpr sampler linearSample(address::clamp_to_edge,filter::linear);
+    float2 uv = p*float2(.5,-.5)+.5;
+    float2 grid = float2(1024,1024);
+    if (o.kind == 13) {
+        uint f = min(29u,uint(t*30));
+        return float4(art.sample(linearSample,(float2(80*(f%12),512+96*(f/12))+uv*float2(79,95)+.5f)/grid).rgb*.706f,0);
+    }
+    if (o.kind == 14) {
+        uint f = min(23u,uint(t*24));
+        return float4(art.sample(linearSample,(float2(80*(f%12),336+80*(f/12))+uv*79+.5f)/grid).rgb*.706f,0);
+    }
+    if (o.kind == 15) {
+        float a = art.sample(linearSample,(float2(64*uint(o.phase),800)+uv*63+.5f)/grid).a;
+        a *= saturate(1-max(0.f,t*30-15)*18/255);
+        return float4(rgb*a,a);
+    }
+    if (o.kind == 16) return float4(art.sample(linearSample,(float2(72*min(13u,uint(t*14)),864)+uv*71+.5f)/grid).rgb*rgb,0);
+    if (o.kind == 17) {
+        uint f = min(15u,uint(t*16));
+        float a = art.sample(linearSample,(float2(640+32*(f%12),224+48*(f/12))+uv*float2(31,47)+.5f)/grid).a;
+        return float4(rgb*a,a);
+    }
+    if (o.kind == 18) return float4(rgb*art.sample(linearSample,(float2(72*min(13u,uint(t*14)),936)+uv*71+.5f)/grid).a*.55f,0);
+    if (o.kind == 20) return art.sample(linearSample,(float2(960,336)+uv*float2(7,127)+.5f)/grid)*.6f;
+    if (o.kind == 21) return float4(art.sample(linearSample,(float2(128+64*min(13u,uint(t*14)),800)+uv*63+.5f)/grid).rgb*.8f,0);
+    if (o.kind == 19) return float4(rgb*step(r2,1.f),step(r2,1.f));
+    uint gun = uint(o.phase);
+    if (o.kind == 4 || o.kind == 6) {
+        uint frame = gun==5 ? 7 : (gun==2 || gun==10 || gun==11) ? 0 :
+                     ((gun==3 || gun==4 || gun==26) ? 4 : 1)+min(2u,uint(t*3));
+        float2 st = float2(128*frame,0)+uv*127+.5;
+        return float4(art.sample(linearSample,st/grid).rgb*fade,0);
+    }
+    if (o.kind == 10) {
+        float2 st = float2(64*min(9u,uint(t*10)),128)+uv*63+.5;
+        float4 blood = art.sample(linearSample,st/grid);
+        return float4(blood.rgb*rgb,blood.a)*fade;
+    }
+    if (o.kind == 11) {
+        uint shell = (gun==5 || gun==24 || gun==25) ? 2 :
+                     (gun==2 || gun==6 || (gun>=10 && gun<=17)) ? 0 : 1;
+        float2 st = float2(shell*128+38,1)+uv*float2(shell==0?42:74,56);
+        return art.sample(linearSample,st/grid)*min(1.f,fade*8);
+    }
+    if (o.kind == 12) {
+        if (gun == 8) return art.sample(linearSample,(float2(832,128)+uv*63+.5f)/grid);
+        float2 st = gun > 5 ? float2(640+96*(gun-6),128)+uv*95+.5 : float2(16*gun,320)+uv*15+.5;
+        return art.sample(linearSample,st/grid);
+    }
+#endif
+    if (o.kind == 7 || o.kind == 8) {
+        float alpha = o.kind == 7 ? saturate(r2*.52f)*o.paint.w : o.paint.w;
+        alpha *= fade*fade;
+        return float4(rgb*alpha,alpha);
+    }
+    if (o.kind == 10) {
+        float a = saturate((1-r2)*2)*fade;
+        return float4(rgb*a,a);
+    }
+    if (o.kind == 0 || o.kind == 9) {
+        float a = saturate(1-r2)*fade*(o.kind == 9 ? .98f : .36f);
+        return float4(rgb*a,a);
+    }
+    // Premultiplied emission with zero coverage adds light without
+    // attenuating earlier particles. Keep the rail winding in world units.
+    if (o.kind >= 1 && o.kind <= 3) {
+        float y = p.y;
+        float halo = 0;
+        if (o.kind == 2) {
+            float ring = y-.65f*sin(o.phase*.125f+t*8);
+            halo = .65f*exp2(-128*ring*ring);
+        } else if (o.kind == 3) {
+            y += .25f*sin(o.phase*.25f+t*16)+.125f*sin(o.phase*.71f-t*32);
+        }
+        return float4((rgb*(halo+exp2(-8*y*y))+float3(.875f)*exp2(-192*y*y))*fade,0);
+    }
+    float r = sqrt(r2);
+    float angle = atan2(p.y,p.x);
+    if (o.kind == 5) {
+        float edge = r+.07f*sin(7*angle+9*t)+.05f*sin(13*angle-6*t);
+        float shell = edge-.67f;
+        float fire = saturate(1-edge)*fade;
+        float sparks = exp2(-256*shell*shell)*fade;
+        return float4((rgb*(fire*2+sparks)+float3(1.5f)*exp2(-12*r2)*fade)*fade,0);
+    }
+    float rays = powr(abs(cos(angle*4+t)),12.0f);
+    float glow = exp2(-8*r2)+rays*saturate(1-r)*.8f;
+    return float4((rgb*glow+float3(1.5f)*exp2(-32*r2))*fade,0);
+}
+"#

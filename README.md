@@ -20,7 +20,8 @@
 - Global push-to-talk, per-person volume and echo cancellation
 - Recording, pokes and spoken announcements
 - Encrypted connections
-- 1.4 MB static Linux server on a single UDP port
+- [Fun](docs/fun.md): Quake III Arena, Counter-Strike 1.6, Enemy Territory and Team Fortress Classic in the channel list, up to 64 players a map, without leaving the call
+- 2.1 MB static Linux server on a single UDP port
 - Native Mac app that uses 35 MB of memory
 
 ## Install
@@ -60,6 +61,8 @@ To invite someone, use the Invite button in the app, or run:
 | `--name NAME` | | Name of a new server |
 | `--address HOST[:PORT]` | detected | Public address used in invite links |
 | `--no-router` | | Don't open the port with NAT-PMP or UPnP |
+
+To host games, also unpack [uplinkd-games.tar.gz](https://github.com/plarza/uplink/releases/latest/download/uplinkd-games.tar.gz) (24 MB) in the `--dir` folder.
 
 If your router doesn't support NAT-PMP or UPnP, forward UDP 9987 to the server.
 
@@ -114,4 +117,5 @@ blood test client server wire
 | `client/` | Mac app |
 | `server/` | Linux server |
 | `wire/` | Network protocol |
+| `games/` | Converters that make the game pack |
 | `art/` | Icon, sound and disk image sources |

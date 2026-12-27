@@ -1,0 +1,10 @@
+namespace uplink
+
+test "game names are spelled in letters the original fonts have" {
+    provide { mac.Sys } {
+        for (name,want) in [("Aiden","Aiden"),("José Ñandú","Jose Nandu"),("Łukasz ß","Lukasz ss"),("Ångström","Angstrom"),("Дмитрий","Dmitrij"),("Ελένη","Elene"),("小明","xiao ming"),("한글","hangeul"),("🎮","Player"),("Zoë🎮","Zoe"),("","Player")] {
+            assert game_spelling(name) == want
+            assert game_spelling(name) == want
+        }
+    }
+}

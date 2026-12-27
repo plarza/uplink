@@ -1,0 +1,60 @@
+namespace gamerender
+
+test "CS HUD shows reserve only for guns, flashes a change and settles" {
+    let b = std.bytes.Bytes.new()
+    let o = CsOverlay {}
+    let p = wire.GamePlayer { health: 100, armor: 100, weapon: 1, ammo: 1, owned: wire.cs_status(120,3.5,-1.25) }
+    assert wire.cs_yaw(p) == -1.25 && wire.cs_pitch(p) == 3.5
+    o.status(mut b,1024.0,p,1000)
+    assert b.len() == 9*32
+    assert o.glow(0,100,1000) > 0.89 && o.glow(0,100,1640) == 0.392 && o.glow(0,100,9000) == 0.392
+    b.clear()
+    p.weapon = 9
+    o.status(mut b,1024.0,p,1000)
+    assert b.len() == 11*32
+    b.clear()
+    p.weapon = 7
+    p.ammo = 30
+    o.status(mut b,1024.0,p,1000)
+    assert b.len() == 16*32
+}
+
+test "CS animated view tracks a single shot once and contracts after landing" {
+    let c = CsView {}
+    let p = wire.GamePlayer { health: 100, weapon: 3, flags: 1, ammo: 30 }
+    c.sample(p,1.0)
+    let rest = c.gap(p)
+    p.flags = 5; p.ammo -= 1
+    c.sample(p,1.125)
+    let fired = c.gap(p)
+    c.sample(p,1.15625)
+    assert c.start == 1.125 && fired > c.gap(p) && fired > rest
+    p.flags = 0
+    assert c.gap(p) == 8.0
+    p.flags = 3
+    c.sample(p,2.0)
+    assert c.gap(p) == rest
+    p.flags = 2049
+    c.sample(p,3.0)
+    assert c.clip == 2
+    p.weapon = 9; p.flags = 1
+    c.sample(p,4.0)
+    assert c.clip == 3
+    p.owned |= wire.CS_PIN
+    c.sample(p,5.0)
+    assert c.clip == 6
+}
+
+test "CS lost flash snapshots still produce one view update for all rounds" {
+    let c = CsView {}
+    let p = wire.GamePlayer { health: 100, weapon: 4, ammo: 16, flags: 1 }
+    c.sample(p,1.0)
+    p.ammo -= 2
+    c.sample(p,1.125)
+    assert c.wide == 10.0 && c.start == 1.125
+    c.sample(p,1.25)
+    assert c.wide < 10.0 && c.start == 1.125
+    p.weapon = 2; p.ammo = 8
+    c.sample(p,1.5)
+    assert c.clip == 3 && c.wide == 0.0
+}

@@ -1,0 +1,44 @@
+namespace wire
+
+priv fn part(frame: u32, index: u64, data: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    snapshot_part(mut b, 0, frame, index, data)
+    assert b.len() <= BODY
+    let p = std.bytes.Bytes.new()
+    p.push_bytes(b.view_range(3, b.len()))
+    p
+}
+
+test "snapshots survive reverse order, duplicate pieces, loss and frame wrap" {
+    let s = Snapshots {}
+    let b = std.bytes.Bytes.new()
+    b.resize(GAME_LIMIT, 0)
+    for i in 0..64u64 { b.set(i * GAME_CHUNK, i.to_u8()) }
+    assert s.take(part(std.u32.MAX, 0, b)).is_none()
+    assert s.take(part(0, 63, b)).is_none()
+    assert s.take(part(0, 63, b)).is_none()
+    assert s.take(part(std.u32.MAX, 1, b)).is_none()
+    for i in 1..63u64 { assert s.take(part(0, 63 - i, b)).is_none() }
+    let .Some((map, data)) = s.take(part(0, 0, b)) else { assert false; return }
+    assert map == 0 && data.len() == GAME_LIMIT
+    for i in 0..64u64 { assert data.byte(i * GAME_CHUNK) == i.to_u8() }
+    assert s.take(part(0, 0, b)).is_none()
+    let .Some((_, next)) = s.take(part(1, 0, "next")) else { assert false; return }
+    assert (next.to_str() ?? "") == "next"
+    assert s.take(part(1, 0, "next")).is_none()
+}
+
+test "game input fits one packet and rejects idle or oversized payloads" {
+    let b = std.bytes.Bytes.new()
+    let payload = std.bytes.Bytes.new()
+    payload.resize(GAME_ROOM, 7)
+    assert game_body(mut b, F_INPUT, 768, payload) && b.len() == BODY
+    let packet = b.clone()
+    packet.consume(3)
+    let .Some((map, data)) = game_packet(move packet) else { assert false; return }
+    assert map == 768 && data.len() == GAME_ROOM && data.byte(0) == 7
+    assert !game_body(mut b, F_INPUT, NO_MAP, payload)
+    payload.push_byte(7)
+    assert !game_body(mut b, F_INPUT, 0, payload)
+    assert game_packet(std.bytes.Bytes.new()).is_none()
+}

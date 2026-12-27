@@ -1,0 +1,305 @@
+namespace uplink
+
+// Weapon definitions distinguish a silenced Covert Ops rifle from the
+// Engineer's version of the same receiver.
+fn et_sample(w: u8, echo: bool) -> str {
+    if echo && (w == 10 || w == 12 || w == 13) { return "" }
+    let stem = match w {
+        2 => "luger/luger", 3 => "mp40/mp40", 4 => "thompson/thompson",
+        6 | wire.ET_MOUNTED => "mg42/mg42", 10 | 15 => "k43/k43", 11 => "fg42/fg42",
+        12 => "sten/sten", 13 | 16 => "garand/m1", 14 => "colt/colt",
+        _ => return "",
+    }
+    if echo { "et/sound/weapons/${stem}_far" } else { "et/sound/weapons/${stem}_reload" }
+}
+
+fn et_shot_sound(w: u8) -> str {
+    match w {
+        wire.ET_MOUNTED => "gun2_6",
+        10 => "et/sound/weapons/k43/k43_fire_silence",
+        13 => "et/sound/weapons/garand/m1_fire_silence",
+        21 | 22 => "et/sound/misc/bag_toss",
+        _ => "gun2_$w",
+    }
+}
+
+/// A promotion, by voice: one to ten.
+fn et_promotion(rank: u8, axis: bool) -> str {
+    let word = match rank { 1 => "pfc", 2 => "cpl", 3 => "sgt", 4 => "lt", 5 => "cpt", 6 => "maj", 7 => "col", 8 => if axis { "genmaj" } else { "genbrig" }, 9 => "genlt", _ => "gen" }
+    if axis { "et/sound/vo/general/axis/hq_promo$word" } else { "et/sound/vo/general/allies/hq_promo$word" }
+}
+
+/// Headquarters answers a call for support.
+fn et_radio(code: u8, axis: bool, n: u32) -> str {
+    let word = match code {
+        wire.ET_SAY_AIR => "airstrike", wire.ET_SAY_AIR_ABORT => "airabort",
+        wire.ET_SAY_GUNS => "artillery", wire.ET_SAY_GUNS_ABORT => "artabort", _ => return "",
+    }
+    let take = if n%2 == 0 { "_a" } else { "_b" }
+    if axis { "et/sound/vo/general/axis/hq_$word${if word.ends_with("abort") { "" } else { take }}" }
+    else { "et/sound/vo/general/allies/hq_$word$take" }
+}
+
+fn et_explosion(w: u8, far: bool, n: u32) -> str {
+    let stem = match w {
+        5 => "rocket/rocket", 8 => "mortar/mortar", 9 | 24 => "grenade/gren",
+        17 => "dynamite/dynamite", 18 => "landmine/mine", 19 => "satchel/satchel",
+        23 | wire.ET_BOMB => "airstrike/airstrike", wire.ET_SHELL => "artillery/artillery", _ => return "",
+    }
+    if far { "et/sound/weapons/${stem}_expl_far" }
+    else if w == 23 || w == wire.ET_BOMB || w == wire.ET_SHELL { "et/sound/weapons/${stem}_expl_${n%3+1}" }
+    else { "et/sound/weapons/${stem}_expl" }
+}
+
+// EV_BULLET. Flesh rings out in full, a wall at half and only within 384 units.
+fn et_contact(a: wire.GameShot, e: EtEar, tick: u32) -> (str,f32) {
+    let (x,y,z) = (a.x-e.x,a.y-e.y,a.z-e.z)
+    let n = (tick.to_u64()+a.id.to_u64())%5+1
+    if a.weapon == 30 { return ("et/sound/weapons/impact/flesh$n",1.0) }
+    if a.weapon == wire.ET_HIT+9 { return ("et/sound/weapons/impact/water$n",1.0) }
+    if !wire.et_solid(a.weapon) || x*x+y*y+z*z > 147456.0 { return ("",0.0) }
+    let surface = match wire.et_material(a.weapon) { 1 | 5 => "metal", 2 => "wood", 8 => "glass", _ => "stone" }
+    ("et/sound/weapons/impact/$surface$n",0.5)
+}
+
+fn et_say(mut orders: Vec<audio.Order>, e: EtEar, name: str, x: f32, y: f32, z: f32, volume: f32) {
+    if name.is_empty() { return }
+    let (left,right) = e.gains(x,y,z,volume,1250.0)
+    if left+right > 0.004 { orders.push(.PlayAt { name: name.clone(), left, right }) }
+}
+
+// "Sound on a stick": a far gun or blast is heard from close by, its way.
+priv fn et_far(mut orders: Vec<audio.Order>, e: EtEar, name: str, x: f32, y: f32, z: f32, stick: f32) {
+    let (dx,dy,dz) = (x-e.x,y-e.y,z-e.z)
+    let k = stick/std.f32.max(1.0,std.f32.sqrt(dx*dx+dy*dy+dz*dz))
+    et_say(mut orders,e,name,e.x+dx*k,e.y+dy*k,e.z+dz*k,1.0)
+}
+
+/// What the renderer heard hit the ground (EtEffects.heard): brass by its
+/// surface at 64 of 255, then grenades and the rest of what is thrown.
+fn et_drop(code: u8) -> (str,f32) {
+    let k = code%8
+    if code < 32 { return ("et/sound/weapons/misc/shell_${match code/8 { 0 => "stone", 1 => "metal", 2 => "wood", _ => "soft" }}${k%3+1}",0.25) }
+    if code < 64 { return ("et/sound/weapons/grenade/bounce_${match code/8 { 4 => "hard", 5 => "metal", 6 => "wood", _ => "soft" }}${k%2+1}",1.0) }
+    (match k { 0 => "et/sound/weapons/satchel/satchel_bounce", 1 => "et/sound/weapons/dynamite/dynamite_bounce", _ => "et/sound/weapons/landmine/mine_bounce" },1.0)
+}
+
+/// The same, with the water of the map they are in.
+fn App.et_heard(mut a: App, i: u64, frame: wire.GameFrame) {
+    let delta = frame.tick.wrapping_sub(a.conns[i].snapshot.tick)
+    let you = a.conns[i].you
+    if delta == 0 || delta > 32 || !a.conns[i].snapshot.players.view_of().any({ p => p.id == you }) { return }
+    let (old,now) = (a.conns[i].snapshot.clone(),frame.clone())
+    wire.et_faces(mut old,you); wire.et_faces(mut now,you)
+    if a.et_air.water is .Some(t) { et_sounds(mut a.sounds,you,old,now,t) } else { game_sounds(mut a.sounds,2,you,a.conns[i].snapshot,frame) }
+}
+
+/// CG_EntityEvent, from two frames in a row. Jumps, pain and death are mute:
+/// the voices the original ships for them are blank.
+fn et_sounds(mut orders: Vec<audio.Order>, you: u16, old: wire.GameFrame, now: wire.GameFrame, water: wire.Terrain) {
+    let .Some(local) = now.players.find_index({ p => p.id == you }) else { return }
+    let ear = now.players[local]
+    let e = et_ear(ear)
+    for p in now.players {
+        let .Some(i) = old.players.find_index({ q => q.id == p.id }) else { continue }
+        let q = old.players[i]
+        if q.health == 0 || p.health == 0 { continue }
+        let (x,y,z) = if p.id == you { (e.x,e.y,e.z) } else { (p.x,p.y,p.z+24.0) }
+        let (dx,dy,dz) = (p.x-ear.x,p.y-ear.y,p.z-ear.z)
+        let d = dx*dx+dy*dy+dz*dz
+        if p.weapon != 0 && ((p.flags&4 != 0 && q.flags&4 == 0) || (p.weapon == q.weapon && p.ammo < q.ammo)) {
+            // The flamethrower is a loop, see EtAir.
+            if p.weapon != 7 && p.weapon != 26 { et_say(mut orders,e,if !wire.et_hushed(p) { et_shot_sound(p.weapon) } else if p.weapon == 2 { "et/sound/weapons/luger/luger_silence" } else { "et/sound/weapons/colt/colt_silence" },x,y,z,1.0) }
+            if wire.et_magazine(p.weapon) {
+                for a in now.shots {
+                    if a.id != p.id || a.weapon < 29 || a.weapon >= wire.ET_STEP { continue }
+                    let (name,volume) = et_contact(a,e,now.tick)
+                    et_say(mut orders,e,name,a.x,a.y,a.z,volume)
+                    break
+                }
+            }
+            if !wire.et_hushed(p) && d > 262144.0 && d < 16777216.0 { et_far(mut orders,e,et_sample(p.weapon,true),p.x,p.y,p.z+24.0,64.0) }
+        }
+        if p.flags&2048 != 0 && q.flags&2048 == 0 { et_say(mut orders,e,et_sample(p.weapon,false),x,y,z,1.0) }
+        if (p.flags&32768 != 0 && q.flags&32768 == 0) || (p.weapon != q.weapon && q.flags&32768 == 0) { et_say(mut orders,e,"et/sound/weapons/misc/change",x,y,z,1.0) }
+        if p.weapon == q.weapon && wire.et_hushed(p) != wire.et_hushed(q) { et_say(mut orders,e,if wire.et_hushed(p) { "et/sound/weapons/misc/silence_on" } else { "et/sound/weapons/misc/silence_off" },x,y,z,1.0) }
+        if p.id == you && p.flags&16 != 0 && q.flags&16 == 0 { et_say(mut orders,e,"et/sound/misc/body_pickup",x,y,z,1.0) }
+        // PM_WaterEvents. Coming up for air and climbing out sound the same.
+        let (was,is) = (water.et_depth(uplink.authoritative(q)),water.et_depth(uplink.authoritative(p)))
+        if was != is {
+            if was == 0 { et_say(mut orders,e,"et/sound/player/water_in",x,y,z,1.0) }
+            if is == 3 { et_say(mut orders,e,"et/sound/player/water_un",x,y,z,1.0) }
+            if is == 0 || was == 3 { et_say(mut orders,e,"et/sound/player/water_out",x,y,z,1.0) }
+        }
+        let tread = et_tread(old,now,p.id)
+        et_say(mut orders,e,tread,x,y,z,1.0)
+        if !tread.is_empty() && tread.ends_with("_jump") && p.health < q.health { et_say(mut orders,e,"et/sound/player/land_hurt",x,y,z,1.0) }
+    }
+    // Packs and guns picked up. The server only says that they are gone.
+    for item in old.items {
+        if now.items.view_of().any({ n => n.kind == item.kind && n.x == item.x && n.y == item.y && n.z == item.z }) { continue }
+        for p in now.players {
+            let (dx,dy,dz) = (p.x-item.x,p.y-item.y,p.z-item.z)
+            if p.health == 0 || dx*dx+dy*dy > 4096.0 || std.f32.abs(dz) > 96.0 { continue }
+            et_say(mut orders,e,match item.kind { 64 | 70 => "et/sound/misc/health_pickup", 69 => "et/sound/misc/am_pkup", _ => "et/sound/misc/w_pkup" },item.x,item.y,item.z,1.0)
+            break
+        }
+    }
+    for m in now.movers {
+        if m.id.to_u64() >= water.movers.len() || water.movers[m.id.to_u64()].kind != 15 || m.rate == 0.0 { continue }
+        let was = 0.0f32
+        for q in old.movers { if q.id == m.id { was = q.rate } }
+        if was != 0.0 { continue }
+        let (x,y,z,_,_) = water.movers[m.id.to_u64()].leaf()
+        et_say(mut orders,e,if m.phase*m.rate > 0.0 || m.phase == 0.0 { "et/sound/movers/doors/door5_open" } else { "et/sound/movers/doors/door5_close" },x,y,z,1.0)
+    }
+    // Gates and hatches on a switch: setting off and coming to rest.
+    for k in 0..water.movers.len() {
+        let w = water.movers[k]
+        if w.kind != 17 && !(w.kind == 19 && w.leads(water.movers) && w.target != 0xffffffff) { continue }
+        let (was,is) = ((w.initial,0.0f32),(w.initial,0.0f32))
+        for m in old.movers { if m.id.to_u64() == k { was = (m.phase,m.rate) } }
+        for m in now.movers { if m.id.to_u64() == k { is = (m.phase,m.rate) } }
+        if (was.1 == 0.0) == (is.1 == 0.0) { continue }
+        let (x,y,z,_,_) = w.leaf()
+        if w.kind == 19 { et_say(mut orders,e,if is.1 != 0.0 { "et/sound/movers/misc/garage_door_start_01" } else { "et/sound/movers/misc/garage_door_end_01" },x,y,z,0.75); continue }
+        if w.flags == 8 { continue }
+        if w.flags == 32 { if is.1 != 0.0 { et_say(mut orders,e,"et/sound/maps/track_move",x,y,z,1.0) }; continue }
+        let name = if is.1 != 0.0 { match w.flags { 1 => if is.1 < 0.0 { "switches/butn2" } else { "switches/switch" }, 2 => "misc/big_gate1", _ => if is.1 > 0.0 { "doors/door5_open" } else { "doors/door5_close" } } }
+            else { match w.flags { 1 => continue, 2 => "misc/big_gate3", _ => if is.0 == 0.0 { "doors/door5_endc" } else { continue } } }
+        et_say(mut orders,e,"et/sound/movers/$name",x,y,z,1.0)
+    }
+    for m in now.movers {
+        if !m.broken || m.id.to_u64() >= water.movers.len() || old.movers.view_of().any({ q => q.id == m.id && q.broken }) { continue }
+        if water.movers[m.id.to_u64()].rubble() is .Some((x,y,z,made)) {
+            et_say(mut orders,e,"et/sound/world/${match made { 0 => "boardbreak", 1 => "glassbreak${(now.tick/4+m.id.to_u32())%3+1}", 2 => "metalbreak", _ => "debris1" }}",x,y,z,1.0)
+        }
+    }
+    for q in old.movers {
+        if q.id.to_u64() >= water.movers.len() || water.movers[q.id.to_u64()].kind != 15 || q.rate == 0.0 { continue }
+        if now.movers.view_of().any({ m => m.id == q.id }) { continue }
+        let (x,y,z,_,_) = water.movers[q.id.to_u64()].leaf()
+        et_say(mut orders,e,"et/sound/movers/doors/door5_endc",x,y,z,1.0)
+    }
+    for a in now.shots {
+        let new = !old.shots.view_of().any({ b => b.weapon == a.weapon && b.id == a.id && b.x == a.x && b.vy == a.vy })
+        if !new { continue }
+        if a.weapon == wire.ET_PLANE { et_say(mut orders,e,"et/sound/weapons/airstrike/airstrike_plane",e.x,e.y,e.z,1.0) }
+        if a.weapon == wire.ET_VOICE {
+            // Everyone hears it as if it were said beside them.
+            let axis = now.players.view_of().any({ p => p.id == a.id && p.skin > 5 })
+            et_say(mut orders,e,gamerender.et_saying(a.x.to_u8(),axis).0,e.x,e.y,e.z,1.0)
+        }
+        if a.weapon == wire.ET_SHELL { et_say(mut orders,e,"et/sound/weapons/artillery/artillery_fly_${now.tick/4%3+1}",a.x,a.y,a.z,1.0) }
+        if a.weapon == 18 && a.vy == wire.ET_ARMED { et_say(mut orders,e,"et/sound/weapons/landmine/mine_on",a.x,a.y,a.z,1.0) }
+        if a.weapon == wire.ET_NOTICE && a.id == you && a.x > wire.ET_SAY_RANK.to_f32() {
+            let code = a.x.to_u8()
+            if code < wire.ET_SAY_SKILL {
+                et_say(mut orders,e,et_promotion(code-wire.ET_SAY_RANK,ear.skin > 5),e.x,e.y,e.z,1.0)
+                et_say(mut orders,e,"et/sound/misc/rank_up",e.x,e.y,e.z,1.0)
+            } else { et_say(mut orders,e,"et/sound/misc/skill_up",e.x,e.y,e.z,1.0) }
+        } else if a.weapon == wire.ET_NOTICE && a.id == you { et_say(mut orders,e,et_radio(a.x.to_u8(),ear.skin > 5,now.tick/4),e.x,e.y,e.z,1.0) }
+    }
+    et_blasts(mut orders,e,old,now,water)
+}
+
+// Shots carry no serial. Match each to its nearest successor by where it
+// should be by now; one with none has gone off, one that turned has bounced.
+priv fn et_blasts(mut orders: Vec<audio.Order>, e: EtEar, old: wire.GameFrame, now: wire.GameFrame, water: wire.Terrain) {
+    if now.shots.len() >= 1024 { return }
+    let dt = now.tick.wrapping_sub(old.tick).to_f32()/128.0
+    let used = Vec.filled(now.shots.len(),false)
+    for s in old.shots {
+        if s.weapon >= 28 { continue }
+        let best = now.shots.len()
+        let limit = 64.0+4.0*dt*dt*(s.vx*s.vx+s.vy*s.vy+s.vz*s.vz)+640000.0*dt*dt*dt*dt
+        for i in 0..now.shots.len() {
+            let n = now.shots[i]
+            if used[i] || n.id != s.id || n.weapon != s.weapon { continue }
+            let (x,y,z) = (n.x-s.x-s.vx*dt,n.y-s.y-s.vy*dt,n.z-s.z-s.vz*dt)
+            let d = x*x+y*y+z*z
+            if d < limit { best = i; limit = d; if d == 0.0 { break } }
+        }
+        if best < now.shots.len() {
+            used[best] = true
+            continue
+        }
+        if !wire.et_burst(s) { continue }
+        let drowned = (s.weapon == 9 || s.weapon == 24 || s.weapon == 18 || s.weapon == 19) && water.et_wet(s.x,s.y,s.z)
+        et_say(mut orders,e,if drowned { "et/sound/weapons/grenade/gren_expl_water" } else { et_explosion(s.weapon,false,now.tick/4) },s.x,s.y,s.z,1.0)
+        let (x,y,z) = (s.x-e.x,s.y-e.y,s.z-e.z)
+        let far = x*x+y*y+z*z
+        if far > 1440000.0 && far < 64000000.0 {
+            et_far(mut orders,e,et_explosion(s.weapon,true,0),s.x,s.y,s.z,match s.weapon { 5 | 23 | 26 | 27 => 800.0, 17 => 400.0, _ => 1200.0 })
+        }
+    }
+}
+
+/// EV_FOOTSTEP and EV_FALL_SHORT, once for the frame that first brings them.
+fn et_tread(old: wire.GameFrame, now: wire.GameFrame, id: u16) -> str {
+    for a in now.shots {
+        if a.id != id || a.weapon < wire.ET_STEP { continue }
+        for b in old.shots { if b.id == id && b.weapon == a.weapon { return "" } }
+        let ground = match a.weapon&15 { 1 => "metal", 2 => "wood", 3 => "grass", 4 => "gravel", 5 => "roof", 6 => "snow", 7 => "carpet", 9 => "water", _ => "stone" }
+        let n = (now.tick/8+id.to_u32())%4+1
+        return if a.weapon >= wire.ET_LAND { "et/sound/player/footsteps/${ground}_jump" } else { "et/sound/player/footsteps/$ground$n" }
+    }
+    ""
+}
+
+test "ET names the ground once for each step and landing" {
+    let a = wire.GameFrame { tick: 32 }
+    let b = wire.GameFrame { tick: 36, shots: [wire.GameShot { id: 1, weapon: wire.ET_STEP+6 }] }
+    assert et_tread(a,b,1) == "et/sound/player/footsteps/snow2"
+    assert et_tread(b,b,1).is_empty() && et_tread(a,b,2).is_empty()
+    b.shots[0].weapon = wire.ET_LAND+1
+    assert et_tread(a,b,1) == "et/sound/player/footsteps/metal_jump"
+}
+
+priv fn et_loudness(orders: Vec<audio.Order>, want: str) -> f32 {
+    for o in orders { if o is .PlayAt { name, left, right } { if name == want { return left+right } } }
+    0.0
+}
+
+test "ET shots, echoes and reloads come from where they are" {
+    let ear = wire.GamePlayer { id: 1, health: 100 }
+    let p = wire.GamePlayer { id: 2, health: 100, weapon: 3, ammo: 30, x: 1024.0 }
+    let old = wire.GameFrame { tick: 4, players: [ear,p] }
+    p.ammo = 29; p.flags = 4
+    let now = wire.GameFrame { tick: 8, players: [ear,p] }
+    let orders: Vec<audio.Order> = []
+    game_sounds(mut orders,2,1,old,now)
+    let shot = et_loudness(orders,"gun2_3")
+    assert orders.len() == 2 && shot > 0.4 && shot < 0.6
+    assert et_loudness(orders,"et/sound/weapons/mp40/mp40_far") > 1.9
+    p.flags = 2048; p.x = 60.0
+    let reload = wire.GameFrame { tick: 12, players: [ear,p] }
+    game_sounds(mut orders,2,1,now,reload)
+    assert orders.len() == 3 && et_loudness(orders,"et/sound/weapons/mp40/mp40_reload") > 1.9
+    assert et_sample(10,true).is_empty() && et_sample(13,true).is_empty()
+}
+
+test "ET hits sound of what was struck, walls only from near" {
+    let e = et_ear(wire.GamePlayer {})
+    let a = wire.GameShot { id: 1, weapon: 30, x: 128.0 }
+    assert et_contact(a,e,4).0 == "et/sound/weapons/impact/flesh1"
+    a.weapon = 29
+    assert et_contact(a,e,4).0 == "et/sound/weapons/impact/stone1" && et_contact(a,e,4).1 == 0.5
+    a.weapon = wire.ET_HIT_CLEAN+2
+    assert et_contact(a,e,4).0 == "et/sound/weapons/impact/wood1"
+    a.x = 512.0
+    assert et_contact(a,e,4).0.is_empty()
+}
+
+test "ET grenades boom when they are gone, and leave the clack to the renderer" {
+    let ear = wire.GamePlayer { id: 1, health: 100 }
+    let g = wire.GameShot { id: 1, weapon: 9, x: 200.0, vz: -300.0 }
+    let a = wire.GameFrame { tick: 4, players: [ear], shots: [g] }
+    g.vz = 105.0; g.z = -4.0
+    let b = wire.GameFrame { tick: 8, players: [ear], shots: [g] }
+    let orders: Vec<audio.Order> = []
+    game_sounds(mut orders,2,1,a,b)
+    assert orders.is_empty() && et_drop(33).0 == "et/sound/weapons/grenade/bounce_hard2" && et_drop(25).0 == "et/sound/weapons/misc/shell_soft2"
+    game_sounds(mut orders,2,1,b,wire.GameFrame { tick: 12, players: [ear] })
+    assert orders.len() == 1 && et_loudness(orders,"et/sound/weapons/grenade/gren_expl") > 0.0
+}

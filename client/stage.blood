@@ -27,6 +27,12 @@ pub enum Ev {
     Net { conn: u32, news: net.News }
     Sound { news: audio.News }
     Video { news: video.News }
+    GameCapture
+    GameMenu { page: u8 }
+    /// A key that opens a line to type in, and its end when the game loses the keys.
+    GameSay { side: bool }
+    GameHush
+    Pack { why: str }
     Update { news: update.News }
 }
 
@@ -93,16 +99,22 @@ priv fn number_of(view: mac.Obj) -> i64 needs { mac.Kit } { match mac.Kit.window
 @c_fn("uplink_mouse")
 pub fn on_mouse(this: mac.Obj, cmd: mac.Obj, e: mac.Obj) {
     provide { mac.Sys, mac.Kit } {
-        let kind = mac.Kit.kind(e)
-        let p = mac.Kit.spot(e)
-        let h = mac.Kit.bounds(this).h
-        let clicks = if kind >= 1 && kind <= 4 { mac.Kit.clicks(e) } else { 0 }
-        let wheel: f64 = if kind == 22 { let d = mac.Kit.wheel(e); if mac.Kit.precise(e) { d } else { d * 24.0 } } else { 0.0 }
-        // The glass is a handle for the window.
-        let y = h - p.y
-        if kind == 1 && (y < 39.0 || p.x < 8.0 || y > h - 9.0) && clicks == 1 { if mac.Kit.window(this) is .Some(w) { mac.Kit.drag(w, e) } }
-        tell(.Mouse { window: number_of(this), kind, x: p.x.to_f32(), y: y.to_f32(), clicks, wheel: -wheel.to_f32(), mods: mods_of(mac.Kit.mods(e)) })
+        // The content tracking area overlaps the game's. Raw motion should
+        // never also wake the UI at the mouse polling rate.
+        if mac.Kit.kind(e) == 5 && game_host.captured() { return }
+        pointer(this, e, true)
     }
+}
+pub fn pointer(this: mac.Obj, e: mac.Obj, draggable: bool) needs { mac.Sys, mac.Kit } {
+    let kind = mac.Kit.kind(e)
+    let p = mac.Kit.spot(e)
+    let h = mac.Kit.bounds(this).h
+    let clicks = if kind >= 1 && kind <= 4 { mac.Kit.clicks(e) } else { 0 }
+    let wheel: f64 = if kind == 22 { let d = mac.Kit.wheel(e); if mac.Kit.precise(e) { d } else { d * 24.0 } } else { 0.0 }
+    // The glass is a handle for the window.
+    let y = h - p.y
+    if draggable && kind == 1 && (y < 39.0 || p.x < 8.0 || y > h - 9.0) && clicks == 1 { if mac.Kit.window(this) is .Some(w) { mac.Kit.drag(w, e) } }
+    tell(.Mouse { window: number_of(this), kind, x: p.x.to_f32(), y: y.to_f32(), clicks, wheel: -wheel.to_f32(), mods: mods_of(mac.Kit.mods(e)) })
 }
 @c_fn("uplink_key")
 pub fn on_key(this: mac.Obj, cmd: mac.Obj, e: mac.Obj) {
@@ -219,7 +231,7 @@ pub fn on_urls(this: mac.Obj, cmd: mac.Obj, app: mac.Obj, urls: mac.Obj) { provi
 @c_fn("uplink_pick")
 pub fn on_pick(this: mac.Obj, cmd: mac.Obj, item: mac.Obj) { provide { mac.Sys, mac.Kit } { tell(.Menu { tag: mac.Kit.tag(item) }) } }
 @c_fn("uplink_ready")
-pub fn on_ready(this: mac.Obj, cmd: mac.Obj, note: mac.Obj) { provide { mac.Sys, mac.Kit } { if global(GHOST) == 0 { mac.Kit.activate(mac.Kit.app(mac.Kit.c_app()), true) } } }
+pub fn on_ready(this: mac.Obj, cmd: mac.Obj, note: mac.Obj) { provide { mac.Sys, mac.Kit } { if global(GHOST) == 0 && global(BACKGROUND) == 0 { mac.Kit.activate(mac.Kit.app(mac.Kit.c_app()), true) } } }
 
 @c_fn("uplink_tap")
 pub fn on_tap(proxy: u64, kind: u32, e: mac.Obj, ctx: u64) -> mac.Obj {
@@ -238,6 +250,8 @@ pub fn on_tap(proxy: u64, kind: u32, e: mac.Obj, ctx: u64) -> mac.Obj {
 }
 
 pub shareable extern service Notes {
+    @c_symbol("uplink_game_pointer") fn game_pointer() -> std.ffi.CFn<fn(u64) -> ()>;
+    @c_symbol("uplink_game_layout") fn game_layout() -> std.ffi.CFn<fn(u64) -> ()>;
     @objc("object") fn object(n: mac.Obj) -> mac.Obj;
     fn wait_raw(s: u64, until: u64) -> i64 = "dispatch_semaphore_wait";
     @c_symbol("uplink_mouse") fn f_mouse() -> std.ffi.CFn<fn(mac.Obj, mac.Obj, mac.Obj) -> ()>;
@@ -388,6 +402,7 @@ pub fn make_window(title: str, w: f32, h: f32, least: (f32, f32), size: bool) ->
     (win, layer)
 }
 
+priv const BACKGROUND: std.ffi.CStr = c"uplink background launch"
 priv const GHOST: std.ffi.CStr = c"uplink ghost"
 priv fn poke(kind: str, x: f64, y: f64, code: u16, text: str, mods: u64) needs { mac.Sys, mac.Kit, Front, std.sys.Stdio } {
     let id = global(c"uplink first window")
@@ -426,7 +441,10 @@ priv fn act_on(move j: Do) needs { mac.Sys, mac.Kit, mac.Low, Notes, Front, vide
             let s = global(FRAME)
             if s != 0 { let _ = Notes.wait_raw(s, mac.Low.soon(0, 500000000)) }
             if key == 0 { mac.Sys.keep(mac.Sys.c_object(), c"uplink first window", win.id(), 0) }
-            if global(GHOST) == 0 { mac.Kit.front(win, .None) }
+            if global(GHOST) == 0 {
+                if key == 0 && global(BACKGROUND) != 0 { mac.Kit.show(win, .None) }
+                else { mac.Kit.front(win, .None) }
+            }
         }
         .Close { window } => { mac.Kit.close(window); mac.Sys.release(window) }
         .Front { window } => { mac.Kit.front(window, .None); mac.Kit.activate(app, true) }
@@ -512,12 +530,13 @@ priv fn menu_bar(app: mac.Obj, rows: Vec<Row>) needs { mac.Sys, mac.Kit } {
 }
 
 /// Gives the main thread to macOS until the app quits. `app` runs on a thread of its own.
-pub fn run(events: std.sync.Channel<Ev>, jobs: std.sync.Channel<Do>, frame: mac.Obj, hidden: bool, ghost: bool) needs { mac.Sys, mac.Kit, mac.Low, Notes } {
+pub fn run(events: std.sync.Channel<Ev>, jobs: std.sync.Channel<Do>, frame: mac.Obj, hidden: bool, ghost: bool, background: bool) needs { mac.Sys, mac.Kit, mac.Low, Notes } {
     match std.hot.try_box_new_shared<Post>(Post { sink: events.sink() }) { .Ok(id) => mac.Sys.keep(mac.Sys.c_object(), EVENTS, id, 0), .Err(p) => { let Post { sink } = move p; std.sync.Sink.release(move sink) } }
     std.sync.Channel.with_receiver<Do, ()>(jobs, { r => match std.hot.try_box_new_shared<Inbox>(Inbox { list: r.share() }) { .Ok(id) => mac.Sys.keep(mac.Sys.c_object(), JOBS, id, 0), .Err(p) => { let Inbox { list } = move p; std.sync.Receiver.release(move list) } } })
     mac.Sys.keep(mac.Sys.c_object(), FRAME, frame.id(), 0)
     mac.Sys.keep(mac.Sys.c_object(), ANSWER, mac.Low.semaphore(0).id(), 0)
     if hidden { return }
+    if background { mac.Sys.keep(mac.Sys.c_object(), BACKGROUND, 1, 0) }
     if ghost { mac.Sys.keep(mac.Sys.c_object(), GHOST, 1, 0) }
     classes()
     let app = mac.Kit.app(mac.Kit.c_app())

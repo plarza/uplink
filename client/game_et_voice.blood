@@ -1,0 +1,83 @@
+/// The quick message menu: what can be said to everyone with two keys, V and a letter.
+namespace gamerender
+
+// scripts/wm_allies_chat.voice, then wm_axis_chat.voice: the clip and the words
+// of each way to say thirteen things.
+priv const ET_SAYINGS: [str;26] = [
+    "41a:Affirmative!|41b:Yes!|41c:Yes!",
+    "42a:No!|42b:No!|42c:Negative!|42d:Negative!",
+    "12a:The enemy is weakened.|12b:The enemy is weakened.",
+    "54a:Hi!|54b:Hi!|54c:Hi!|54d:Hello!|54e:Hello!",
+    "55a:Bye.|55b:Bye.|55c:Bye.|55d:Good bye.|55e:Good bye.",
+    "56a:Great shot!|56b:Great shot!",
+    "57a:Hahaa!|57b:Alright!|57c:Yes!|57d:Yes!|57e:'Atta way, baby!|57f:You got it, man!|57g:Yeehaa!|57h:Yoohoo!|57i:Yeah!|57j:Yeah!|57k:Yeah!|57l:Woo!",
+    "43a:Thanks!|43b:Thanks!|43c:Thank you!|43d:Thank you!",
+    "44a:You're welcome.|44b:You're welcome.|44c:No problem.|44d:No problem.",
+    "46a:Oops!|46b:Oops!|46c:Oops!",
+    "45a:Sorry!|45b:Sorry!|45c:Sorry!",
+    "26a:Hold your fire!|26b:Hold your fire!",
+    "586a:Good game!|586b:Good game!|586c:Good game!",
+    "41a:Ja!|41b:Jawohl!|41c:Affirmative!!",
+    "42a:Negative!|42b:Nein!|42c:Nein!",
+    "12a:The enemy is weakened.|12b:The enemy is weakened.",
+    "54a:Hallo!|54b:Hallo!|54c:Hallo!",
+    "55a:Auf wiedersehen.|55b:Auf wiedersehen.|55c:Auf wiedersehen.",
+    "56a:Great shot!|56b:Great shot!",
+    "57a:Oh yes!|57b:Wunderbar!|57c:Excellent!|57d:Excellent!|57e:Jahaa!|57f:Sehr gut!|57g:Sehr gut!|57h:Wunderbar!",
+    "43a:Danke!|43b:Danke!|43c:Danke sehr!",
+    "44a:You're welcome.|44b:Bitte sehr.|44c:Kein problem.",
+    "46a:Oops!|46b:Oops!",
+    "45a:Sorry!|45b:Sorry!",
+    "26a:Hold your fire!|26b:Hold your fire!",
+    "586a:Good game!|586b:Good game!"]
+
+// ui/wm_quickmessage.menu, its Global page and the one behind it. The rest of
+// that menu speaks to a team, and here there is none.
+priv const ET_GLOBAL: [str;8] = ["Y. Yes","N. No","W. Enemy Weak","H. Hi","B. Bye","S. Great Shot","C. Cheer","G. More Globals"]
+priv const ET_GLOBAL2: [str;6] = ["T. Thanks","W. Welcome","O. Oops","S. Sorry","H. Hold Fire!","G. Good Game"]
+
+/// Clip and words for what somebody said: one of thirteen, in one of its ways.
+pub fn et_saying(code: u8, axis: bool) -> (str,str) {
+    let k = (code%16).to_u64()+(if axis { 13 } else { 0 })
+    if code%16 >= 13 { return ("","") }
+    let ways: Vec<str> = []
+    for w in ET_SAYINGS[k].split("|") { ways.push(w.clone()) }
+    let way = ways[(code/16).to_u64()%ways.len()]
+    let at = way.find(":") ?? 0
+    ("et/sound/chat/${if axis { "axis" } else { "allies" }}/${way[0..at]}",way[at+1..way.len()].clone())
+}
+
+/// What a key does on a page: 0 nothing, 1 to 13 says something, 14 turns the page.
+pub fn et_pick(page: u8, code: u16) -> u8 {
+    if page == 1 { match code { 16 => 1, 45 => 2, 13 => 3, 4 => 4, 11 => 5, 1 => 6, 8 => 7, 5 => 14, _ => 0 } }
+    else { match code { 17 => 8, 13 => 9, 31 => 10, 1 => 11, 4 => 12, 5 => 13, _ => 0 } }
+}
+
+/// The panel is drawn first, over the other sheet, then its lines.
+fn et_talk_panel(mut b: std.bytes.Bytes, height: f32) {
+    let top = 130.0-height
+    for (x,y,w,h) in [(11.0f32,0.0f32,202.0f32,1.0f32),(11.0,133.0,202.0,1.0),(11.0,1.0,1.0,132.0),(212.0,1.0,1.0,132.0)] { sprite(mut b,63,x,top+y,w,h,0x808080,1.0,0.5) }
+    sprite(mut b,63,12.0,top+1.0,200.0,132.0,0x1c1a16,1.0,0.75)
+    sprite(mut b,63,12.0,top+1.0,200.0,12.0,0x20342c,1.0,1.0)
+}
+
+fn et_talk_lines(t: EtText, mut b: std.bytes.Bytes, page: u8, height: f32) {
+    let _ = t.write(mut b,"MESSAGE",15.0,140.5-height,0.19,1.0,0x999999)
+    let line: f32 = 153.5-height
+    let list: Vec<str> = []
+    if page == 1 { for w in ET_GLOBAL { list.push(w.clone()) } } else { for w in ET_GLOBAL2 { list.push(w.clone()) } }
+    for w in list {
+        let _ = t.write(mut b,w[0..2],17.6,line+0.6,0.2,1.0,0)
+        let _ = t.write(mut b,w[0..2],17.0,line,0.2,1.0,0x999999)
+        let _ = t.write(mut b,w[3..w.len()],34.6,line+0.6,0.2,1.0,0)
+        let _ = t.write(mut b,w[3..w.len()],34.0,line,0.2,1.0,0x999999)
+        line += 12.0
+    }
+}
+
+test "ET says thirteen things in the words of each side" {
+    assert et_saying(3,false) == ("et/sound/chat/allies/54a","Hi!") && et_saying(3+16,true) == ("et/sound/chat/axis/54b","Hallo!")
+    assert et_saying(12,true).1 == "Good game!" && et_saying(6+16*11,false) == ("et/sound/chat/allies/57l","Woo!")
+    for k in 0u8..13 { assert !et_saying(k,false).1.is_empty() && !et_saying(k+48,true).0.is_empty() }
+    assert et_pick(1,4) == 4 && et_pick(1,5) == 14 && et_pick(2,5) == 13 && et_pick(2,16) == 0
+}

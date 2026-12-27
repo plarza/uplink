@@ -1,0 +1,60 @@
+namespace uplink
+
+// Long ambient loops travel as Opus. The menu and room code reads plain WAV,
+// so each one is written out once, when the pack is installed.
+fn expand_sounds(games: str) needs { std.sys.Fs, voice.Opus } {
+    if std.sys.Fs.exists("$games/menu/plain") ?? false { return }
+    for g in 0..4u64 {
+        let dir = "$games/menu/$g"
+        let entries = std.sys.Fs.list(dir) catch { _ => continue }
+        for e in entries {
+            if !e.name.ends_with(".wav") { continue }
+            let path = "$dir/${e.name}"
+            let file = std.sys.Fs.read(path) catch { _ => continue }
+            let .Some(wav) = expanded_sound(file) else { continue }
+            let _ = try {
+                std.sys.Fs.write("$path.new",wav)?
+                std.sys.Fs.rename("$path.new",path)?
+            }
+        }
+    }
+    let _ = try std.sys.Fs.write("$games/menu/plain",[])
+}
+
+// UTS1, rate, frames, sample bytes, other chunks with their length, one bank record.
+fn expanded_sound(file: [u8]) -> Option<Vec<u8>> needs { voice.Opus } {
+    if file.len() < 32 || std.bytes.load_u32_le(file,0) != 0x31535455 { return .None }
+    let rate = std.bytes.load_u32_le(file,4).to_u64()
+    let frames = std.bytes.load_u32_le(file,8).to_u64()
+    let step = std.bytes.load_u16_le(file,12).to_u64()
+    let extra = std.bytes.load_u32_le(file,14).to_u64()
+    if rate < 8000 || rate > 48000 || frames == 0 || frames > 16777216 || (step != 1 && step != 2) || extra > file.len()-18 { return .None }
+    let .Some(pcm) = voice.sound(file[18+extra..],"a") else { return .None }
+    let have = pcm.frames()
+    let size = frames*step
+    let out = std.bytes.Bytes.with_capacity(46+size+extra)
+    out.push_str("RIFF")
+    out.push_u32_le((36+size+size%2+extra).to_u32())
+    out.push_str("WAVEfmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(1)
+    out.push_u16_le(1)
+    out.push_u32_le(rate.to_u32())
+    out.push_u32_le((rate*step).to_u32())
+    out.push_u16_le(step.to_u16())
+    out.push_u16_le((step*8).to_u16())
+    out.push_str("data")
+    out.push_u32_le(size.to_u32())
+    for i in 0..frames {
+        let at = i*48000
+        let k = std.num.min(at/rate,have-1)
+        let next = std.num.min(k+1,have-1)
+        let t = (at%rate).to_f32()/rate.to_f32()
+        let v = std.f32.clamp(pcm.at(k).0+(pcm.at(next).0-pcm.at(k).0)*t,-1.0,1.0)
+        if step == 2 { out.push_u16_le((v*32767.0).to_i32().to_u16()) }
+        else { out.push_byte((v*127.0+128.5).to_i32().to_u8()) }
+    }
+    if size%2 == 1 { out.push_byte(0) }
+    out.push_bytes(file[18..18+extra])
+    .Some(std.bytes.Bytes.into_vec(move out))
+}

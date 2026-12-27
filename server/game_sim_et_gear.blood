@@ -1,0 +1,292 @@
+namespace uplinkd
+
+struct EtState {
+    impact: wire.GameShot = wire.GameShot {}, impact_until: u64 = 0
+    stride: f32 = 0.0, tread: u8 = 0, tread_until: u64 = 0
+    // When the last breath runs out, and what the next lungful of water costs.
+    air: u64 = 0, choke: u16 = 2
+    recovery: u16 = 0
+    // The gun being fetched, and when the one in hand is out of the way.
+    next: u8 = 0, lower: u64 = 0
+    reserve: [u16; 32] = [0; 32]
+    hit: u64 = 0, head: u64 = 0, kill: u64 = 0
+    primary: u8 = 0, wish: u8 = 0, born: u64 = 0, fired: bool = false
+    // aimSpreadScale, 0 to 255, and the last view it was measured from.
+    aim: f32 = 0.0, yaw: f32 = 0.0, pitch: f32 = 0.0, swing: f32 = 0.0, turned: u64 = 0
+    bareheaded: bool = false
+    // Hot: the trigger has not been let go since the last round. The second grip,
+    // when it changes hands, whether a scope is at the eye, and a reload asked for there.
+    hot: bool = false, freed: bool = false, alt: bool = false, swap: u64 = 0, glass: bool = false, refill: bool = false, level: f32 = 0.0
+    // PW_INVULNERABLE: nothing touches a new arrival for three seconds.
+    shield: u64 = 0
+    // Fire: every other round is a tongue, the last frame it hurt, and the last slow burn.
+    spout: bool = false, seared: u64 = 0, scorch: u64 = 0
+    // The gun on the map in hand, and what is slung meanwhile.
+    mount: u64 = 0, stowed: u8 = 0
+    // Who did it and with what: a weapon, 64 more through its scope, 100 water,
+    // 101 a fall, 102 the map itself.
+    killer: u16 = 0, cause: u8 = 0
+    // A line for the middle of this one's screen, and when the pliers turn again.
+    notice: u8 = 0, notice_until: u64 = 0, plied: u64 = 0
+    // Whose uniform a covert ops wears, and when his silencer comes off.
+    disguise: u8 = 0, unscrew: u64 = 0
+    // What this one says to everyone, and how much of it lately, in ticks.
+    voice: u8 = 0, voice_until: u64 = 0, chatter: u64 = 0
+    // The seven levels, and the line about the latest of them.
+    skill: [u8;7] = [0;7], rise: u8 = 0, rise_until: u64 = 0
+    // Which statistics this one asked for, and until when they are sent.
+    sheet: u8 = 0, sheet_until: u64 = 0
+    // When a gun was last taken from the ground, and the one laid down for it.
+    found: u64 = 0, left: u8 = 0, left_rounds: u16 = 0, left_loose: u16 = 0
+}
+
+priv fn et_frags(role: u8) -> u16 {
+    match role { 2 | 4 => 1, 5 => 2, _ => 4 }
+}
+
+// maxammo of ammoTableMP: what an ammo pack can fill the reserve up to.
+priv fn et_capacity(w: u8) -> u16 {
+    match w { 2 | 14 | 13 | 16 => 24, 3 | 4 => 90, 6 => 450, 10 | 15 => 30, 11 => 60, 12 => 96, _ => 0 }
+}
+
+// SetWolfSpawnWeapons: the reserve each class starts with.
+priv fn et_ration(role: u8, w: u8) -> u16 {
+    match w {
+        2 | 14 => 24, 3 | 4 => match role { 1 => 60, 2 => 0, _ => 30 },
+        10 | 15 => 20, 13 | 16 => 16, 11 => 40, 12 => 64, _ => 0,
+    }
+}
+
+fn Fighter.et_spawn(mut f: Fighter) {
+    let axis = f.p.skin > 5
+    let main = if wire.et_carries(f.p.role,axis,f.et.wish) { f.et.wish } else { wire.et_primaries(f.p.role,axis)[0] }
+    let side: u8 = if axis { 2 } else { 14 }
+    match f.p.role {
+        2 => { f.equip(2,[main,1,side,9,20,21]); f.p.health = 110 },
+        3 => if main == 15 || main == 16 { f.equip(2,[main,1,side,9,17,18,26,24]) } else { f.equip(2,[main,1,side,9,17,18,26]) },
+        4 => f.equip(2,[main,1,side,9,22,23]),
+        5 => { f.equip(2,[main,1,side,9,19,28]); f.modes |= (1u64 << 2)|(1u64 << 14) },
+        _ => f.equip(2,[main,1,side,9]),
+    }
+    f.et.primary = main; f.et.next = 0; f.et.air = 0
+    f.p.health += f.et_hardy()
+    f.rounds[9] = et_frags(f.p.role)+f.et_extra(9)
+    if f.p.role == 2 { f.rounds[20] += f.et_extra(20) }
+    for w in [main,side] { f.et.reserve[w.to_u64()] = et_ration(f.p.role,w)+f.et_extra(w) }
+    // Heavy Weapons 4: a machine pistol beside the heavy gun.
+    if f.p.role == 1 && f.et.skill[ET_HEAVY] >= 4 && main != 3 && main != 4 {
+        let more: u8 = if axis { 3 } else { 4 }
+        f.p.owned |= 1u64 << more.to_u64()
+        f.rounds[more.to_u64()] = gun(2,more).clip; f.et.reserve[more.to_u64()] = 30+f.et_extra(more)
+    }
+}
+
+/// G_Voice: four in a breath, then one every eight and a half seconds.
+fn Fighter.et_speak(mut f: Fighter, what: u8, now: u64) {
+    if f.et.voice_until > now && f.et.voice%16 == what { return }
+    let owed = if f.et.chatter > now { f.et.chatter-now } else { 0 }
+    if owed >= 3840 { return }
+    f.et.chatter = now+owed+1088
+    f.et.voice = what+16*(et_random(f.p.id,now,7)*12.0).to_u8()
+    f.et.voice_until = now+32
+}
+
+// The limbo menu asks for a main gun by number. It is remembered for every
+// later spawn, and handed over at once to someone who has yet to fire.
+fn Fighter.et_choose(mut f: Fighter, now: u64) {
+    if f.requested >= wire.ET_ASK && f.requested < wire.ET_ASK+13 {
+        f.et_speak(f.requested-wire.ET_ASK,now)
+        f.requested = 0
+    }
+    if f.requested == wire.ET_ASK_TALLY || f.requested == wire.ET_ASK_BEST {
+        if f.et.sheet != f.requested || f.et.sheet_until+128 <= now { f.et.sheet = f.requested; f.et.sheet_until = now+16 }
+        f.requested = 0
+    }
+    let w = f.requested
+    if w == 0 || w >= 32 || f.p.owned&(1u64<<w.to_u64()) != 0 { return }
+    f.requested = 0
+    if !((w >= 3 && w <= 8) || (w >= 10 && w <= 16 && w != 14)) { return }
+    f.et.wish = w
+    if f.et.fired || now > f.et.born+512 || !wire.et_carries(f.p.role,f.p.skin > 5,w) { return }
+    f.p.owned = 0
+    f.rounds = [0;32]; f.et.reserve = [0;32]
+    let health = f.p.health
+    f.et_spawn()
+    f.p.health = health
+}
+
+fn Fighter.et_load(mut f: Fighter, spec: Gun) {
+    let j = f.p.weapon.to_u64()
+    let count = std.num.min(spec.clip-f.rounds[j],f.et.reserve[j])
+    f.rounds[j] += count
+    f.et.reserve[j] -= count
+}
+
+// BG_AddMagicAmmo with one clip: a cabinet pulse or a field pack. Packs cannot
+// replenish themselves or anything that runs on the class bar.
+fn Fighter.et_supply(mut f: Fighter, apply: bool) -> bool {
+    let needed = false
+    for j in 2..25u64 {
+        if f.p.owned & (1u64 << j) == 0 { continue }
+        let w = j.to_u8()
+        let clip = gun(2,w).clip
+        // What it carries loose, a round at a time, or spare clips.
+        let loose: u16 = match w { 9 => if f.p.role == 3 { 8 } else { et_frags(f.p.role)+f.et_extra(9) }, 5 => 4, 24 => 4+f.et_extra(24), 8 => 15, 20 => 10+f.et_extra(20), 7 => clip, _ => 0 }
+        if loose == 0 && !wire.et_magazine(w) { continue }
+        if if loose != 0 { f.rounds[j] >= loose } else { f.et.reserve[j] >= et_capacity(w)+f.et_extra(w) } { continue }
+        needed = true
+        if !apply { break }
+        if loose != 0 { f.rounds[j] = std.num.min(loose,f.rounds[j]+if w == 7 { clip } else { 1 }) }
+        else { f.et.reserve[j] = std.num.min(et_capacity(w)+f.et_extra(w),f.et.reserve[j]+clip) }
+    }
+    needed
+}
+
+/// "Quick fire mode": pistols and single-shot rifles let go of and pressed
+/// again answer up to 150 ms before their time, whatever it is they are at:
+/// the last round, a change of grip or of weapon, or a reload.
+fn Fighter.et_quicken(mut f: Fighter, now: u64, buttons: u16) {
+    let w = f.p.weapon
+    if !(w == 2 || w == 10 || (w >= 13 && w <= 16)) || (now >= f.ready && f.reload == 0 && f.et.next == 0) { return }
+    if buttons&64 == 0 { f.et.freed = true; return }
+    if !f.et.freed { return }
+    if f.reload != 0 { if f.reload > now && f.reload-now <= 19 { f.reload = now } }
+    else if f.et.next != 0 { if f.et.lower > now && f.et.lower-now <= 19 { f.et.lower = now } }
+    else if f.et.swap > now { if f.et.swap-now <= 19 { f.ready -= f.et.swap-now; f.et.swap = now } }
+    else if f.ready-now <= 19 { f.ready = now }
+}
+
+/// The right button's other grip: a scope, a bipod, a mortar on its plate. Both
+/// hands are busy while it changes, and a scope is at the eye from half way.
+fn Fighter.et_switch(mut f: Fighter, now: u64) {
+    let w = f.p.weapon
+    let zoom = wire.et_zoom(w) > 1.0
+    if (!zoom && w != 6 && w != 8) || f.et.next != 0 { f.et.alt = false; f.et.glass = false; f.et.refill = false; return }
+    let want = f.cmd.buttons&128 != 0 && (w != 6 || f.b.et_prone)
+    if f.et.alt && f.pressed&256 != 0 && zoom { f.et.refill = true }
+    if want != f.et.alt && now >= f.ready && f.reload == 0 && f.timing.windup == 0 {
+        f.et.alt = want; f.et.hot = false; f.et.level = f.cmd.pitch
+        let (half,full): (u64,u64) = match w { 11 => (8,15), 6 => (0,if want { 161 } else { 221 }), 8 => (0,if want { 215 } else { 129 }), _ => (33,66) }
+        f.et.swap = now+half; f.ready = now+full
+    }
+    f.et.glass = zoom && (if now < f.et.swap { !f.et.alt } else { f.et.alt })
+}
+
+fn Sim.et_hit(mut s: Sim, target: u64, owner: u64, lethal: bool) {
+    if s.people[target].score == owner { return }
+    for f in mut s.people {
+        if f.score != owner { continue }
+        f.et.hit = s.now+16
+        if lethal { f.et.kill = s.now+32 }
+        break
+    }
+}
+
+fn Fighter.et_feedback(f: Fighter, now: u64) -> u16 {
+    if f.et.kill > now { 1024 } else if f.et.head > now { 512 }
+    else if f.et.hit > now { 256 } else { 0 }
+}
+
+// Others see a scope at the eye or a planted gun as its own pose.
+fn Fighter.et_posture(f: Fighter) -> u16 {
+    if f.et_scoped() || (f.b.ground && wire.et_braced(f.p.weapon,f.cmd.buttons)) { 4096 } else { 0 }
+}
+
+fn Fighter.et_scoped(f: Fighter) -> bool { wire.et_zoom(f.p.weapon) > 1.0 && f.et.glass }
+fn Fighter.et_low(f: Fighter) -> bool { f.b.duck || f.b.et_prone }
+// A number from 0 to 1 that nobody can steer.
+priv fn et_random(id: u16, now: u64, salt: u64) -> f32 {
+    let n = ((now%65536)*65536+id.to_u64()*64+salt)%4294967296
+    for _ in 0..3u64 { n = (n*1664525+1013904223)%4294967296; n = n ^ (n>>15) }
+    n.to_f32()/4294967296.0
+}
+
+// Measure the turn since the last input, then settle.
+fn Fighter.et_steady(mut f: Fighter, now: u64) {
+    let turn = std.f32.abs(f.cmd.yaw-f.et.yaw)
+    while turn > 180.0 { turn = std.f32.abs(turn-360.0) }
+    turn += std.f32.abs(f.cmd.pitch-f.et.pitch)
+    if turn > 0.0 {
+        f.et.swing = turn*128.0/std.num.clamp(now-f.et.turned,1,16).to_f32()
+        f.et.yaw = f.cmd.yaw; f.et.pitch = f.cmd.pitch; f.et.turned = now
+    } else if now-f.et.turned > 8 { f.et.swing = 0.0 }
+    let rate = if f.et_scoped() { std.f32.abs(f.b.vx)+std.f32.abs(f.b.vy) } else { f.et.swing }
+    f.et.aim = wire.et_settle(f.et.aim,f.p.weapon,f.et_scoped(),f.et_low(),rate,0.0078125,f.et.skill[ET_COVERT] >= 3)
+}
+
+fn Fighter.et_recoil(mut f: Fighter, now: u64) {
+    let w = f.p.weapon
+    let more = if w == 3 || w == 4 || w == 12 { (et_random(f.p.id,now,3)*10.0).to_u64().to_f32()*3.0 } else { 0.0 }
+    f.et.aim = wire.et_jolt(f.et.aim,w,f.et_scoped(),more,f.et.skill[ET_COVERT] >= 3 && f.p.role == 5)
+}
+
+/// FireWeapon and Bullet_Endpos. Spread is a square, even across its width.
+fn Fighter.et_pattern(f: Fighter, spec: Gun, now: u64) -> (f32,f32) {
+    let w = f.p.weapon
+    if f.et_scoped() {
+        // A round through a scope goes where the scope points, sway and all.
+        let (side,up) = wire.et_sway(now.to_f64()/128.0,w,f.et.aim)
+        return (side*0.0174533,up*0.0174533)
+    }
+    if spec.spread == 0.0 || spec.speed > 0.0 { return (0.0,0.0) }
+    let scale = std.f32.min(1.0,f.et.aim/255.0+0.15)
+    if !f.b.ground { scale = 2.0 }
+    let u = et_random(f.p.id,now,1)*2.0-1.0
+    let v = et_random(f.p.id,now,2)*2.0-1.0
+    if w == 7 { scale = 0.25 }
+    if w == 10 || w == 13 || w == 15 || w == 16 { scale = 1.0 }
+    if w == 6 { scale *= if wire.et_braced(6,f.cmd.buttons) && f.b.ground { 0.05 } else if f.et_low() { 0.6 } else { 1.0 } }
+    if f.et.skill[ET_LIGHT] >= 4 && (w == 2 || w == 14 || w == 3 || w == 4 || w == 12) { scale *= 0.65 }
+    (u*spec.spread*scale,v*spec.spread*scale)
+}
+
+// Bullet_Fire_Extended, then the head shot rules of G_Damage.
+fn Sim.et_wound(mut s: Sim, from: u64, hit: u64, damage: u16, distance: f32, head: bool) -> u16 {
+    let w = s.people[from].p.weapon
+    let scoped = s.people[from].et_scoped()
+    let fades = !scoped && (w == 2 || w == 3 || w == 4 || w == 11 || w == 12 || w == 14)
+    let take = damage.to_f32()
+    let far = fades && distance > 1500.0
+    if far { take *= std.f32.max(0.5,1.0-0.5*(distance*distance-2250000.0)/4000000.0) }
+    // IsHeadShotWeapon: neither MG42 is on the list.
+    if head && w != 1 && w != 6 && w != 7 && w != 20 && w != wire.ET_MOUNTED {
+        take = std.f32.max(50.0,take.to_u16().to_f32()*2.0)
+        if far { take = std.f32.floor(take*std.f32.max(0.2,1.0-0.8*(distance-1500.0)/1000.0)) }
+        // The first one takes the helmet with it, unless it came through a rifle scope.
+        if !s.people[hit].et.bareheaded && !(scoped && w != 11) { take *= 0.8 }
+        s.people[hit].et.bareheaded = true
+        s.people[from].et.head = s.now+16
+        s.et_headed(from,w)
+    }
+    take.to_u16()
+}
+
+/// CG_WeaponHasAmmo: what has neither rounds nor magazines cannot be chosen, so
+/// the player is told only of the others and of what they hold.
+fn Fighter.et_dry(f: Fighter) -> u64 {
+    let out: u64 = 0
+    for w in [2u64,3,4,5,6,7,8,9,10,11,12,13,14,15,16,20,24] {
+        if w != f.p.weapon.to_u64() && f.p.owned&(1u64<<w) != 0 && f.rounds[w] == 0 && f.et.reserve[w] == 0 { out |= 1u64<<w }
+    }
+    out
+}
+
+// Return to the player's last long gun after the last frag. A dry primary
+// falls back to a loaded sidearm. Never cycle to a different heavy weapon.
+fn Fighter.et_fallback(mut f: Fighter) {
+    if f.requested != 0 || f.et.next != 0 || f.et_committed() { return }
+    let w = f.p.weapon
+    if w == 1 || f.rounds[w.to_u64()] != 0 || f.et.reserve[w.to_u64()] != 0 { return }
+    if w != 9 && w != 24 && !wire.et_magazine(w) && w != 7 && w != 5 && w != 8 { return }
+    let primary = if w == 24 {
+        if f.modes&(1u64<<16) != 0 { 16u8 } else { 15u8 }
+    } else if w == 9 { f.et.primary } else { 0u8 }
+    let bank: [u8; 4] = [primary,2,14,1]
+    for k in bank {
+        let j = k.to_u64()
+        if k == 0 || k == w || f.p.owned&(1u64<<j) == 0 { continue }
+        if k != 1 && f.rounds[j] == 0 && f.et.reserve[j] == 0 { continue }
+        f.requested = k
+        break
+    }
+}

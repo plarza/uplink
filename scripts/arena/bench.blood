@@ -1,0 +1,114 @@
+namespace uplinkd
+
+// POSIX clock() reports process CPU in millionths of a second on macOS and Linux.
+shareable extern service ArenaClock {
+    fn micros() -> i64 = "clock";
+}
+
+// A controlled duel catches broken combat even on maps with distant spawns.
+// Use each game's starting weapon, including the Scout's projectile.
+priv fn duel_check(game: u8) -> bool fails { wire.Bad } {
+    // A floor: who falls aims badly.
+    let slab = std.bytes.Bytes.new()
+    slab.push_u32_le(6)
+    for v in [1.0f32,0.0,0.0,4096.0,-1.0,0.0,0.0,4096.0,0.0,1.0,0.0,4096.0,0.0,-1.0,0.0,4096.0,0.0,0.0,1.0,0.0,0.0,0.0,-1.0,64.0] { slab.push_u32_le(v.to_bits()) }
+    let s = Sim { game, terrain: wire.Terrain.new(slab.view_of())? }
+    s.spawns.push(wire.Body { x: 0.0, y: 0.0, z: 0.03125, ground: true }); s.angles.push(0.0)
+    s.spawns.push(wire.Body { x: 64.0, y: 0.0, z: 0.03125, ground: true }); s.angles.push(0.0)
+    s.join(1); s.join(2)
+    s.people[1].p.health = 1; s.people[1].p.armor = 0
+    // Some guns take a moment from the press to the shot, and a soldier is safe at first.
+    let n = 0u32
+    while s.people[1].p.health > 0 && n < 512 { n += 1; s.input(1,wire.pack(wire.GameInput { seq: n, buttons: 64 })); s.tick() }
+    let .Some(frame) = wire.decode_frame(s.snapshot()) else { return false }
+    if frame.players.len() != 2 || frame.players[0].kills != 1 || frame.players[1].health != 0 { return false }
+    // And in some games the dead have to ask.
+    for i in 0u32..512 { s.input(1,wire.pack(wire.GameInput { seq: n+1+i })); s.input(2,wire.pack(wire.GameInput { seq: i+1, buttons: if i%64 < 32 { 0 } else { 64 } })); s.tick(); if s.people[1].p.health > 0 { break } }
+    s.people[1].p.health > 0 && s.scores[0].kills == 1
+}
+
+priv fn mobile(s: Sim, spawn: wire.Body) -> bool {
+    for axis in 0..4u64 {
+        let b = spawn
+        for _ in 0..32 {
+            s.terrain.step(mut b,s.game,(axis*90).to_f32(),1.0,0.0,false,false,1.0/128.0)
+        }
+        let (x,y) = (b.x-spawn.x,b.y-spawn.y)
+        if x*x+y*y >= 1.0 && distance2(b,spawn) < 1048576.0 { return true }
+    }
+    false
+}
+
+priv fn run_map(map: u16, dir: str, ticks: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, ArenaClock } fails { wire.Bad } {
+    let begin = std.sys.Clock.now()
+    let s = Sim.new(map,"$dir/$map")?
+    let load = (std.sys.Clock.now()-begin)/1000
+    let stuck: u64 = 0
+    for j in 0..s.spawns.len() {
+        let b = s.spawns[j]
+        if !mobile(s,b) {
+            stuck += 1
+            std.sys.Stdio.eprintln("map=$map stuck spawn=$j x=${b.x} y=${b.y} z=${b.z}")
+        }
+    }
+    for i in 1..66u64 { s.join(i.to_u16()) }
+    if s.people.len() != 64 { fail wire.Bad { why: "player capacity" } }
+    let peak: u64 = 0
+    let bytes: u64 = 0
+    let cpu = ArenaClock.micros()
+    let start = std.sys.Clock.now()
+    for k in 0..ticks {
+        // Everybody sends every step, and the seven before it again.
+        for i in 1..65u64 {
+            let list: Vec<wire.GameInput> = []
+            for n in (if k < 7 { 0 } else { k-7 })..k+1 {
+                let buttons: u16 = if (n/16+i)%4 == 0 { 81 } else { 65 }
+                list.push(wire.GameInput { seq: n.to_u32()+1, buttons, yaw: ((i*43+n/32*90)%360).to_f32()+n.to_f32()*0.125 })
+            }
+            let b = std.bytes.Bytes.new()
+            wire.put_commands(mut b,list)
+            s.commands(i.to_u16(),b)
+        }
+        s.tick()
+        if k%4 == 3 {
+            let n = s.snapshot().len()
+            peak = std.num.max(peak,n)
+            bytes += n
+            if n == 0 || n > wire.GAME_LIMIT { fail wire.Bad { why: "snapshot size" } }
+        }
+    }
+    let elapsed = std.sys.Clock.now()-start
+    let used = ArenaClock.micros()-cpu
+    if cpu < 0 || used <= 0 { fail wire.Bad { why: "CPU clock" } }
+    let .Some(frame) = wire.decode_frame(s.snapshot()) else { fail wire.Bad { why: "snapshot decode" } }
+    if frame.players.len() != 64 || frame.tick.to_u64() != ticks { fail wire.Bad { why: "snapshot population or tick" } }
+    let kills: u64 = 0
+    for i in 0..64u64 {
+        let p = frame.players[i]
+        if p.id.to_u64() != i+1 || p.seq.to_u64() != ticks || !(p.x*p.x+p.y*p.y+p.z*p.z < 1.0e16) {
+            fail wire.Bad { why: "player identity, input acknowledgement or position" }
+        }
+        kills += p.kills.to_u64()
+    }
+    let _ = try std.sys.Stdio.write_out("map=$map load_us=$load cpu_us=$used wall_ns=$elapsed bytes=$bytes peak=$peak spawns=${s.spawns.len()} stuck=$stuck kills=$kills\n")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, ArenaClock } {
+        let dir = std.sys.Env.var("ARENA_DIR") ?? ""
+        let ticks = std.num.parse_u64(std.sys.Env.var("ARENA_TICKS") ?? "") ?? 128
+        let maps = std.sys.Env.var("ARENA_MAPS") ?? ""
+        let status: u8 = 0
+        for game in 0..4u64 {
+            let ok = duel_check(game.to_u8()) catch { _ => false }
+            if !ok { std.sys.Stdio.eprintln("game=$game failed combat or respawn"); status = 1 }
+        }
+        for word in maps.split(" ") {
+            let map = std.num.parse_u64(word) ?? 65535
+            run_map(map.to_u16(),dir,ticks) catch { wire.Bad { why } => {
+                std.sys.Stdio.eprintln("map=$map failed $why"); status = 1
+            } }
+        }
+        status
+    }
+}

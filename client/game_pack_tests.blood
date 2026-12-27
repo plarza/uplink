@@ -1,0 +1,29 @@
+namespace uplink
+
+test "Fun pack requests share one transfer across titles and cancel once on Back" {
+    let a = scene()
+    request_pack(mut a,0,13)
+    request_pack(mut a,1,275)
+    cancel_unused_pack(mut a)
+    assert a.downloading && a.pack_queue.len() == 1 && a.pack_queue[0] == 0
+    assert a.conns[0].join_after == 275 && a.conns[0].title_index == 1
+    menu_back(mut a.conns[0])
+    cancel_unused_pack(mut a)
+    cancel_unused_pack(mut a)
+    assert a.pack_cancelling && a.pack_queue.len() == 2 && a.pack_queue[1] == 1
+    assert a.conns[0].join_after == wire.NO_MAP && !pack_wanted(a)
+    request_pack(mut a,2,514)
+    assert pack_wanted(a) && a.pack_queue.len() == 2 && a.conns[0].join_after == 514
+}
+
+test "Fun pack retry clears the previous error and a warm title needs no transfer" {
+    let a = scene()
+    a.pack_error = "interrupted"
+    request_pack(mut a,3,768)
+    assert a.pack_error.is_empty() && a.pack_queue.len() == 1
+    a.prepared = true
+    a.downloading = false
+    a.pack_queue.clear()
+    request_pack(mut a,1,wire.NO_MAP)
+    assert a.pack_queue.is_empty() && !a.downloading
+}

@@ -1,0 +1,297 @@
+namespace gamerender
+
+@derive(Copy) struct Layer {
+    owner: u64, at: u64, first: u64, frames: u64, fps: f32, pipe: mac.Obj, blend: u64, both: bool, mask: bool = false, still: bool = false
+    // A GoldSrc glow and where it hangs.
+    glow: bool, x: f32, y: f32, z: f32
+}
+
+priv fn id_game(dir: str) -> u64 needs { mac.Sys, Metal } { (std.num.parse_u64(mac.read_text(Metal.leaf(mac.text(dir)))) ?? 0)/256 }
+
+const STAGE: u64 = 256
+
+/// UST2 held half as much: no order of texture effects, and the decal offset
+/// in the last slot of an unused wave.
+fn widen_stages(old: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(2*old.len())
+    for i in 0..8u64 { out.push(if i == 3 { 0x33 } else { old[i] }) }
+    for r in 0..(old.len()-8)/128 {
+        let at = 8+128*r
+        for i in 0..128u64 { out.push(old[at+i]) }
+        let offset: f32 = if brush_float(old,at+16+88) == 0.0 && brush_float(old,at+16+108) != 0.0 { 16.0 } else { 0.0 }
+        for i in 0..32u64 { let bits = if i == 0 { offset.to_bits() } else { 0u32 }; for k in 0..4u32 { out.push((bits>>(8*k)&255).to_u8()) } }
+    }
+    out
+}
+
+fn read_layers(mut r: Renderer, dir: str, materials: [Material]) needs { mac.Sys, Metal } fails { wire.Bad } {
+    let .Some(file) = Metal.data(Metal.data_class(),mac.text("$dir/stages.bin")) else { return }
+    let n = mac.Sys.length(file)
+    let bytes = Vec.filled(n,0u8)
+    let _ = mac.Sys.copy_out(mut bytes,Metal.bytes(file),mac.size(n))
+    if n >= 8 && std.bytes.load_u32_le(bytes,0) == 0x32545355 && (n-8)%128 == 0 { bytes = widen_stages(bytes); n = bytes.len() }
+    if n < 8 || (n-8)%STAGE != 0 || std.bytes.load_u32_le(bytes,0) != 0x33545355 || std.bytes.load_u32_le(bytes,4).to_u64() != (n-8)/STAGE {
+        fail wire.Bad { why: "invalid stage table" }
+    }
+    read_movers(mut r,dir)?
+    let pipes: Map<u64,mac.Obj> = Map.new()
+    pipes.insert(0,r.pipeline)
+    for m in materials { r.frames.push(m) }
+    let .Some(buf) = mac.Sys.buffer(r.device,bytes,n,0) else { fail wire.Bad { why: "cannot upload stages" } }
+    r.buffers.push(buf)
+    r.program = .Some(buf)
+    let d = mac.Sys.new(Metal.depth_class())
+    defer mac.Sys.release(d)
+    Metal.compare(d,6)
+    Metal.write_depth(d,false)
+    let .Some(state) = Metal.state(r.device,d) else { fail wire.Bad { why: "cannot create overlay state" } }
+    r.buffers.push(state)
+    r.overlay = .Some(state)
+    for i in 0..((n-8)/STAGE) {
+        let at = 8+i*STAGE
+        let id = std.bytes.load_u32_le(bytes,at).to_u64()
+        let first = std.bytes.load_u32_le(bytes,at+4).to_u64()
+        let frames = std.bytes.load_u32_le(bytes,at+8).to_u64()
+        let blend = std.bytes.load_u32_le(bytes,at+12).to_u64()
+        let fps = std.f32.from_bits(std.bytes.load_u32_le(bytes,at+16))
+        if id >= materials.len() || first+frames > materials.len() || frames == 0 || blend > 15 || !(fps >= 0.0 && fps <= 65536.0) {
+            fail wire.Bad { why: "bad material stage in $dir" }
+        }
+        // Bits 4 and 8 test the texture for holes. A wall without them is solid.
+        let kind = if blend == 0 && brush_float(bytes,at+24).to_u64()&12 == 0 { 16u64 } else { blend }
+        if !pipes.lookup(kind).is_some() {
+            let pipe = pipeline(r.device,if kind != 16 && blend != 0 && id_game(dir) == 2 { blend+32 } else { kind })?
+            r.buffers.push(pipe)
+            pipes.insert(kind,pipe)
+        }
+        let .Some(pipe) = pipes.lookup(kind) else { fail wire.Bad { why: "missing blend pipeline" } }
+        let start = r.starts.lookup(id) ?? i
+        if i != start && r.ends.lookup(id) != .Some(i) { fail wire.Bad { why: "noncontiguous stages" } }
+        r.starts.insert(id,start)
+        r.ends.insert(id,i+1)
+        let flags = brush_float(bytes,at+24)
+        if !(flags >= 0.0 && flags < 16777216.0) { fail wire.Bad { why: "invalid material flags" } }
+        let owner = flags.to_u64()/4096
+        if owner != 0 && 8+96*owner > r.brushes.len() { fail wire.Bad { why: "unknown mover" } }
+        r.layers.push(Layer { owner,at: at+16,first,frames,fps,pipe,blend,both: flags.to_u64()&1024 != 0, mask: flags.to_u64()&512 != 0,
+            // Nothing in the vertex program moves it: no mover, wave, bulge or turning sprite.
+            still: owner == 0 && flags < 4096.0 && brush_float(bytes,at+104) == 0.0 && brush_float(bytes,at+128).to_u64()&15 == 0,
+            glow: brush_float(bytes,at+160) == 1.0 || brush_float(bytes,at+160) == 2.0,
+            x: brush_float(bytes,at+148),y: brush_float(bytes,at+152),z: brush_float(bytes,at+156) })
+    }
+    r.epoch = Metal.sky_time()
+}
+
+/// Sets a brush where the match has it. False for one that is broken.
+fn stand_brush(mut r: Renderer,e: mac.Obj,owner: u64,scene: game_host.Scene) -> bool needs { mac.Sys, Metal } {
+    let phase = brush_float(r.brushes,8+96*owner-4)
+    for m in scene.snapshot.movers {
+        if m.id.to_u64()+1 == owner { if m.broken { return false }; phase = m.phase; break }
+    }
+    let sort = std.bytes.load_u32_le(r.brushes,8+96*(owner-1))
+    if sort == 13 {
+        // A crate: its second and third axis are rows of their own.
+        let k = std.bytes.load_u32_le(r.brushes,8+96*(owner-1)+12).to_u64()
+        let at = [phase*4096.0,0.0f32,0.0f32]
+        for m in scene.snapshot.movers { if m.id.to_u64() == k { at[1] = m.phase*4096.0 } else if m.id.to_u64() == k+1 { at[2] = m.phase*4096.0 } }
+        place_brush(mut r.scratch,e,at,[0.0,0.0,0.0],0.0)
+    } else if sort == 12 {
+        let (at,pivot,yaw) = train_place(r.paths,owner-1,scene.tick.to_f64()*0.0078125)
+        place_brush(mut r.scratch,e,at,pivot,yaw)
+    } else if sort == 19 {
+        // Its turn about its own origin, then to where the path has it.
+        let ((x,y,z),turn) = wire.track_spot(r.brushes,owner-1,phase)
+        let at = 8+96*(owner-1)
+        r.scratch.clear()
+        vector(mut r.scratch,x-brush_float(r.brushes,at+52),y-brush_float(r.brushes,at+56),z-brush_float(r.brushes,at+60),1.0)
+        vector(mut r.scratch,brush_float(r.brushes,at+52),brush_float(r.brushes,at+56),brush_float(r.brushes,at+60),1.0)
+        vector(mut r.scratch,brush_float(r.brushes,at+64)*turn,brush_float(r.brushes,at+68)*turn,brush_float(r.brushes,at+72)*turn,1.0)
+        mac.vertex_bytes(e,r.scratch,48,5)
+    } else { brush_transform(mut r.scratch,e,r.brushes,owner,phase) }
+    true
+}
+
+fn draw_layers(mut r: Renderer,e: mac.Obj,program: mac.Obj,overlay: mac.Obj,scene: game_host.Scene,gain: f32,from: u64,to: u64) needs { mac.Sys, Metal } {
+    let time = (Metal.sky_time()-r.epoch).to_f32()
+    mac.Sys.vertex_buffer(e,r.mesh,0,0)
+    // GoldSrc shows a face from its front only, and maps hide things behind that.
+    let hidden: u64 = if scene.game == 1 || scene.game == 3 { 2 } else { 0 }
+    Metal.cull(e,hidden)
+    // The sky of a GoldSrc map is a surface: whatever lies behind it is hidden.
+    // The sky itself is already drawn, so its faces only leave their depth.
+    if from == 0 { for i in 0..r.world {
+        let b = r.batches[i]
+        let .Some(lo) = r.starts.lookup(b.id) else { continue }
+        let l = r.layers[lo]
+        if !l.mask || l.still && r.unseen(b.ball[0],b.ball[1],b.ball[2],b.ball[3]+1.0) { continue }
+        mac.Sys.use_pipeline(e,l.pipe)
+        mac.Sys.vertex_buffer(e,program,l.at,3)
+        r.scratch.clear()
+        vector(mut r.scratch,time,gain,l.blend.to_f32(),0.0)
+        vector(mut r.scratch,0.0,0.0,0.0,9.0)
+        mac.vertex_bytes(e,r.scratch,32,2)
+        mac.Sys.use_texture(e,.Some(r.frames[l.first].paint),0)
+        mac.Sys.use_texture(e,.Some(r.frames[l.first].light),1)
+        mac.Sys.draw(e,3,b.first,b.count,1,0)
+    } }
+    for pass in from..to {
+        if pass == 1 { Metal.use_depth(e,overlay) }
+        for i in 0..r.world {
+            let b = r.batches[i]
+            let start = r.starts.lookup(b.id)
+            if start is .Some(lo) {
+                if r.layers[lo].mask { continue }
+                if r.layers[lo].still && r.unseen(b.ball[0],b.ball[1],b.ball[2],b.ball[3]+1.0) { continue }
+                if (r.layers[lo].blend == 0) != (pass == 0) { continue }
+                // Nothing of a glow shows unless its middle is in plain sight.
+                if r.layers[lo].glow && hidden != 0 {
+                    let l = r.layers[lo]
+                    if r.fx is .Some(fx) { if fx.history.cs_world is .Some(t) {
+                        if t.ray(scene.eye.x,scene.eye.y,scene.eye.z,l.x-scene.eye.x,l.y-scene.eye.y,l.z-scene.eye.z) < 0.99 { continue }
+                    } }
+                }
+                let owner = r.layers[lo].owner
+                if owner != 0 { if !stand_brush(mut r,e,owner,scene) { continue } }
+                for j in lo..(r.ends.lookup(b.id) ?? lo) {
+                    let l = r.layers[j]
+                    let m = r.frames[l.first+(time*l.fps).to_u64()%l.frames]
+                    mac.Sys.use_pipeline(e,l.pipe)
+                    if l.both && hidden != 0 { Metal.cull(e,0) }
+                    if j > lo { Metal.use_depth(e,overlay) }
+                    mac.Sys.vertex_buffer(e,program,l.at,3)
+                    r.scratch.clear()
+                    vector(mut r.scratch,time,gain,l.blend.to_f32(),0.0)
+                    vector(mut r.scratch,0.0,0.0,0.0,9.0)
+                    mac.vertex_bytes(e,r.scratch,32,2)
+                    mac.Sys.use_texture(e,.Some(m.paint),0)
+                    mac.Sys.use_texture(e,.Some(m.light),1)
+                    mac.Sys.draw(e,3,b.first,b.count,1,0)
+                    if l.both && hidden != 0 { Metal.cull(e,hidden) }
+                }
+                if pass == 0 { Metal.use_depth(e,r.state) }
+            } else if pass == 0 {
+                mac.Sys.use_pipeline(e,r.pipeline)
+                r.scratch.clear()
+                vector(mut r.scratch,0.0,0.0,0.0,gain)
+                vector(mut r.scratch,0.0,0.0,0.0,0.0)
+                mac.vertex_bytes(e,r.scratch,32,2)
+                mac.Sys.use_texture(e,.Some(b.material.paint),0)
+                mac.Sys.use_texture(e,.Some(b.material.light),1)
+                mac.Sys.draw(e,3,b.first,b.count,1,0)
+            }
+        }
+    }
+    if hidden != 0 { Metal.cull(e,0) }
+    mac.Sys.use_pipeline(e,r.pipeline)
+    Metal.use_depth(e,r.state)
+    mac.Sys.vertex_buffer(e,r.mesh,0,3)
+}
+
+fn read_movers(mut r: Renderer,dir: str) needs { mac.Sys, Metal } fails { wire.Bad } {
+    let .Some(data) = Metal.data(Metal.data_class(),mac.text("$dir/movers.bin")) else { return }
+    let size = mac.Sys.length(data)
+    if size < 8 || (size-8)%96 != 0 { fail wire.Bad { why: "invalid mover table" } }
+    let bytes = Vec.filled(size,0u8)
+    let _ = mac.Sys.copy_out(mut bytes,Metal.bytes(data),mac.size(size))
+    if std.bytes.load_u32_le(bytes,0) != 0x31564d55 || std.bytes.load_u32_le(bytes,4).to_u64() != (size-8)/96 {
+        fail wire.Bad { why: "invalid mover header" }
+    }
+    r.brushes = move bytes
+    if Metal.data(Metal.data_class(),mac.text("$dir/paths.bin")) is .Some(file) {
+        let n = mac.Sys.length(file)
+        let raw = Vec.filled(n,0u8)
+        if n > 0 { let _ = mac.Sys.copy_out(mut raw,Metal.bytes(file),mac.size(n)) }
+        if n >= 8 && std.bytes.load_u32_le(raw,0) == 0x31505055 { r.paths = move raw }
+    }
+}
+
+fn brush_float(bytes: [u8],offset: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_le(bytes,offset))
+}
+
+/// Moves a brush by an offset after turning it about a point, degrees anticlockwise from above.
+fn place_brush(mut scratch: std.bytes.Bytes,e: mac.Obj,at: [f32; 3],pivot: [f32; 3],yaw: f32) needs { mac.Sys } {
+    scratch.clear()
+    vector(mut scratch,at[0],at[1],at[2],1.0)
+    vector(mut scratch,pivot[0],pivot[1],pivot[2],1.0)
+    vector(mut scratch,0.0,0.0,yaw,1.0)
+    mac.vertex_bytes(e,scratch,48,5)
+}
+
+/// Where a func_tracktrain is on its loop: every client works it out from the
+/// match's own clock. It faces along the track between its two axles.
+fn train_place(paths: [u8], owner: u64, seconds: f64) -> ([f32; 3],[f32; 3],f32) needs { Metal } {
+    let none = ([0.0f32,0.0,0.0],[0.0f32,0.0,0.0],0.0f32)
+    if paths.len() < 8 { return none }
+    let at = 8u64
+    for _ in 0..std.bytes.load_u32_le(paths,4) {
+        if at+32 > paths.len() { return none }
+        let n = std.bytes.load_u32_le(paths,at+4).to_u64()
+        let points = at+32
+        let end = points+12*n
+        if end > paths.len() || n < 2 { return none }
+        if std.bytes.load_u32_le(paths,at).to_u64() != owner { at = end; continue }
+        let total = 0.0f32
+        for i in 0..n { total += track_leg(paths,points,n,i).3 }
+        if !(total > 0.0) { return none }
+        let base = [brush_float(paths,at+20),brush_float(paths,at+24),brush_float(paths,at+28)]
+        let run = (seconds*brush_float(paths,at+8).to_f64()%total.to_f64()).to_f32()
+        let half = std.f32.max(1.0,brush_float(paths,at+16)*0.5)
+        let (a,b) = (track_point(paths,points,n,run,total),track_point(paths,points,n,(run+half)%total,total))
+        let yaw = std.f32.atan2(b[1]-a[1],b[0]-a[0])*57.29577951+180.0
+        return ([a[0]-base[0],a[1]-base[1],a[2]+brush_float(paths,at+12)-base[2]],base,yaw)
+    }
+    none
+}
+priv fn track_leg(p: [u8], points: u64, n: u64, i: u64) -> (f32,f32,f32,f32) {
+    let (a,b) = (points+12*i,points+12*((i+1)%n))
+    let (x,y,z) = (brush_float(p,b)-brush_float(p,a),brush_float(p,b+4)-brush_float(p,a+4),brush_float(p,b+8)-brush_float(p,a+8))
+    (x,y,z,std.f32.sqrt(x*x+y*y+z*z))
+}
+priv fn track_point(p: [u8], points: u64, n: u64, distance: f32, total: f32) -> [f32; 3] {
+    let left = distance
+    for i in 0..n {
+        let (x,y,z,length) = track_leg(p,points,n,i)
+        let a = points+12*i
+        if left <= length || i+1 == n {
+            let f = if length > 0.0 { std.f32.min(1.0,left/length) } else { 0.0 }
+            return [brush_float(p,a)+x*f,brush_float(p,a+4)+y*f,brush_float(p,a+8)+z*f]
+        }
+        left -= length
+    }
+    [0.0,0.0,0.0]
+}
+
+fn brush_transform(mut scratch: std.bytes.Bytes,e: mac.Obj,bytes: [u8],id: u64,phase: f32) needs { mac.Sys } {
+    let base = 8+96*(id-1)+40
+    scratch.clear()
+    for row in 0..3 {
+        let a = base+12*row
+        vector(mut scratch,brush_float(bytes,a),brush_float(bytes,a+4),brush_float(bytes,a+8),phase)
+    }
+    mac.vertex_bytes(e,scratch,48,5)
+}
+
+fn open_lighting(mut r: Renderer,dir: str) needs { mac.Sys, Metal } fails { wire.Bad } {
+    let .Some(data) = Metal.data(Metal.data_class(),mac.text("$dir/lighting.lzma")) else { return }
+    let raw = uplink.decode_asset(data)?
+    if raw.len() >= 80 && std.bytes.load_u32_le(raw,0) == GOLD_LIGHT {
+        if !valid_floors(raw) { fail wire.Bad { why: "invalid floor light" } }
+        // Only the processor reads it. The map's surfaces have no fog volumes.
+        r.lights = move raw
+        return
+    }
+    if raw.len()<48 || std.bytes.load_u32_le(raw,0)!=0x31474c55 { fail wire.Bad { why: "invalid light grid" } }
+    let cells = 1u64
+    for i in 0..3u64 {
+        let width = std.bytes.load_u32_le(raw,4+4*i).to_u64()
+        if width > 65536 || !(brush_float(raw,32+i*4)>0.0) { fail wire.Bad { why: "invalid grid bounds" } }
+        cells *= width
+    }
+    let fog = std.bytes.load_u32_le(raw,28).to_u64()
+    if 48+48*fog+8*cells != raw.len() { fail wire.Bad { why: "invalid light grid size" } }
+    let .Some(b) = mac.Sys.buffer(r.device,raw,raw.len(),0) else { fail wire.Bad { why: "cannot upload grid" } }
+    r.buffers.push(b)
+    r.lighting = .Some(b)
+    r.lights = move raw
+}

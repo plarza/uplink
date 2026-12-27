@@ -1,0 +1,47 @@
+namespace audio
+
+// GoldSrc voices on top of the positioned bank: an entity's channel holds one
+// sound, a new one cuts it off, and each has its own pitch.
+@derive(Copy) struct TfcTone { clip: u64, at: f64 = 0.0, step: f64, left: f32, right: f32, key: u32 }
+
+/// Key 0 never replaces anything. An empty name only silences the key.
+fn Q3Bank.tone(mut b: Q3Bank, name: str, key: u32, left: f32, right: f32, pitch: f32) {
+    if key != 0 { b.tones.retain { t => t.key != key } }
+    let .Some(clip) = b.names.lookup(name) else { return }
+    if b.tones.len() >= Q3_CHANNELS { let _ = b.tones.try_remove(0) }
+    b.tones.push(TfcTone { clip, step: std.f64.clamp(pitch.to_f64(),0.25,4.0), left, right, key })
+}
+
+fn Q3Bank.mix_tones(mut b: Q3Bank, mut out: Vec<f32>, unit: f32) {
+    for t in mut b.tones {
+        let len = b.clips[t.clip].len()
+        for i in 0..PIECE {
+            let k = t.at.to_u64()
+            if k >= len { break }
+            let a = b.clips[t.clip][k].to_f32()
+            let z = if k+1 < len { b.clips[t.clip][k+1].to_f32() } else { 0.0 }
+            let x = (a+(z-a)*(t.at-k.to_f64()).to_f32())*unit
+            out[2*i] += x*t.left; out[2*i+1] += x*t.right
+            t.at += t.step
+        }
+    }
+    let j = b.tones.len()
+    while j > 0 {
+        j -= 1
+        if b.tones[j].at.to_u64() >= b.clips[b.tones[j].clip].len() { let _ = b.tones.try_remove(j) }
+    }
+}
+
+test "tfc tones replace their channel, change pitch and end" {
+    let b = Q3Bank.new()
+    b.install([("a",Vec.filled(PIECE+8,16384i16)),("b",Vec.filled(PIECE*2,8192i16))])
+    b.tone("a",9,1.0,0.0,1.0); b.tone("b",9,1.0,0.5,2.0); b.tone("a",0,0.0,1.0,1.0); b.tone("none",0,1.0,1.0,1.0)
+    assert b.tones.len() == 2 && !b.idle()
+    let out = Vec.filled(PIECE*2,0.0f32)
+    b.mix(mut out,1.0)
+    assert out[0] == 0.25 && out[1] == 0.625 && b.tones.len() == 1
+    b.mix(mut out,1.0)
+    assert b.idle()
+    b.tone("a",9,1.0,1.0,1.0); b.tone("",9,0.0,0.0,1.0)
+    assert b.idle()
+}

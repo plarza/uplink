@@ -1,0 +1,586 @@
+namespace uplinkd
+
+priv fn cs_player() -> Fighter {
+    let f = Fighter { p: wire.GamePlayer { role: 2, health: 100 }, b: wire.Body { x: 0.0, y: 0.0, z: 0.0, ground: true }, cmd: wire.GameInput {}, score: 0 }
+    f.cs_spawn(CsKit {})
+    move f
+}
+
+test "CS loadout has one primary and one pistol with remembered magazines" {
+    let f = cs_player()
+    assert f.p.weapon == 4 && !wire.cs_owned(f.p.owned,3) && !wire.cs_owned(f.p.owned,10)
+    assert f.cs_trigger(1,64)
+    f.requested = 5
+    assert !f.cs_trigger(2,0) && f.p.weapon == 5 && !wire.cs_owned(f.p.owned,4)
+    assert !f.cs_trigger(3,64)
+    f.requested = 4
+    assert !f.cs_trigger(4,0) && f.rounds[4] == 29
+    f.requested = 6
+    assert !f.cs_trigger(5,0) && !wire.cs_owned(f.p.owned,2)
+    let kit = f.cs.kit
+    assert kit.primary == 4 && kit.sidearm == 6
+    f.requested = 255
+    assert !f.cs_trigger(6,0) && f.p.weapon == 6
+}
+
+test "CS respawn keeps preferences and resets stock and punch" {
+    let s = Sim { game: 1, terrain: wire.Terrain.new([])? }
+    s.spawns.push(wire.Body { x: 0.0, y: 0.0, z: 0.0 })
+    s.angles.push(0.0)
+    s.join(1)
+    s.input(1,wire.pack(wire.GameInput { seq: 1, weapon: 26 }))
+    s.tick()
+    s.people[0].rounds[26] = 0
+    s.people[0].cs.up = 4.0
+    s.spawn(0)
+    let frame = wire.decode_frame(s.snapshot()) ?? wire.GameFrame {}
+    let p = frame.players[0]
+    assert p.ammo == 100 && p.weapon == 26 && wire.cs_reserve(p) == 200 && wire.cs_pitch(p) == 0.0
+}
+
+test "CS magazine commits only at deadline and cannot conjure ammo" {
+    let f = cs_player()
+    f.rounds[4] = 2
+    f.cs.reserve[4] = 3
+    assert !f.cs_trigger(1,256)
+    assert !f.cs_trigger(390,0) && f.rounds[4] == 2
+    assert !f.cs_trigger(391,0) && f.rounds[4] == 5 && f.cs.reserve[4] == 0
+    f.rounds[4] = 0
+    assert !f.cs_trigger(512,64) && f.reload == 0
+    f.requested = 2
+    assert !f.cs_trigger(513,0) && f.p.weapon == 2
+}
+
+test "CS holstering cancels reload and preserves reserve" {
+    let f = cs_player()
+    f.rounds[4] = 3
+    assert !f.cs_trigger(1,256)
+    f.requested = 1
+    assert !f.cs_trigger(2,0)
+    assert f.reload == 0 && f.rounds[4] == 3 && f.cs.reserve[4] == 90
+}
+
+test "CS HE pins until release then expires from inventory" {
+    let f = cs_player()
+    f.requested = 9
+    assert !f.cs_trigger(1,0)
+    assert !f.cs_trigger(128,64)
+    assert !f.cs_trigger(256,64)
+    assert f.cs_trigger(257,0)
+    assert !wire.cs_owned(f.p.owned,9) && f.rounds[9] == 0
+    assert !f.cs_trigger(385,0) && f.p.weapon == 4
+    f.requested = 9
+    assert !f.cs_trigger(512,64) || f.p.weapon == 4
+    assert f.p.weapon == 4 && f.rounds[9] == 0
+}
+
+test "CS recoil changes subsequent aim then recovers fully" {
+    let f = cs_player()
+    let first = f.cs_cone(64)
+    assert f.cs_trigger(1,64) && f.cs.aim_up == 0.0
+    for t in 2..97u64 {
+        f.cs_recover()
+        let _ = f.cs_trigger(t,64)
+    }
+    assert f.cs.aim_up > 0.0 && f.cs.spread > first && f.cs.side != 0.0
+    for t in 97..256u64 { f.cs_recover(); let _ = f.cs_trigger(t,0) }
+    assert f.cs.up == 0.0 && f.cs.side == 0.0 && f.cs.shots == 0
+    // The first round after a spray still uses the spray's accuracy, the
+    // next one that of a single shot.
+    assert f.cs_trigger(256,64) && f.cs.spread > first*2.0
+    for t in 257..384u64 { let _ = f.cs_trigger(t,0) }
+    assert f.cs_trigger(384,64) && f.cs.spread < first*2.0
+}
+
+test "CS shot count holds, then falls the way the original library's does" {
+    // cs_amd64.so ItemPostFrame, AK-47: 20 shots become 15, first drop at
+    // tick 52, then every third tick, none left at 94.
+    let f = cs_player()
+    f.p.weapon = 3
+    f.cs.shots = 20; f.cs.held = true
+    f.cs_rest(1000,0)
+    assert f.cs.shots == 15
+    for t in 1..52u64 { f.cs_rest(1000+t,0); assert f.cs.shots == 15 }
+    f.cs_rest(1052,0)
+    assert f.cs.shots == 14
+    for t in 53..94u64 { f.cs_rest(1000+t,0) }
+    assert f.cs.shots == 1
+    f.cs_rest(1094,0)
+    assert f.cs.shots == 0
+    f.p.weapon = 2; f.cs.shots = 5; f.cs.held = true
+    f.cs_rest(1100,0)
+    assert f.cs.shots == 0
+}
+
+test "CS scoped AWP rewards grounded stationary shots" {
+    let f = cs_player()
+    f.p.weapon = 5
+    f.b.duck = true
+    assert f.cs_cone(128) == 0.0 && f.cs_cone(0) > 0.07
+    f.b.vx = 150.0
+    assert f.cs_cone(128) == 0.25
+    f.b.ground = false
+    assert f.cs_cone(128) > 0.5
+    assert wire.run_speed(1,2,5,128,false) == 150.0
+    assert wire.run_speed(1,1,1,512,false) == 130.0
+    assert wire.run_speed(1,1,21,128,false) == 220.0
+}
+
+test "CS spread distribution covers center and all quadrants without bias" {
+    let sx = 0.0f32
+    let sy = 0.0f32
+    let energy = 0.0f32
+    for n in 0..4096u64 {
+        let (x,y) = cs_pattern(n*65536,1.0)
+        sx += x
+        sy += y
+        energy += x*x+y*y
+    }
+    assert std.f32.abs(sx) < 128.0 && std.f32.abs(sy) < 128.0
+    assert energy > 1024.0 && energy < 2048.0
+}
+
+test "CS utility trajectory and flash facing use view angles" {
+    assert cs_throw_pitch(0.0) == 10.0
+    assert std.f32.abs(cs_throw_pitch(-90.0)+90.0) < 0.001
+    assert std.f32.abs(cs_throw_pitch(90.0)-90.0) < 0.001
+    let f = cs_player()
+    let a = wire.GameShot { x: 32.0, z: 64.0 }
+    f.cmd.yaw = 180.0
+    f.cs_flash(a,1.0,1)
+    assert f.blind == 1043
+    f.cmd.yaw = 0.0
+    f.cs_flash(a,1.0,2)
+    assert f.blind == 2024
+    f.cs_flash(a,0.25,3)
+    assert f.blind == 2109
+}
+
+test "CS capacity sustained fire and equipment changes keep snapshots decodable" {
+    let s = Sim { game: 1, terrain: wire.Terrain.new([])? }
+    for i in 0..64u64 {
+        s.spawns.push(wire.Body { x: 0.0, y: i.to_f32()*128.0, z: 0.0 })
+        s.angles.push(0.0)
+    }
+    for id in 1..65u16 { s.join(id) }
+    for n in 1..1025u32 {
+        if n%16 == 1 {
+            for id in 1..65u16 {
+                let weapon: u8 = if n == 1 { (id%28+1).to_u8() } else if n == 513 { 26 } else { 0 }
+                let buttons: u16 = if n == 257 { 0 } else { 64 }
+                s.input(id,wire.pack(wire.GameInput { seq: n, weapon, buttons }))
+            }
+        }
+        s.tick()
+        if n%4 == 0 {
+            let frame = wire.decode_frame(s.snapshot()) ?? wire.GameFrame {}
+            assert frame.players.len() == 64 && frame.tick == n
+            for p in frame.players {
+                assert wire.cs_reserve(p) <= 200 && wire.cs_pitch(p) < 32.0
+                if n == 1024 { assert p.weapon == 26 && p.ammo < 100 }
+            }
+        }
+    }
+}
+
+test "CS victim flinches, loses momentum and sees the incoming bearing" {
+    let f = cs_player()
+    f.b.vx = 200.0
+    f.p.armor = 0
+    f.cs_hit(true,40,wire.GameShot { vx: -128.0 },1)
+    assert f.b.vx == 100.0 && f.cs.up == 12.0 && f.cs.bearing == 0
+    f.p.armor = 100; f.cs.up = 0.0
+    f.cs_hit(true,40,wire.GameShot { vx: -128.0 },1)
+    assert f.cs.up == 0.0
+    assert f.cs_snapshot()&wire.CS_HEAD != 0
+    f.cs_hit(false,8,wire.GameShot { vy: 128.0 },2)
+    assert f.cs.bearing == 1 && f.cs.pain == 34 && f.cs_snapshot()&wire.CS_HEAD == 0
+    f.cs_hit(false,8,wire.GameShot { vx: 128.0 },3)
+    assert f.cs.bearing == 2
+    f.cs_hit(false,8,wire.GameShot { vy: -128.0 },4)
+    assert f.cs.bearing == 3
+}
+
+test "CS radio is heard for half a second, once every second and a half, and never draws" {
+    let s = Sim { game: 1, terrain: cs_test_floor()? }
+    s.spawns.push(wire.Body { x: 0.0, y: 0.0, z: 0.0 })
+    s.angles.push(0.0)
+    s.join(1)
+    for _ in 0..256u64 { s.tick() }
+    let held = s.people[0].p.weapon
+    s.people[0].requested = 70
+    s.tick()
+    s.people[0].requested = 71
+    s.tick()
+    let heard = 0u64
+    for _ in 0..256u64 {
+        let frame = wire.decode_frame(s.snapshot()) ?? wire.GameFrame {}
+        for a in frame.shots { if wire.cs_radio(a.weapon) { assert a.weapon == 70 && a.id == 1; heard += 1 } }
+        s.tick()
+    }
+    assert heard > 48 && heard <= 64 && s.people[0].p.weapon == held
+}
+
+test "CS ammunition purchases fill only that slot's reserve" {
+    let f = cs_player()
+    let rifle = wire.cs_select(f.p.owned,1,0).to_u64()
+    let pistol = wire.cs_select(f.p.owned,2,0).to_u64()
+    f.cs.reserve[rifle] = 0; f.cs.reserve[pistol] = 0
+    f.requested = 29
+    let _ = f.cs_trigger(1024,0)
+    assert f.cs.reserve[rifle] == 90 && f.cs.reserve[pistol] == 0
+    f.requested = 30
+    let _ = f.cs_trigger(1025,0)
+    assert f.cs.reserve[pistol] != 0
+}
+
+test "CS guns fall with their owner, wait for an empty hand and come off the floor" {
+    let s = Sim { game: 1, terrain: cs_test_floor()? }
+    s.spawns.push(wire.Body { x: 0.0, y: 0.0, z: 0.0 })
+    s.angles.push(0.0)
+    s.join(1)
+    for _ in 0..192u64 { s.tick() }
+    let rifle = wire.cs_select(s.people[0].p.owned,1,0)
+    s.people[0].rounds[rifle.to_u64()] = 7
+    if s.people[0].p.weapon != rifle { s.people[0].requested = rifle; for _ in 0..128u64 { s.tick() } }
+    s.people[0].requested = 31
+    s.tick()
+    assert wire.cs_select(s.people[0].p.owned,1,0) == 0 && wire.cs_slot(s.people[0].p.weapon) == 2
+    assert s.prizes.len() == 1 && s.prizes[0].item.kind == rifle && s.prizes[0].value == 7
+    assert std.f32.abs(s.prizes[0].item.z-s.people[0].b.z) < 2.0
+    for _ in 0..128u64 { s.tick() }
+    s.people[0].b.x = s.prizes[0].item.x; s.people[0].b.y = s.prizes[0].item.y
+    s.tick()
+    assert wire.cs_select(s.people[0].p.owned,1,0) == rifle && s.people[0].rounds[rifle.to_u64()] == 7
+    for _ in 0..256u64 { s.tick() }
+    assert s.prizes.is_empty()
+    s.apply_damage(0,s.people[0].score,500,0,true)
+    assert s.prizes.len() == 1 && s.prizes[0].item.kind == rifle
+    s.people[0].b = wire.Body { x: 0.0, y: 0.0, z: 0.0, ground: true }
+    assert cs_armoury(10) == 5 && cs_armoury(19) == 0 && cs_armoury(99) == 0
+}
+
+test "CS bodies are thrown by the shot, land and lie still, with one fall for everyone" {
+    let s = Sim { game: 1, terrain: cs_test_floor()? }
+    s.spawns.push(wire.Body { x: 0.0, y: 0.0, z: 0.0 })
+    s.angles.push(0.0)
+    s.join(1); s.join(2)
+    s.now = 1024
+    for i in 0..2u64 { s.people[i].b = wire.Body { x: i.to_f32()*64.0, y: 0.0, z: 0.0, ground: true }; s.people[i].cs.part = 2 }
+    s.apply_damage(1,s.people[0].score,500,5,true)
+    assert s.people[1].cs.fall == 11 && s.people[1].b.vx == 0.0
+    s.people[1].p.health = 100
+    s.people[1].cs.part = 9
+    s.people[1].cs.blast = wire.GameShot { vx: 100.0 }
+    s.apply_damage(1,s.people[0].score,500,9,true)
+    assert s.people[1].b.vx == 400.0 && s.people[1].b.vz == 375.0
+    for _ in 0..127u64 { s.now += 1; s.cs_tumble(1) }
+    let frame = wire.decode_frame(s.snapshot()) ?? wire.GameFrame {}
+    assert frame.players[1].health == 0 && wire.cs_dead(frame.players[1].ammo.to_u64())
+    assert s.people[1].b.x > 200.0 && s.people[1].b.vx == 0.0 && s.people[1].b.ground
+    for k in 0..9u64 { for part in 0..10u32 { let d = cs_death(part,false,false,false,k); assert wire.cs_dead(d.0.to_u64()) } }
+}
+
+test "CS knife slashes hard once, then lighter and slower on a hit" {
+    let s = Sim { game: 1, terrain: cs_test_floor()? }
+    s.spawns.push(wire.Body { x: 0.0, y: 0.0, z: 0.0 })
+    s.angles.push(0.0)
+    s.join(1); s.join(2)
+    s.now = 512
+    for i in 0..2u64 { s.people[i].p.health = 100; s.people[i].p.armor = 0; s.people[i].b = wire.Body { x: i.to_f32()*40.0, y: 0.0, z: 0.0, ground: true } }
+    s.people[0].cmd = wire.GameInput { buttons: 64 }
+    s.people[0].p.weapon = 1
+    s.people[0].ready = 0
+    s.fire(0)
+    let first = 100-s.people[1].p.health
+    let wait = s.people[0].ready-s.now
+    s.now = s.people[0].ready
+    s.people[1].p.health = 100
+    s.fire(0)
+    assert first*3 == (100-s.people[1].p.health)*4
+    assert wait >= 50 && wait <= 52
+}
+
+test "CS Studio reload events follow 128 Hz clip timing" {
+    let f = cs_player()
+    f.rounds[4] = 1
+    assert !f.cs_trigger(1,256)
+    assert !f.cs_trigger(86,0) && (f.p.flags>>7)&7 == 0
+    assert !f.cs_trigger(87,0) && (f.p.flags>>7)&7 == 1
+    assert !f.cs_trigger(184,0) && (f.p.flags>>7)&7 == 2
+    assert !f.cs_trigger(305,0) && (f.p.flags>>7)&7 == 3
+    assert !f.cs_trigger(391,0) && (f.p.flags>>7)&7 == 0
+}
+
+test "CS firing interrupts shell loading even when reload remains pressed" {
+    for w in [8u8,18] {
+        let f = cs_player()
+        f.requested = w
+        assert !f.cs_trigger(1,0)
+        f.rounds[w.to_u64()] = 0
+        assert !f.cs_trigger(128,320)
+        let deadline = f.reload
+        assert deadline > 128
+        assert !f.cs_trigger(deadline-1,320)
+        assert f.cs_trigger(deadline,320)
+        assert f.rounds[w.to_u64()] == 0 && f.reload == 0
+        assert f.cs.reserve[w.to_u64()] == 31
+    }
+}
+
+priv fn cs_test_floor() -> wire.Terrain fails { wire.Bad } {
+    let d = std.bytes.Bytes.new()
+    d.push_u32_le(6)
+    for v in [-1.0f32,0.0,0.0,1024.0, 1.0,0.0,0.0,1024.0,
+               0.0,-1.0,0.0,1024.0, 0.0,1.0,0.0,1024.0,
+               0.0,0.0,-1.0,64.0, 0.0,0.0,1.0,0.0] { d.push_u32_le(v.to_bits()) }
+    wire.Terrain.new(d)?
+}
+
+test "CS landings charge health once, spare armor and give no self kill" {
+    for speed in [256.0f32,512.0,768.0,1024.0] {
+        let s = Sim { game: 1, terrain: cs_test_floor()? }
+        s.spawns.push(wire.Body { x: 0.0, y: 0.0, z: 1.0 })
+        s.angles.push(0.0)
+        s.join(1)
+        s.people[0].b = wire.Body { x: 0.0, y: 0.0, z: 1.0, vz: -speed }
+        s.tick()
+        s.tick()
+        assert s.people[0].p.health == (if speed == 256.0 { 100 } else if speed == 512.0 { 98 } else if speed == 768.0 { 45 } else { 0 })
+        assert s.people[0].p.armor == 100 && s.scores[0].kills == 0
+        assert s.scores[0].deaths == (if speed == 1024.0 { 1 } else { 0 })
+    }
+}
+
+test "CS smoke settles on the floor and detonates on the fuse tick" {
+    let s = Sim { game: 1, terrain: cs_test_floor()? }
+    s.missiles.push(Missile { owner: 0, expires: 128, damage: 0,
+        shot: wire.GameShot { weapon: 28, z: 0.0625, vz: -16.0, vx: 8.0 } })
+    s.tick()
+    let a = s.missiles[0].shot
+    assert a.vx == 0.0 && a.vz == 0.0 && a.z > 0.0
+    for _ in 1..127 { s.tick() }
+    assert s.missiles.len() == 1 && s.smoke.is_empty()
+    s.tick()
+    // The cloud stays. The canister hops off and vents until its gas is gone.
+    assert s.smoke.len() == 1 && s.missiles.len() == 1 && s.missiles[0].shot.vz >= 240.0
+    for _ in 0..256u64 { s.tick() }
+    let (cloud,can) = (s.smoke[0],s.missiles[0].shot)
+    assert cloud.center.x == a.x && (cloud.vent.x != cloud.center.x || cloud.vent.y != cloud.center.y)
+    assert std.f32.abs(cloud.vent.x-can.x) < 4.0 && s.missiles[0].resting
+    for _ in 0..2500u64 { s.tick() }
+    assert s.missiles.is_empty() && s.smoke.len() == 1
+}
+
+test "CS grenades keep their speed along a floor and a share of it off one" {
+    let s = Sim { game: 1, terrain: cs_test_floor()? }
+    let start = wire.GameShot { weapon: 9, z: 0.5, vx: 300.0, vz: -200.0 }
+    let a = start
+    let (floor,rest) = s.terrain.cs_bounce(mut a,start,1.3,false)
+    assert a.vx == 300.0 && std.f32.abs(a.vz-60.0) < 0.01 && !floor && !rest
+    let slow = wire.GameShot { weapon: 9, z: 0.02, vx: 36.0, vz: -4.0 }
+    a = slow
+    let (down,still) = s.terrain.cs_bounce(mut a,slow,1.3,true)
+    assert down && still && a.vx == 0.0
+}
+
+test "CS high explosive lifts off the floor, hurts by distance alone and pushes nobody" {
+    let s = Sim { game: 1, terrain: cs_test_floor()? }
+    s.people.push(Fighter { p: wire.GamePlayer { id: 1, role: 1, health: 100 }, b: wire.Body { x: 100.0, y: 0.0, z: 0.0, ground: true }, cmd: wire.GameInput {}, score: 0 })
+    s.cs_explode(Missile { owner: 1, expires: 0, damage: 100, shot: wire.GameShot { weapon: 9 } })
+    // 45.6 up, one more, against the middle of the body 36 up: 100.6 away.
+    assert s.people[0].p.health == 29 && s.people[0].b.vx == 0.0 && s.people[0].b.vz == 0.0
+}
+
+test "CS each true hit on the world is sent once" {
+    let s = Sim { game: 1, terrain: cs_test_floor()? }
+    let a = wire.GameShot { weapon: 10, z: 64.0, vz: -8192.0 }
+    let sent: u64 = 0
+    for i in 1..33u64 {
+        s.now = i
+        if i == 6 || i == 8 || i == 9 { let _ = s.cs_round(a,8192.0,99,25,0.75) }
+        if i%4 != 0 { continue }
+        let .Some(frame) = wire.decode_frame(s.snapshot()) else { fail wire.Bad { why: "snapshot" } }
+        for b in frame.shots { if b.weapon == wire.CS_HOLE { sent += 1; assert b.vz == 1.0 && b.id < 5 } }
+    }
+    assert sent == 3
+}
+
+test "CS rounded hit sections preserve vertical and grazing rays" {
+    let b = wire.Body { x:0.0,y:0.0,z:0.0 }
+    let a = wire.GameShot { x:-32.0,y:7.0,z:64.0,vx:64.0 }
+    let side = cs_section(a,b,8.0,56.0,72.0,1.0)
+    assert side > 0.375 && side < 0.5
+    a.y = 9.0
+    assert cs_section(a,b,8.0,56.0,72.0,1.0) == 1.0
+    a = wire.GameShot { z:104.0,vz:-128.0 }
+    assert cs_section(a,b,8.0,56.0,72.0,1.0) == 0.25
+}
+
+test "CS each firearm discharges with finite spread, cadence and stock" {
+    for w in 1..29u8 {
+        let slot = wire.cs_slot(w)
+        if slot != 1 && slot != 2 { continue }
+        let f = cs_player()
+        f.requested = w
+        let _ = f.cs_trigger(1,0)
+        let spec = gun(1,w)
+        let at: u64 = 256
+        assert f.p.weapon == w && f.rounds[w.to_u64()] == spec.clip
+        assert f.cs_trigger(at,64)
+        assert f.rounds[w.to_u64()] == spec.clip-1
+        assert f.ready > at && !f.cs_trigger(at+1,64)
+        assert f.cs.spread >= 0.0 && f.cs.spread < 1.0
+        assert (f.cs.up > 0.0 || w == 10) && f.cs.up < 16.0
+        assert wire.cs_reserve(wire.GamePlayer { owned:f.cs_snapshot() }) == f.cs.reserve[w.to_u64()]
+    }
+}
+
+test "CS flash uses eye distance, leaves health alone and expires in snapshots" {
+    let s = Sim { game:1, terrain:cs_test_floor()? }
+    s.spawns.push(wire.Body { x:0.0,y:0.0,z:0.0 })
+    s.angles.push(0.0)
+    s.join(1)
+    let m = Missile { owner:0, expires:1, damage:0, shot:wire.GameShot { weapon:27,x:256.0,z:64.0 } }
+    s.blast(m,s.people.len())
+    let expiry = s.people[0].blind
+    assert expiry == 1556
+    assert s.people[0].p.health == 100 && s.people[0].p.armor == 100
+    for tick in [expiry-1,expiry] {
+        s.now = tick
+        let frame = wire.decode_frame(s.snapshot()) ?? wire.GameFrame {}
+        assert (frame.players[0].flags&64 != 0) == (tick < expiry)
+    }
+}
+
+test "CS speed limits, crouch, jump cap and stamina survive weapon changes" {
+    let t = cs_test_floor()?
+    for w in 1..29u8 {
+        let speed = wire.run_speed(1,1,w,0,false)
+        let walk = wire.run_speed(1,1,w,512,false)
+        assert speed > 0.0 && walk > 0.0 && walk < speed
+        let b = wire.Body { x:0.0,y:0.0,z:0.0, ground:true, vx:512.0 }
+        t.cs_move(mut b,0.0,0.0,16,speed)
+        assert !b.ground && b.vx < speed && b.cs_fatigue > 0
+        let fatigue = b.cs_fatigue
+        t.cs_move(mut b,0.0,0.0,32,walk)
+        assert b.duck && b.cs_fatigue == fatigue-1
+    }
+}
+
+test "CS suppressed mode has a deadline and follows only its equipped gun" {
+    let f = cs_player()
+    f.pressed = 128
+    f.actions(1,1)
+    assert f.alternate() && !f.cs_trigger(2,64)
+    f.pressed = 0
+    assert f.cs_trigger(f.ready,64)
+    f.requested = 2
+    assert !f.cs_trigger(512,0) && !f.alternate()
+    f.requested = 4
+    assert !f.cs_trigger(768,0) && f.alternate()
+}
+
+test "CS measured acceleration stop and scoped movement" {
+    let t = cs_test_floor()?
+    let b = wire.Body { x:0.0,y:0.0,z:0.0,ground:true }
+    for i in 1..53 {
+        t.cs_move(mut b,0.0,0.0,1,250.0)
+        if i == 1 { assert b.vx == 9.765625 }
+        if i < 52 { assert b.vx < 250.0 }
+    }
+    assert b.vx == 250.0
+    for _ in 0..70 { t.cs_move(mut b,0.0,0.0,0,250.0) }
+    assert b.vx == 0.0
+    assert wire.run_speed(1,1,22,128,false) == 200.0
+}
+
+test "CS submerged lungs reset at the surface and drowning bypasses armor" {
+    let s = Sim { game:1, terrain:wire.Terrain.new([])? }
+    s.terrain.cs_zone(wire.Body { x:-128.0,y:-128.0,z:-128.0 },wire.Body { x:128.0,y:128.0,z:128.0 },true)?
+    s.people.push(cs_player())
+    s.cs_breathe(0)
+    s.now = 1535; s.cs_breathe(0)
+    assert s.people[0].p.health == 100
+    s.now += 1; s.cs_breathe(0)
+    s.now += 128; s.cs_breathe(0)
+    assert s.people[0].p.health == 93 && s.people[0].p.armor == 100
+    s.people[0].b.z = 80.0
+    s.cs_breathe(0)
+    assert s.people[0].cs.air_until == 0
+}
+
+test "CS sniper crosses two separate wooden walls while metal stops it" {
+    let data = std.bytes.Bytes.new()
+    for x in [32.0f32,64.0] {
+        data.push_u32_le(6)
+        for v in [-1.0f32,0.0,0.0,-x,1.0,0.0,0.0,x+8.0,
+                   0.0,-1.0,0.0,64.0,0.0,1.0,0.0,64.0,
+                   0.0,0.0,-1.0,64.0,0.0,0.0,1.0,64.0] { data.push_u32_le(v.to_bits()) }
+    }
+    let s = Sim { game:1,terrain:wire.Terrain.new(data)? }
+    for x in [32.0f32,64.0] { s.surfaces.push(CsSurface { kind:87,v:[x,-64.0,-64.0,x,64.0,64.0,1.0,0.0,0.0,x] }) }
+    let f = cs_player()
+    f.b.x = 128.0
+    s.people.push(move f)
+    let a = wire.GameShot { weapon:5,vx:256.0,z:32.0 }
+    // Full power carries it 45 units on, clean past the second wall.
+    let through = s.cs_round(a,256.0,1,115,0.99)
+    assert through.len() == 1 && through[0].person == 0 && through[0].damage == 67
+    // Metal leaves 45 a power of 6, not enough for an eight unit cell in one
+    // go, but the cell opens onto air behind it.
+    s.surfaces[0].kind = 77
+    through = s.cs_round(a,256.0,1,115,0.99)
+    assert through.len() == 1 && through[0].damage < 20
+}
+
+test "CS an empty gun clicks while the trigger is held and reloads on release" {
+    let f = cs_player()
+    f.p.weapon = 3; f.rounds[3] = 0; f.ready = 0; f.cs.reserve[3] = 90
+    let clicks: u64 = 0
+    for now in 256..384u64 { let _ = f.cs_trigger(now,64); if f.cs.click == now { clicks += 1 } }
+    assert clicks == 5 && f.reload == 0
+    f.ready = 0
+    let _ = f.cs_trigger(400,0)
+    assert f.reload > 400
+    let g = cs_player()
+    g.p.weapon = 2; g.rounds[2] = 0; g.cs.reserve[2] = 0; g.ready = 0; g.pressed = 64
+    clicks = 0
+    for now in 256..384u64 { let _ = g.cs_trigger(now,64); g.pressed = 0; if g.cs.click == now { clicks += 1 } }
+    assert clicks == 1
+}
+
+test "CS flashlight drains, goes out by itself and charges again" {
+    let f = Fighter { p: wire.GamePlayer { health: 100, weapon: 3 }, b: wire.Body { x: 0.0, y: 0.0, z: 0.0 }, cmd: wire.GameInput {}, score: 0 }
+    f.requested = 32
+    let _ = f.cs_trigger(1,0)
+    assert f.cs.lamp && f.cs.charge == 100
+    for t in 2u64..16000 { let _ = f.cs_trigger(t,0) }
+    assert !f.cs.lamp && f.cs.charge > 0
+    for t in 16000u64..20000 { let _ = f.cs_trigger(t,0) }
+    assert f.cs.charge == 100
+}
+
+test "CS bodies carry who killed them and with what" {
+    let f = Fighter { p: wire.GamePlayer { health: 0, weapon: 3 }, b: wire.Body { x: 0.0, y: 0.0, z: 0.0 }, cmd: wire.GameInput {}, score: 0 }
+    f.cs.killer = 513; f.cs.cause = 9; f.cs.head = true
+    let v = f.cs_snapshot()
+    assert (v>>40)&65535 == 513 && (v>>32)&255 == 9 && v&wire.CS_HEAD != 0
+}
+
+priv fn cs_test_ghost(s: Sim) -> bool { match wire.decode_frame(s.snapshot()) { .Some(f) => f.players[0].owned&wire.CS_GHOST != 0, .None => false } }
+
+test "CS dead stay down while a key is held, may look around after three seconds and rise when it is let go" {
+    let s = Sim { game: 1, terrain: cs_test_floor()?, spawns: [wire.Body { x: 0.0, y: 0.0, z: 0.0 }], angles: [0.0] }
+    s.join(1); s.join(2)
+    s.people[0].cmd.buttons = 1
+    s.apply_damage(0,1,999,3,false)
+    assert s.people[0].p.health == 0
+    for _ in 0..498u64 { s.tick() }
+    assert s.people[0].p.health == 0 && !cs_test_ghost(s)
+    s.tick()
+    assert cs_test_ghost(s)
+    s.people[0].cmd.buttons = 0
+    s.tick()
+    assert s.people[0].p.health == 100 && !cs_test_ghost(s)
+}

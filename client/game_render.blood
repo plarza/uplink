@@ -1,0 +1,823 @@
+/// A map owns the uploaded geometry, textures and pipeline. The host owns the layer and device.
+namespace gamerender
+
+pub shareable extern service Metal {
+    @objc("newLibraryWithFile:error:") fn compiled(device: mac.Obj,path: mac.Obj,mut err: mac.Out) -> Option<mac.Obj>;
+    fn nap(us: u32) -> i32 = "usleep";
+    fn sky_time() -> f64 = "CACurrentMediaTime";
+    fn decode_all(n: u64, queue: u64, jobs: mac.Obj, work: std.ffi.CFn<fn(mac.Obj, u64) -> ()>) = "dispatch_apply_f";
+    @c_symbol("uplink_texture_decode") fn decode_worker() -> std.ffi.CFn<fn(mac.Obj, u64) -> ()>;
+    @objc_class("NSCache") fn cache_class() -> mac.Obj;
+    @objc_class("NSLock") fn lock_class() -> mac.Obj;
+    @objc("lock") fn hold(l: mac.Obj);
+    @objc("unlock") fn let_go(l: mac.Obj);
+    @objc("isEqualToString:") fn same(a: mac.Obj, b: mac.Obj) -> bool;
+    @objc("setTotalCostLimit:") fn limit(cache: mac.Obj, bytes: u64);
+    @objc("setObject:forKey:cost:") fn store(cache: mac.Obj, texture: mac.Obj, key: mac.Obj, cost: u64);
+    @objc("stringByStandardizingPath") fn standard(path: mac.Obj) -> mac.Obj;
+    @objc("lastPathComponent") fn leaf(path: mac.Obj) -> mac.Obj;
+    @objc_class("NSFileManager") fn files_class() -> mac.Obj;
+    @objc("defaultManager") fn files(c: mac.Obj) -> mac.Obj;
+    @objc("contentsOfDirectoryAtPath:error:") fn entries(f: mac.Obj, path: mac.Obj, err: u64) -> Option<mac.Obj>;
+    @objc_class("NSData") fn data_class() -> mac.Obj;
+    @c_symbol("uplink_texture_numbers") fn numbers_worker() -> std.ffi.CFn<fn(mac.Obj, u64) -> ()>;
+    @c_symbol("uplink_ahead") fn ahead_worker() -> std.ffi.CFn<fn(mac.Obj, u64) -> ()>;
+    @objc("removeObjectForKey:") fn forget(c: mac.Obj, key: mac.Obj);
+    @c_symbol("uplink_shape_part") fn shape_worker() -> std.ffi.CFn<fn(mac.Obj, u64) -> ()>;
+    @objc("dataWithBytes:length:") fn words(c: mac.Obj, @ptr b: [u32], n: u64) -> mac.Obj;
+    @objc_class("NSMutableData") fn mutable_data() -> mac.Obj;
+    @objc("appendData:") fn append(d: mac.Obj, more: mac.Obj);
+    @objc("newBufferWithLength:options:") fn blank(d: mac.Obj, n: u64, options: u64) -> Option<mac.Obj>;
+    @objc("newBufferWithBytes:length:options:") fn data_room(d: mac.Obj, b: std.ffi.MutPtr<u8>, n: u64, options: u64) -> Option<mac.Obj>;
+    @objc("newBufferWithBytes:length:options:") fn word_room(d: mac.Obj, @ptr b: [u32], n: u64, options: u64) -> Option<mac.Obj>;
+    @objc("newBufferWithBytes:length:options:") fn float_room(d: mac.Obj, @ptr b: [f32], n: u64, options: u64) -> Option<mac.Obj>;
+    @objc("newComputePipelineStateWithFunction:error:") fn compute_pipe(d: mac.Obj, f: mac.Obj, mut err: mac.Out) -> Option<mac.Obj>;
+    @objc("computeCommandEncoderWithDispatchType:") fn compute(cmd: mac.Obj, how: u64) -> Option<mac.Obj>;
+    @objc("setComputePipelineState:") fn use_compute(e: mac.Obj, p: mac.Obj);
+    @objc("setBuffer:offset:atIndex:") fn compute_buffer(e: mac.Obj, b: mac.Obj, offset: u64, i: u64);
+    @objc("setThreadgroupMemoryLength:atIndex:") fn local(e: mac.Obj, n: u64, i: u64);
+    @objc("dispatchThreadgroups:threadsPerThreadgroup:") fn dispatch(e: mac.Obj, move groups: Extent, move threads: Extent);
+    @objc("memoryBarrierWithScope:") fn barrier(e: mac.Obj, scope: u64);
+    @objc("copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:")
+    fn copy_level(e: mac.Obj, b: mac.Obj, at: u64, row: u64, whole: u64, move size: Extent, t: mac.Obj, slice: u64, level: u64, move to: Origin);
+    @objc("status") fn finished(cmd: mac.Obj) -> u64;
+    @objc("dataWithBytes:length:") fn data_of(c: mac.Obj, @ptr b: [u8], n: u64) -> mac.Obj;
+    @objc("dataWithContentsOfFile:") fn data(c: mac.Obj, path: mac.Obj) -> Option<mac.Obj>;
+    @objc("contents") fn room(buffer: mac.Obj) -> std.ffi.MutPtr<u8>;
+    @objc("bytes") fn bytes(d: mac.Obj) -> std.ffi.MutPtr<u8>;
+    @objc("stringWithContentsOfFile:encoding:error:") fn text(c: mac.Obj, path: mac.Obj, encoding: u64, error: u64) -> Option<mac.Obj>;
+    fn decode(@ptr mut dst: [u8], room: std.ffi.CSize, src: std.ffi.MutPtr<u8>, n: std.ffi.CSize, scratch: u64, how: u32) -> std.ffi.CSize = "compression_decode_buffer";
+    @objc_class("MTLDepthStencilDescriptor") fn depth_class() -> mac.Obj;
+    @objc("setFrontFacingWinding:") fn winding(e: mac.Obj, way: u64);
+    @objc("setDepthAttachmentPixelFormat:") fn depth_format(d: mac.Obj, format: u64);
+    @objc("setCullMode:") fn cull(e: mac.Obj, mode: u64);
+    @objc("setDepthCompareFunction:") fn compare(d: mac.Obj, mode: u64);
+    @objc("setDepthWriteEnabled:") fn write_depth(d: mac.Obj, enabled: bool);
+    @objc("newDepthStencilStateWithDescriptor:") fn state(device: mac.Obj, d: mac.Obj) -> Option<mac.Obj>;
+    @objc("setDepthStencilState:") fn use_depth(e: mac.Obj, d: mac.Obj);
+    @objc("depthAttachment") fn depth(pass: mac.Obj) -> mac.Obj;
+    @objc("setClearDepth:") fn clear(a: mac.Obj, value: f64);
+    @objc("width") fn width(t: mac.Obj) -> u64;
+    @objc("height") fn height(t: mac.Obj) -> u64;
+    @objc("blitCommandEncoder") fn blit(cmd: mac.Obj) -> Option<mac.Obj>;
+    @objc("generateMipmapsForTexture:") fn mipmaps(e: mac.Obj, t: mac.Obj);
+    @objc("replaceRegion:mipmapLevel:withBytes:bytesPerRow:") fn upload(t: mac.Obj, move r: mac.Region, level: u64, bytes: std.ffi.MutPtr<u8>, row: u64);
+    fn source(data: mac.Obj, options: u64) -> Option<mac.Obj> = "CGImageSourceCreateWithData";
+    @objc("dataWithContentsOfFile:options:error:") fn mapped(cls: mac.Obj, path: mac.Obj, options: u64, err: u64) -> Option<mac.Obj>;
+    @objc("subdataWithRange:") fn slice_bytes(data: mac.Obj, move range: mac.Span) -> mac.Obj;
+    fn image(src: mac.Obj, index: u64, options: u64) -> Option<mac.Obj> = "CGImageSourceCreateImageAtIndex";
+    fn release(obj: mac.Obj) = "CFRelease";
+    fn wide(i: mac.Obj) -> std.ffi.CSize = "CGImageGetWidth";
+    fn tall(i: mac.Obj) -> std.ffi.CSize = "CGImageGetHeight";
+    fn paint(c: mac.Obj, move rect: mac.Rect, i: mac.Obj) = "CGContextDrawImage";
+    fn sin(angle: f32) -> f32 = "sinf";
+    fn cos(angle: f32) -> f32 = "cosf";
+}
+
+@derive(Copy) pub struct Pose {
+    // Seen through a portal the eye is no longer yaw, pitch and roll: forward, left and up
+    // are given whole, with the plane nothing nearer than may be drawn.
+    pub turned: bool = false, pub mirrored: bool = false
+    pub axes: [f32; 9] = [0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0], pub plane: [f32; 4] = [0.0,0.0,0.0,1.0]
+    pub roll: f32 = 0.0
+    pub flags: u16 = 0, pub speed: f32 = 0.0, pub projection: f32 = 1.0
+    pub x: f32, pub y: f32, pub z: f32, pub yaw: f32, pub pitch: f32, pub color: u32 = 0xff6030, pub role: u8 = 1, pub kind: u8 = 0, pub id: u16 = 0
+}
+@derive(Copy) struct Material { paint: mac.Obj, light: mac.Obj }
+@derive(Copy) struct Batch { id: u64 = 0, first: u64, count: u64, material: Material, ball: [f32; 4] = [0.0; 4] }
+@derive(Copy) struct Model { normals: Option<mac.Obj> = .None, motion: Option<mac.Obj> = .None, vertices: u64 = 0, mesh: mac.Obj, first: u64, end: u64, scale: f32 = 1.0 }
+priv const CACHE: std.ffi.CStr = c"uplink.game.textureCache"
+
+/// A pressure-evictable cache shared by maps on the same GPU. Active scenes
+/// also own their textures independently, including during eviction.
+priv fn shared(device: mac.Obj) -> mac.Obj needs { mac.Sys, Metal } {
+    let old = mac.Sys.kept(device, CACHE)
+    if old != 0 { return mac.from_id(old) }
+    let cache = mac.Sys.new(Metal.cache_class())
+    Metal.limit(cache, 268435456)
+    mac.Sys.keep(device, CACHE, cache.id(), 1)
+    mac.Sys.release(cache)
+    cache
+}
+
+pub struct Renderer {
+    // Where the pass looks from, and how far it sees to each side.
+    seer: Pose = Pose { x: 0.0, y: 0.0, z: 0.0, yaw: 0.0, pitch: 0.0 }, sides: [f32; 11] = [0.0; 11]
+    q3_status: Q3Status = Q3Status {}
+    arena: Option<Arena> = .None
+    lighting: Option<mac.Obj> = .None, flare: Option<mac.Obj> = .None, daylight: Vec<u8> = []
+    lights: Vec<u8> = []
+    // Opened only to have its images decoded, and abandoned once another map is wanted.
+    warming: bool = false, dir: str = ""
+    // What the map fragment programs read at buffer 0, to put back after others used it.
+    tone: std.bytes.Bytes
+    windows: Vec<Window> = [], glass: Option<mac.Obj> = .None, shown: Option<u64> = .None
+    brushes: Vec<u8> = [], paths: Vec<u8> = []
+    program: Option<mac.Obj> = .None, overlay: Option<mac.Obj> = .None, epoch: f64 = 0.0
+    starts: Map<u64,u64>, ends: Map<u64,u64>, layers: Vec<Layer>, frames: Vec<Material>
+    arms: ArmPose = ArmPose {}
+    cs_view: CsView = CsView {}
+    figures: CsFigures = CsFigures {}, props: CsProps = CsProps {}
+    soldiers: EtSoldiers = EtSoldiers {}
+    cs_overlay: CsOverlay = CsOverlay {}
+    chat: ChatInk = ChatInk {}
+    sprays: Sprays = Sprays {}
+    ghost: CsGhost = CsGhost {}, overview: CsOverview = CsOverview {}
+    /// Command buffers still drawing textures, and the textures to share once they are done.
+    drawing: Vec<mac.Obj> = []
+    drawn: Vec<(str,mac.Obj)> = []
+    bank_key: str = ""
+    bank: Option<mac.Obj> = .None
+    sky: Option<Sky> = .None, hud: Option<Hud> = .None, fx: Option<Effects> = .None
+    cache: mac.Obj, loaded: Map<str, mac.Obj>, pending: Vec<(str, mac.Obj)>, world: u64, actors: Map<u64, Model>, buffers: Vec<mac.Obj>,
+    device: mac.Obj, queue: mac.Obj, pipeline: mac.Obj, state: mac.Obj, mesh: mac.Obj,
+    scratch: std.bytes.Bytes, depth: Option<mac.Obj>, textures: Vec<mac.Obj>, batches: Vec<Batch>
+}
+
+pub fn close(move r: Renderer) needs { mac.Sys } {
+    if r.sky is .Some(s) { close_sky(s) }
+    if r.cs_overlay.scope is .Some(t) { mac.Sys.release(t) }
+    if move r.arena is .Some(q) { arena_close(move q) }
+    if r.q3_status.sheet is .Some(t) { mac.Sys.release(t) }
+    if r.cs_overlay.sheet is .Some(t) { mac.Sys.release(t) }
+    r.chat.close()
+    r.sprays.close()
+    r.overview.close()
+    if r.hud is .Some(h) { close_hud(h) }
+    if move r.fx is .Some(fx) { close_effects(move fx) }
+    if r.depth is .Some(t) { mac.Sys.release(t) }
+    if r.glass is .Some(t) { mac.Sys.release(t) }
+    for c in r.drawing { mac.Sys.wait_done(c); mac.Sys.release(c) }
+    for t in r.textures { mac.Sys.release(t) }
+    for b in r.buffers { mac.Sys.release(b) }
+    mac.Sys.release(r.mesh)
+    mac.Sys.release(r.state)
+    mac.Sys.release(r.pipeline)
+    if r.flare is .Some(p) { mac.Sys.release(p) }
+    mac.Sys.release(r.queue)
+}
+
+priv fn read_mesh(dir: str) -> Vec<u8> needs { mac.Sys, Metal } fails { wire.Bad } {
+    if ahead_take("$dir/mesh.bin.lzma") is .Some(b) { return move b }
+    if Metal.data(Metal.data_class(), mac.text("$dir/mesh.bin")) is .Some(data) {
+        let n = mac.Sys.length(data)
+        let out = Vec.filled(n, 0u8)
+        if n > 0 { let _ = mac.Sys.copy_out(mut out, Metal.bytes(data), mac.size(n)) }
+        return move out
+    }
+    let .Some(data) = Metal.data(Metal.data_class(), mac.text("$dir/mesh.bin.lzma")) else { fail wire.Bad { why: "missing mesh in $dir" } }
+    uplink.decode_asset(data)?
+}
+
+priv fn load(mut r: Renderer, dir: str, bytes: [u8], prepared: str) needs { mac.Sys, Metal } fails { wire.Bad } {
+    let table = prepared.clone()
+    if table.is_empty() {
+        let .Some(file) = Metal.text(mac.Sys.c_string(), mac.text("$dir/materials.tsv"), 4, 0) else { fail wire.Bad { why: "missing materials in $dir" } }
+        table = mac.read_text(file)
+    }
+    let cache = material_textures(mut r, dir, table)?
+    let materials: Vec<Material> = []
+    for line in table.lines() {
+        if line.is_empty() { continue }
+        let pair: Vec<str> = line.split("\t")
+        if pair.len() != 2 { fail wire.Bad { why: "bad material in $dir" } }
+        let .Some(paint) = cache.lookup(pair[0]) else { fail wire.Bad { why: "missing paint in $dir" } }
+        let .Some(light) = cache.lookup(pair[1]) else { fail wire.Bad { why: "missing light in $dir" } }
+        materials.push(Material { paint, light })
+    }
+    place(mut r,dir,bytes,materials)?
+}
+
+priv fn place(mut r: Renderer, dir: str, bytes: [u8], materials: [Material]) needs { mac.Sys, Metal } fails { wire.Bad } {
+    if r.batches.is_empty() && !dir.contains("/actors/") { read_layers(mut r,dir,materials)? }
+    let start: u64 = 0
+    while start < bytes.len() {
+        let id = std.bytes.load_u32_le(bytes, start + 28).to_u64()
+        if id >= materials.len() { fail wire.Bad { why: "unknown material $id in $dir" } }
+        let end = start + 96
+        while end < bytes.len() && std.bytes.load_u32_le(bytes, end + 28).to_u64() == id { end += 96 }
+        if r.sky is .Some(_) && legacy_sky(bytes, start, end) { start = end; continue }
+        r.batches.push(Batch { id, first: start / 32, count: (end - start) / 32, material: materials[id], ball: ball(bytes,start,end) })
+        start = end
+    }
+}
+
+// The middle of some corners and how far the farthest stands from it.
+fn ball(bytes: [u8], start: u64, end: u64) -> [f32; 4] {
+    let (low,high) = ([1.0e9f32; 3],[-1.0e9f32; 3])
+    let at = start
+    while at < end {
+        for k in 0..3u64 { let v = brush_float(bytes,at+4*k); low[k] = std.f32.min(low[k],v); high[k] = std.f32.max(high[k],v) }
+        at += 32
+    }
+    let (x,y,z) = (high[0]-low[0],high[1]-low[1],high[2]-low[2])
+    [(low[0]+high[0])*0.5,(low[1]+high[1])*0.5,(low[2]+high[2])*0.5,0.5*std.f32.sqrt(x*x+y*y+z*z)]
+}
+/// Is all within `reach` of here outside this pass's view?
+fn Renderer.unseen(r: Renderer, x: f32, y: f32, z: f32, reach: f32) -> bool { arena_outside(r.seer,r.sides,bone(x,y,z),reach) }
+/// How far a model reaches from where it stands, however it is turned.
+fn Renderer.reach(r: Renderer, m: Model) -> f32 {
+    let far = 0.0f32
+    for i in m.first..m.end { let b = r.batches[i].ball; far = std.f32.max(far,std.f32.sqrt(b[0]*b[0]+b[1]*b[1]+b[2]*b[2])+b[3]) }
+    far
+}
+
+priv fn upload(mut r: Renderer) needs { mac.Sys, Metal } fails { wire.Bad } {
+    if r.pending.is_empty() { return }
+    let .Some(cmd) = mac.Sys.commands(r.queue) else { fail wire.Bad { why: "cannot start texture upload" } }
+    let .Some(blit) = Metal.blit(cmd) else { fail wire.Bad { why: "cannot encode texture upload" } }
+    for entry in r.pending { let t = entry.1; if Metal.width(t) > 1 || Metal.height(t) > 1 { Metal.mipmaps(blit, t) } }
+    mac.Sys.end_encoding(blit)
+    mac.Sys.commit(cmd)
+    // Other renderers may use another queue. `finish_textures` waits, then shares them.
+    r.drawing.push(mac.Sys.retain(cmd))
+    for entry in std.mem.take(mut r.pending) { r.drawn.push(entry.clone()) }
+}
+
+priv fn actors(mut r: Renderer, dir: str, players_only: bool) needs { mac.Sys, Metal } fails { wire.Bad } {
+    let map = std.num.parse_u64(mac.read_text(Metal.leaf(mac.text(dir)))) ?? 0
+    let root = "$dir/../actors/${map / 256}"
+    let .Some(names) = Metal.entries(Metal.files(Metal.files_class()), mac.text(root), 0) else { return }
+    let pending: Vec<(str,u64,u64,Option<mac.Obj>,str)> = []
+    if map/256 == 2 && !players_only { r.soldiers.load(dir) }
+    let et_rigged = r.soldiers.rig.is_some()
+    for i in 0..mac.Sys.count(names) {
+        let name = mac.read_text(mac.Sys.at(names, i))
+        let gun = name.starts_with("gun")
+        let base: u64 = if name.starts_with("arm") { 2048 } else if name.starts_with("held") { 1024 } else if gun { 256 } else if name.starts_with("item") { 512 } else if name.starts_with("missile") { 768 } else if name.starts_with("player") { 0 } else if name.starts_with("head") { 3072 } else if name.starts_with("hold") { 4096 } else if name.starts_with("body") { 5120 } else { continue }
+        if base == 0 && et_rigged { continue }
+        if players_only && base != (if map/256 == 2 { 3072 } else { 0 }) && name != "held3" && name != "held4" { continue }
+        let offset: u64 = if gun || base == 2048 { 3 } else if base == 512 || base == 1024 || base >= 3072 { 4 } else if base == 768 { 7 } else { 6 }
+        let id = std.num.parse_u64(name[offset..name.len()].clone()) ?? 0
+        if id == 0 || id > 255 { continue }
+        let path = "$root/$name"
+        let studio: Option<mac.Obj> = if gun && map/256 == 1 { Metal.data(Metal.data_class(),mac.text("$root/view$id/studio.lzma")) } else { .None }
+        if studio.is_some() { path = "$root/view$id" }
+        pending.push((path.clone(),base,id,studio,name.clone()))
+    }
+    // Decode all skins in a single dispatch. Per-model loads below hit
+    // the renderer-local table even when the shared cache was cold.
+    let skins: Vec<(str,str)> = []
+    for job in pending {
+        let path = job.0
+        let .Some(file) = Metal.text(mac.Sys.c_string(),mac.text("$path/materials.tsv"),4,0) else { fail wire.Bad { why: "missing materials in $path" } }
+        skins.push((path.clone(),mac.read_text(file)))
+    }
+    let _ = prepare_textures(mut r,skins)?
+    for index in 0..pending.len() {
+        let (path,base,id,studio,name) = pending[index]
+        let gun = base == 256
+        let pool = mac.Sys.pool_push()
+        defer mac.Sys.pool_pop(pool)
+        let bytes = read_mesh(path)?
+        if bytes.is_empty() || bytes.len() % 96 != 0 { fail wire.Bad { why: "invalid model $name" } }
+        let first = r.batches.len()
+        load(mut r, path, bytes,skins[index].1)?
+        let .Some(mesh) = mac.Sys.buffer(r.device, bytes, bytes.len(), 0) else { fail wire.Bad { why: "cannot upload $name" } }
+        r.buffers.push(mesh)
+        // Packs normalize forward length. Bound the cross-section of
+        // short, wide objects (grenades, medkits) in the viewmodel too.
+        let extent = 4.0f32
+        if gun {
+            for v in 0..(bytes.len() / 32) {
+                let y = std.f32.from_bits(std.bytes.load_u32_le(bytes, v * 32 + 4))
+                let z = std.f32.from_bits(std.bytes.load_u32_le(bytes, v * 32 + 8))
+                extent = std.f32.max(extent, std.f32.max(std.f32.abs(y), std.f32.abs(z)))
+            }
+        }
+        let vertices = bytes.len() / 32
+        let facing = exact_normals(path,vertices) ?? smooth_normals(bytes)
+        let normals = mac.Sys.buffer(r.device,facing,facing.len(),0)
+        if normals is .Some(b) { r.buffers.push(b) }
+        let motion: Option<mac.Obj> = .None
+        if base == 2048 {
+            let .Some(data) = Metal.data(Metal.data_class(),mac.text("$path/rig.lzma")) else { fail wire.Bad { why: "missing rig $name" } }
+            let anim = uplink.decode_asset(data)?
+            if !valid_rig(anim,bytes) { fail wire.Bad { why: "invalid rig $name" } }
+            let .Some(t) = mac.Sys.buffer(r.device,anim,anim.len(),0) else { fail wire.Bad { why: "cannot upload rig $name" } }
+            motion = .Some(t)
+            r.buffers.push(t)
+        }
+        if studio is .Some(data) {
+            let anim = uplink.decode_asset(data)?
+            if !cs_studio_valid(anim,bytes) { fail wire.Bad { why: "invalid Studio clip $name" } }
+            let .Some(t) = mac.Sys.buffer(r.device,anim,anim.len(),0) else { fail wire.Bad { why: "cannot upload $name clips" } }
+            motion = .Some(t); r.buffers.push(t)
+        } else if base == 0 && (map/256 == 1 || (map/256 == 3 && Metal.data(Metal.data_class(),mac.text("$path/rig.bin")).is_some())) { r.figures.load(id,path)? }
+        else if base == 0 || (base == 512 && map/256 == 2) {
+            if Metal.data(Metal.data_class(),mac.text("$path/motion.bin.lzma")) is .Some(data) {
+                let anim = uplink.decode_asset(data)?
+                let frames: u64 = if base == 512 { 382 } else if map < 256 { 49 } else { 32 }
+                if anim.len() != frames * vertices * 6 { fail wire.Bad { why: "animation mismatch for $name" } }
+                if mac.Sys.buffer(r.device,anim,anim.len(),0) is .Some(t) { motion = .Some(t); r.buffers.push(t) }
+            }
+        }
+        r.actors.insert(base + id, Model { normals, mesh, motion, vertices, first, end: r.batches.len(), scale: 4.0 / extent })
+    }
+}
+
+// App bundles contain one offline library. Tests and bare executables
+// retain the source path and use exactly the same programs.
+fn game_library(device: mac.Obj,source: str,mut err: mac.Out) -> Option<mac.Obj> needs { mac.Sys, Metal } {
+    // Title-specific variants with preprocessor defines have distinct entry points.
+    let key: std.ffi.CStr = c"uplink.game.metalLibrary"
+    let cached = mac.Sys.kept(device,key)
+    if cached != 0 { return .Some(mac.Sys.retain(mac.from_id(cached))) }
+    if mac.Sys.resources(mac.Sys.bundle(mac.Sys.c_bundle())) is .Some(root) {
+        let path = mac.read_text(root)
+        if Metal.compiled(device,mac.text("$path/arena.metallib"),mut err) is .Some(lib) {
+            mac.Sys.keep(device,key,lib.id(),1)
+            return .Some(lib)
+        }
+    }
+    mac.Sys.library(device,mac.text(source),.None,mut err)
+}
+
+priv fn pipeline(device: mac.Obj, blend: u64) -> mac.Obj needs { mac.Sys, Metal } fails { wire.Bad } {
+    let cache = shared(device)
+    let key = mac.text("uplink.world.blend.$blend")
+    if mac.Sys.get(cache,key) is .Some(pipe) { return mac.Sys.retain(pipe) }
+    let err = mac.Out { raw: 0 }
+    let .Some(lib) = game_library(device,SOURCE,mut err) else { fail wire.Bad { why: "arena shader compilation failed" } }
+    defer mac.Sys.release(lib)
+    let d = mac.Sys.new(mac.Sys.c_pipeline())
+    defer mac.Sys.release(d)
+    let .Some(v) = mac.Sys.function(lib, mac.text("arena")) else { fail wire.Bad { why: "missing vertex shader" } }
+    defer mac.Sys.release(v)
+    let .Some(f) = mac.Sys.function(lib, mac.text(if blend >= 32 { "layered" } else if blend == 16 { "solid" } else { "surface" })) else { fail wire.Bad { why: "missing fragment shader" } }
+    defer mac.Sys.release(f)
+    mac.Sys.set_vertex(d, v)
+    mac.Sys.set_fragment(d, f)
+    mac.Sys.set_format(mac.Sys.slot(mac.Sys.attachments(d), 0), 80)
+    if blend != 0 && blend < 16 {
+        let a = mac.Sys.slot(mac.Sys.attachments(d),0)
+        mac.Sys.set_blend(a,true)
+        // MTLBlendFactor for each blend code of the stage table, source then destination.
+        let from = [1u64,1,4,6,4,1,6,7,6,2,5,6,0,0,0,1]
+        let onto = [1u64,1,5,0,1,5,1,1,2,6,4,4,3,5,4,4]
+        mac.Sys.set_src_rgb(a,from[blend])
+        mac.Sys.set_dst_rgb(a,onto[blend])
+    }
+    Metal.depth_format(d, 252)
+    let .Some(p) = mac.Sys.pipeline(device, d, mut err) else { fail wire.Bad { why: "cannot build arena pipeline" } }
+    Metal.store(cache,p,key,1)
+    p
+}
+
+pub fn open(device: mac.Obj, dir: str) -> Renderer needs { mac.Sys, Metal } fails { wire.Bad } {
+    // The map a menu made ready is handed over whole.
+    if take_spare(device,.Some(dir.clone())) is .Some(r) { return move r }
+    // Being made ready at this moment: it will be done before a second start would.
+    while warming_now(device,dir) {
+        Metal.nap(500)
+        if take_spare(device,.Some(dir.clone())) is .Some(r) { return move r }
+    }
+    open_map(device,dir,false)?
+}
+
+priv fn open_map(device: mac.Obj, dir: str, warming: bool) -> Renderer needs { mac.Sys, Metal } fails { wire.Bad } {
+    let pool = mac.Sys.pool_push()
+    defer mac.Sys.pool_pop(pool)
+    ahead(dir)
+    let data = read_mesh(dir)?
+    if data.is_empty() || data.len() % 96 != 0 { fail wire.Bad { why: "incomplete triangles in $dir" } }
+    build_renderer(device,dir,data,false,warming)?
+}
+
+/// Load player models only. Pass a numeric map directory under Games.
+pub fn open_preview(device: mac.Obj,dir: str) -> Renderer needs { mac.Sys, Metal } fails { wire.Bad } {
+    let pool = mac.Sys.pool_push()
+    defer mac.Sys.pool_pop(pool)
+    let dummy = Vec.filled(32,0u8)
+    build_renderer(device,dir,dummy,true,false)?
+}
+
+/// A renderer with a mesh and nothing to paint it with yet.
+priv fn shell(device: mac.Obj,dir: str,data: [u8]) -> Renderer needs { mac.Sys, Metal } fails { wire.Bad } {
+    let d = mac.Sys.new(Metal.depth_class())
+    defer mac.Sys.release(d)
+    Metal.compare(d, 4)
+    Metal.write_depth(d, true)
+    let pipe = pipeline(device,0)?
+    let .Some(queue) = mac.Sys.queue(device) else { mac.Sys.release(pipe); fail wire.Bad { why: "no GPU queue" } }
+    let .Some(state) = Metal.state(device, d) else { mac.Sys.release(pipe); mac.Sys.release(queue); fail wire.Bad { why: "no depth state" } }
+    let .Some(mesh) = mac.Sys.buffer(device, data, data.len(), 0) else {
+        mac.Sys.release(pipe); mac.Sys.release(queue); mac.Sys.release(state)
+        fail wire.Bad { why: "cannot upload mesh" }
+    }
+    let r = Renderer { tone: std.bytes.Bytes.new(), starts: Map.new(), ends: Map.new(), layers: [], frames: [], cache: shared(device), loaded: Map.new(), pending: [], actors: Map.new(), buffers: [], world: 0, device, queue, pipeline: pipe, state, mesh, scratch: std.bytes.Bytes.with_capacity(4096), depth: .None, textures: [], batches: [] }
+    r.bank_key = mac.read_text(Metal.standard(mac.text("$dir/../textures.bin")))
+    r.bank = Metal.mapped(Metal.data_class(), mac.text("$dir/../textures.bin"), 8, 0)
+    move r
+}
+
+priv fn build_renderer(device: mac.Obj,dir: str,data: [u8],preview: bool,warming: bool) -> Renderer needs { mac.Sys, Metal } fails { wire.Bad } {
+    let r = shell(device,dir,data)?
+    r.warming = warming
+    r.dir = dir.clone()
+    if !preview {
+        open_lighting(mut r,dir) catch { wire.Bad { why } => { close(move r); fail wire.Bad { why } } }
+        open_props(mut r,dir) catch { wire.Bad { why } => { close(move r); fail wire.Bad { why } } }
+        r.sky = open_sky(device, dir)
+        r.windows = open_portals(dir)
+        load(mut r, dir, data,"") catch { wire.Bad { why } => { close(move r); fail wire.Bad { why } } }
+        r.world = r.batches.len()
+    }
+    let q3 = (std.num.parse_u64(mac.read_text(Metal.leaf(mac.text(dir)))) ?? 256) < 256
+    if q3 {
+        r.arena = arena_of(device,dir,data,preview,mut r)
+    }
+    if r.arena.is_none() { actors(mut r, dir, preview) catch { wire.Bad { why } => { close(move r); fail wire.Bad { why } } } }
+    if !preview {
+        r.hud = open_hud(device, dir)
+        if (std.num.parse_u64(mac.read_text(Metal.leaf(mac.text(dir)))) ?? 0) < 256 { r.q3_status.sheet = q3_sheet(device,dir) }
+        if (std.num.parse_u64(mac.read_text(Metal.leaf(mac.text(dir)))) ?? 0)/256 == 3 { r.cs_overlay.sheet = tfc_sheet(device,dir) }
+        if (std.num.parse_u64(mac.read_text(Metal.leaf(mac.text(dir)))) ?? 0)/256 == 1 { r.cs_overlay.sheet = cs_sheet(device,dir); r.cs_overlay.scope = cs_scope_texture(device,dir) }
+        r.fx = (try effects(device,dir)).ok()
+        if id_game(dir) == 2 || id_game(dir) == 1 { r.flare = (try pipeline(device,1)).ok() }
+    }
+    finish_textures(mut r) catch { wire.Bad { why } => { close(move r); fail wire.Bad { why } } }
+    r.bank = .None
+    r.loaded = Map.new()
+    move r
+}
+
+priv fn zbuffer(mut r: Renderer, w: u64, h: u64) -> Option<mac.Obj> needs { mac.Sys, Metal } {
+    if r.depth is .Some(t) {
+        if Metal.width(t) == w && Metal.height(t) == h { return .Some(t) }
+        mac.Sys.release(t)
+        r.depth = .None
+    }
+    let d = mac.Sys.describe_texture(mac.Sys.c_texture(), 252, w, h, false)
+    mac.Sys.set_usage(d, 4)
+    mac.Sys.set_storage(d, 3)
+    r.depth = mac.Sys.texture(r.device, d)
+    r.depth
+}
+
+priv fn vector(mut b: std.bytes.Bytes, x: f32, y: f32, z: f32, w: f32) {
+    b.push_u32_le(x.to_bits()); b.push_u32_le(y.to_bits())
+    b.push_u32_le(z.to_bits()); b.push_u32_le(w.to_bits())
+}
+priv const DEG: f32 = 0.01745329252
+
+priv fn camera(mut b: std.bytes.Bytes, e: mac.Obj, eye: Pose, aspect: f32) needs { mac.Sys, Metal } {
+    let (x, y) = (Metal.cos(eye.yaw * DEG), Metal.sin(eye.yaw * DEG))
+    let (c, s) = (Metal.cos(eye.pitch * DEG), Metal.sin(eye.pitch * DEG))
+    // 4:3 at 90 degrees horizontally, preserving vertical field on wide displays.
+    let scale = eye.projection * 4.0f32 / 3.0
+    let horizontal = scale * aspect
+    b.clear()
+    vector(mut b, eye.x, eye.y, eye.z, aspect)
+    if eye.turned {
+        let a = eye.axes
+        vector(mut b,-a[3]*horizontal,-a[4]*horizontal,-a[5]*horizontal,0.0)
+        vector(mut b,a[6]*scale,a[7]*scale,a[8]*scale,0.0)
+        vector(mut b,a[0],a[1],a[2],0.0)
+    } else if eye.roll != 0.0 {
+        let (cr,sr) = (Metal.cos(eye.roll*DEG),Metal.sin(eye.roll*DEG))
+        vector(mut b,(y*cr+x*s*sr)*horizontal,(-x*cr+y*s*sr)*horizontal,-c*sr*horizontal,0.0)
+        vector(mut b,(y*sr-x*s*cr)*scale,(-x*sr-y*s*cr)*scale,c*cr*scale,0.0)
+    } else {
+        vector(mut b, y * horizontal, -x * horizontal, 0.0, 0.0)
+        vector(mut b, -x * s * scale, -y * s * scale, c * scale, 0.0)
+    }
+    if !eye.turned { vector(mut b, x * c, y * c, s, 0.0) }
+    vector(mut b,eye.plane[0],eye.plane[1],eye.plane[2],eye.plane[3])
+    mac.vertex_bytes(e, b, b.len(), 1)
+    b.clear()
+    vector(mut b, 0.0, 0.0, 0.0, 0.0)
+    vector(mut b, 0.0, 0.0, 0.0, 0.0)
+    mac.vertex_bytes(e, b, 32, 2)
+    vector(mut b,0.0,0.0,0.0,0.0)
+    mac.vertex_bytes(e,b,48,5)
+    mac.fragment_bytes(e,b,16,0)
+    mac.fragment_bytes(e,b,48,2)
+    mac.vertex_bytes(e,b,48,7)
+    mac.vertex_bytes(e,b,48,8)
+}
+
+priv fn draw_mesh(e: mac.Obj, batches: [Batch], model: Model) needs { mac.Sys } {
+    mac.Sys.vertex_buffer(e, model.mesh, 0, 0)
+    if model.normals is .Some(n) { mac.Sys.vertex_buffer(e,n,0,8) }
+    for i in model.first..model.end {
+        let b = batches[i]
+        mac.Sys.use_texture(e, .Some(b.material.paint), 0)
+        mac.Sys.use_texture(e, .Some(b.material.light), 1)
+        mac.Sys.draw(e, 3, b.first, b.count, 1, 0)
+    }
+}
+
+priv fn models(mut r: Renderer, e: mac.Obj, scene: game_host.Scene, w: f32, h: f32) needs { mac.Sys, Metal } {
+    let weapon = scene.weapon
+    let v = scene.view
+    let time = Metal.sky_time()
+    let figures = cs_figures(mut r,e,scene,time) || et_soldiers(mut r,e,scene,time)
+    cs_props(mut r,e,scene,time)
+    for p in scene.players {
+        if figures && p.kind == 0 { continue }
+        if scene.game == 2 && p.kind == 2 && p.role >= 28 && (p.role < 82 || p.role > 84) { continue }
+        if scene.game == 1 && p.kind == 2 && p.role > 28 { continue }
+        r.scratch.clear()
+        if scene.game == 0 && p.kind == 1 { q3_item(mut r.scratch,p,time) }
+        else if scene.game == 3 && p.kind == 0 && p.role == 11 { vector(mut r.scratch,p.x,p.y,p.z+7.0,p.yaw*DEG) }
+        else { vector(mut r.scratch, p.x, p.y, p.z, p.yaw * DEG) }
+        let key = p.role.to_u64() + (if p.kind == 1 { 512 } else if p.kind == 2 { 768 } else { 0 })
+        let model = r.actors.lookup(key)
+        if p.kind == 0 && !model.is_some() { model = r.actors.lookup(1) }
+        // Room for what bobs or stands a little off its place.
+        if p.kind != 0 && r.unseen(p.x,p.y,p.z,(if model is .Some(m) { if m.motion.is_some() { 1.0e9 } else { r.reach(m) } } else { 32.0 })+32.0) { continue }
+        if model is .Some(m) {
+            if m.motion is .Some(t) {
+                let shot = p.flags & 4 != 0
+                let air = p.flags & 1 == 0
+                let moving = p.speed > 16.0
+                let (first,n,fps): (u64,u64,f64) = if scene.game == 0 {
+                    if shot { (43,6,15.0) } else if air { (33,10,18.0) } else if p.speed > 25600.0 { (22,11,21.0) } else if moving { (10,12,20.0) } else { (0,10,15.0) }
+                } else if shot { (24,8,12.0) } else if air { (16,8,14.0) } else if moving { (8,8,14.0) } else { (0,8,2.0) }
+                let phase = time * fps
+                let frame = phase.to_u64()
+                let stride = m.vertices * 3
+                vector(mut r.scratch, ((first+frame%n)*stride).to_f32(), ((first+(frame+1)%n)*stride).to_f32(), (phase-frame.to_f64()).to_f32(), 6.0)
+                mac.Sys.vertex_buffer(e, t, 0, 3)
+            } else { vector(mut r.scratch, 1.0, 1.0, 1.0, 1.0) }
+            mac.vertex_bytes(e, r.scratch, 32, 2)
+            use_light(mut r.scratch,e,if scene.game == 2 { et_light_at(r.lights,p.x,p.y,p.z+8.0,0.12549) } else { light_at(r.lights,p.x,p.y,p.z+(if p.kind == 0 { 24.0 } else { 8.0 })) })
+            // The second armor surface is an additive energy pass. The
+            // opaque pipeline would cover the entire vest with black.
+            if scene.game == 0 && p.kind == 1 && p.role == 65 && m.end == m.first+2 {
+                draw_mesh(e,r.batches,Model { normals: m.normals, mesh: m.mesh, first: m.first, end: m.first+1 })
+            } else { draw_mesh(e, r.batches, m) }
+        } else if p.kind != 0 {
+            vector(mut r.scratch, (p.color >> 16 & 255).to_f32()/255.0, (p.color >> 8 & 255).to_f32()/255.0, (p.color & 255).to_f32()/255.0, if p.kind == 1 { 3.0 } else { 4.0 })
+            mac.vertex_bytes(e, r.scratch, 32, 2)
+            mac.Sys.draw(e, 3, 0, 24, 1, 0)
+        }
+    }
+    use_light(mut r.scratch,e,if scene.game == 2 { et_light_at(r.lights,scene.eye.x,scene.eye.y,scene.eye.z,0.12549) } else { light_at(r.lights,scene.eye.x,scene.eye.y,scene.eye.z) })
+    if et_scoped(scene) || draw_arms(mut r,e,scene,time) { weapon = 0 }
+    let cs = scene.game == 1
+    let zoom = cs && v.projection > 1.0 && wire.cs_scope(scene.player.weapon) == 2
+    if cs { r.cs_view.sample(scene.player,time) }
+    if weapon > 0 && weapon < 256 && !zoom && (!cs || scene.player.health != 0) {
+        if r.actors.lookup(256 + weapon.to_u64()) is .Some(m) {
+            r.scratch.clear()
+            if cs && m.motion.is_some() {
+                if m.motion is .Some(t) { mac.Sys.vertex_buffer(e,t,0,3) }
+                let clip = r.cs_view.clip + if scene.player.flags&4096 != 0 { 8 } else { 0 }
+                vector(mut r.scratch,clip.to_f32(),(time-r.cs_view.start).to_f32(),v.lift,v.kick)
+                vector(mut r.scratch,if (weapon == 1) != scene.cs_left { -1.0 } else { 1.0 },if scene.player.owned&wire.CS_PIN != 0 { 1.0 } else { 0.0 },0.0,7.0)
+            } else {
+                vector(mut r.scratch, v.kick, m.scale, v.right, v.up)
+                vector(mut r.scratch, v.pitch, v.roll, 0.0, 2.0)
+            }
+            mac.vertex_bytes(e, r.scratch, 32, 2)
+            draw_mesh(e, r.batches, m)
+        }
+    }
+    r.scratch.clear()
+    if cs {
+        if zoom && r.cs_overlay.scope is .Some(t) { mac.Sys.use_texture(e,.Some(t),0) }
+        if !zoom && !scene.cs_goggles { if r.flare is .Some(added) { mac.Sys.use_pipeline(e,added) } }
+        cs_reticle(mut r.scratch,e,w,h,scene.player,zoom,r.cs_view.gap(scene.player),CsView {}.gap(scene.player),r.cs_overlay.scope.is_some(),if scene.cs_goggles { 1 } else { scene.cs_cross },r.cs_view.glow)
+        return
+    }
+    if scene.game == 0 && r.hud is .Some(hud) && hud.arena { return }
+    if scene.game == 3 && r.hud is .Some(hud) { if hud.tfc_sights { return } }
+    let span = std.f32.max(32.0, h / 32.0)
+    if scene.game == 2 && et_peering(scene.player,scene.cmd) { return }
+    if scene.game == 2 && !et_scoped(scene) && r.hud is .Some(hud) && hud.et_map != 0 { return }
+    if scene.game == 2 { et_sight(mut r.scratch,scene,w,h) }
+    else {
+        vector(mut r.scratch, span / w, span / h, 0.0, 0.0)
+        vector(mut r.scratch, 0.0, 0.0, 0.0, 5.0)
+    }
+    mac.vertex_bytes(e, r.scratch, 32, 2)
+    mac.Sys.draw(e, 3, 0, 3, 1, 0)
+}
+
+/// Sky, map and everybody in it from one eye. Through a portal (inner) there is
+/// no gun in hand, but there is a body.
+/// The world's shader names the plane of a portal whether or not one is in sight.
+priv fn no_glass(mut b: std.bytes.Bytes, e: mac.Obj) needs { mac.Sys } {
+    b.clear()
+    for _ in 0..2u64 { vector(mut b,0.0,0.0,0.0,0.0) }
+    mac.fragment_bytes(e,b,32,3)
+}
+
+fn world_pass(mut r: Renderer, e: mac.Obj, eye: Pose, shape: f32, scene: game_host.Scene, inner: bool) needs { mac.Sys, Metal } {
+    r.seer = eye; r.sides = arena_sides(eye,shape)
+    let arena = scene.game == 0 && r.arena.is_some()
+    let (w,h) = if r.depth is .Some(t) { (Metal.width(t).to_f32(),Metal.height(t).to_f32()) } else { (1.0f32,1.0f32) }
+    camera(mut r.scratch, e, eye, shape)
+    no_glass(mut r.scratch,e)
+    if r.lighting is .Some(light) {
+        mac.Sys.fragment_buffer(e,light,0,2)
+    }
+    if r.sky is .Some(s) { draw_sky(s, e, mut r.scratch, scene.game == 0 && r.lighting.is_some()) }
+    mac.Sys.use_pipeline(e, r.pipeline)
+    Metal.use_depth(e, r.state)
+    mac.Sys.vertex_buffer(e, r.mesh, 0, 3)
+    // World-only transfer curve and additive projectile lights. The first
+    // float4 holds title and count. Each light then occupies two float4s.
+    r.scratch.clear()
+    let lit = if arena { q3_lights(r) } else if scene.game == 2 { et_lights(scene,r.fx) } else if scene.game == 1 { cs_lights(scene,r.fx) } else { [] }
+    let lights = if arena || scene.game == 1 || scene.game == 2 { lit.len() } else if scene.game == 0 { if scene.snapshot.shots.len() > 64 { 64u64 } else { scene.snapshot.shots.len() } } else { 0 }
+    vector(mut r.scratch,scene.game.to_u64().to_f32(),lights.to_f32(),light_range(r.lights),0.0)
+    if arena || scene.game == 1 || scene.game == 2 { for l in lit { vector(mut r.scratch,l[0],l[1],l[2],l[3]); vector(mut r.scratch,l[4],l[5],l[6],0.0) } }
+    else { for i in 0..lights {
+        let s = scene.snapshot.shots[i]
+        vector(mut r.scratch,s.x,s.y,s.z,if s.weapon == 8 { 200.0 } else { 128.0 })
+        if s.weapon == 8 { vector(mut r.scratch,0.6,0.6,1.0,0.0) }
+        else if s.weapon == 9 { vector(mut r.scratch,1.0,0.7,1.0,0.0) }
+        else { vector(mut r.scratch,1.0,0.75,0.0,0.0) }
+    } }
+    if scene.game == 0 { q3_cells(mut r.scratch,lit,eye,shape,w,h,!inner) }
+    mac.fragment_bytes(e,r.scratch,r.scratch.len(),0)
+    r.tone.clear()
+    r.tone.push_bytes(r.scratch.view_of())
+    if scene.game == 2 { r.daylight.clear(); for v in r.scratch.view_of() { r.daylight.push(v) } }
+    // id map lightmaps reserve one overbright bit for the display ramp.
+    if scene.game == 0 || scene.game == 2 {
+        r.scratch.clear()
+        vector(mut r.scratch,0.0,0.0,0.0,2.0)
+        vector(mut r.scratch,0.0,0.0,0.0,0.0)
+        mac.vertex_bytes(e,r.scratch,32,2)
+    }
+    if r.program is .Some(program) && r.overlay is .Some(overlay) {
+        let gain: f32 = if scene.game == 0 || scene.game == 2 { 2.0 } else { 1.0 }
+        if arena {
+            draw_layers(mut r,e,program,overlay,scene,gain,0,1)
+            q3_draw(mut r,e,shape,0,false)
+            if inner { q3_draw(mut r,e,shape,2,false) }
+            else if r.shown is .Some(i) { draw_window(mut r,e,i,w,h,gain) }
+            draw_layers(mut r,e,program,overlay,scene,gain,1,2)
+        } else { draw_layers(mut r,e,program,overlay,scene,gain,0,2) }
+    } else { draw_mesh(e, r.batches, Model { mesh: r.mesh, first: 0, end: r.world }) }
+    if arena {
+        let aspect = shape
+        q3_draw(mut r,e,aspect,0,true)
+        if inner { q3_draw(mut r,e,aspect,2,true) }
+        else { for late in [false,true] { q3_draw(mut r,e,aspect,1,late) } }
+    } else if !inner { models(mut r, e, scene, w, h) }
+}
+
+// The map's collision for one call, handed over and back: a copy is megabytes.
+priv fn Renderer.lend(mut r: Renderer) -> Option<wire.Terrain> {
+    let world: Option<wire.Terrain> = .None
+    if std.mem.replace(mut r.fx,.None) is .Some(fx) { world = std.mem.replace(mut fx.history.cs_world,.None); r.fx = .Some(move fx) }
+    move world
+}
+priv fn Renderer.regain(mut r: Renderer, move world: Option<wire.Terrain>) {
+    if std.mem.replace(mut r.fx,.None) is .Some(fx) { fx.history.cs_world = move world; r.fx = .Some(move fx) }
+}
+
+priv fn encode(mut r: Renderer, target: mac.Obj, eye: Pose, scene: game_host.Scene) -> Option<mac.Obj> needs { mac.Sys, Metal } {
+    let (w, h) = (Metal.width(target), Metal.height(target))
+    if w == 0 || h == 0 { return .None }
+    let eye = eye
+    let shape = h.to_f32()/w.to_f32()
+    if scene.game == 0 { q3_begin(mut r,mut eye,scene,shape) }
+    let arena = scene.game == 0 && r.arena.is_some()
+    // Whoever looks around after death sees their own body, and is nobody themselves.
+    let behind: Option<game_host.Scene> = .None
+    if scene.game == 1 {
+        if scene.player.health == 0 && scene.player.owned&wire.CS_GHOST != 0 { r.overview.open(r.device,r.dir) }
+        let ghost = r.ghost
+        let world = r.lend()
+        let seer = ghost.view(mut eye,scene,world,r.overview.chart,Metal.sky_time())
+        r.regain(move world)
+        r.ghost = ghost
+        r.cs_overlay.ghost = .None
+        r.cs_overlay.labels.clear()
+        if ghost.on {
+            let me = seer ?? wire.GamePlayer { flags: scene.player.flags&~64 }
+            behind = .Some(game_host.Scene { tick: scene.tick, player: me, cmd: scene.cmd, game: 1, dir: scene.dir.clone(), eye, players: scene.players.clone(), weapon: me.weapon.to_u32(), snapshot: scene.snapshot.clone(), view: scene.view, cs_left: scene.cs_left, cs_cross: scene.cs_cross })
+            r.cs_overlay.ghost = .Some((ghost.words(),ghost.told,if ghost.mode == 3 || ghost.mode == 5 { 0 } else { ghost.who }))
+        }
+    }
+    if arena { shape = r.warp(mut eye,shape); if std.mem.replace(mut r.arena,.None) is .Some(q) { q.eye = eye; r.arena = .Some(move q) } }
+    let .Some(depth) = zbuffer(mut r, w, h) else { return .None }
+    let .Some(cmd) = mac.Sys.commands(r.queue) else { return .None }
+    let portal: Option<u64> = if r.windows.is_empty() { .None } else { r.window(eye) }
+    if portal is .Some(i) { if !draw_behind(mut r,cmd,eye,scene,w,h,shape,i) { portal = .None } }
+    r.shown = portal
+    let pass = mac.Sys.pass(mac.Sys.c_pass())
+    let color = mac.Sys.slot(mac.Sys.attachments(pass), 0)
+    mac.Sys.set_target(color, target)
+    mac.Sys.set_load(color, 2)
+    mac.Sys.set_store(color, 1)
+    // The overview hangs in the dark, without the world.
+    let above = r.ghost.on && r.ghost.mode >= 5
+    mac.Sys.set_clear(color, if above { mac.Clear { r: 0.0, g: 0.0, b: 0.0, a: 1.0 } } else { mac.Clear { r: 0.17, g: 0.23, b: 0.32, a: 1.0 } })
+    let z = Metal.depth(pass)
+    mac.Sys.set_target(z, depth)
+    mac.Sys.set_load(z, 2)
+    mac.Sys.set_store(z, 0)
+    Metal.clear(z, 0.0)
+    let .Some(e) = mac.Sys.encoder(cmd, pass) else { return .None }
+    if above { cs_overview(mut r,e,eye,shape,scene) } else if behind is .Some(other) { world_pass(mut r,e,eye,shape,other,false) } else { world_pass(mut r,e,eye,shape,scene,false) }
+    if portal is .Some(_) { camera(mut r.scratch,e,eye,shape) }
+    if !above && (scene.game == 1 || scene.game == 3) { sprays_draw(mut r,e,scene) }
+    if arena { } else if std.mem.replace(mut r.fx, .None) is .Some(fx) {
+        if scene.game == 1 { fx.history.muzzles = r.figures.muzzles.clone(); std.mem.swap(mut fx.history.shadows,mut r.figures.shadows) }
+        if scene.game == 2 { std.mem.swap(mut fx.history.et.prints,mut r.soldiers.prints); let l = et_light_at(r.lights,eye.x,eye.y,eye.z,0.0); fx.history.et.shade = [l.ambient.0+l.direct.0*0.5,l.ambient.1+l.direct.1*0.5,l.ambient.2+l.direct.2*0.5] }
+        observe(mut fx, scene.game, scene.player.id, scene.snapshot)
+        if !above { draw_effects(mut fx, e, eye, shape) }
+        r.fx = .Some(move fx)
+    }
+    if scene.game == 2 { r.soldiers.look.learn(scene.snapshot.shots,scene.player.id); r.soldiers.look.watch(scene.player,scene.eye.yaw,scene.eye.pitch,et_scoped(scene),Metal.sky_time()) }
+    if scene.game == 2 { et_head(mut r,e,scene.player,w.to_f32(),h.to_f32()) }
+    let icons = if scene.game == 0 { q3_status_models(mut r,e,scene,w.to_f32(),h.to_f32()) } else { 0u8 }
+    let glow = if r.fx is .Some(fx) && scene.game == 3 { tfc_glow(fx) } else { TfcLamp {} }
+    if r.hud is .Some(hud) {
+        draw_hud(hud, mut r.scratch, e, w.to_f32(), h.to_f32(), scene.game, scene.player, scene.tick,icons,et_scoped(scene),glow,r.soldiers.look,scene.et_wide,scene.et_zoom)
+        if scene.game == 2 { et_notes(hud,mut r.scratch,e,w.to_f32(),h.to_f32(),scene.cs_notices,scene.tick,scene.player.skin > 5,scene.et_wide,scene.et_talk,scene.et_sheets,scene.et_rank,(scene.et_levels>>9)&7 >= 4 && (if r.fx is .Some(fx) { std.perf.now_ns()-fx.history.et.spied < 125000000 } else { false })) }
+        if scene.game == 3 { let world = r.lend(); r.cs_overlay.tfc_draw(mut r.scratch,hud,e,w.to_f32(),h.to_f32(),scene,world); r.regain(move world) }
+        if scene.game == 0 { let (meters,foe) = q3_meters(r); r.q3_status.draw(mut r.scratch,hud,e,w.to_f32(),h.to_f32(),scene,meters,foe) }
+        if r.cs_overlay.ghost.is_some() { chat_bars(mut r.chat,mut r.scratch,hud,r.device,e) }
+        if scene.game == 1 { r.cs_overlay.draw(mut r.scratch,hud,e,w.to_f32(),h.to_f32(),scene,cs_aimed(scene,r.fx)) }
+        // What people type, in the way of each title, above the lines Enemy Territory has there already.
+        let above = 0u64
+        if scene.game == 2 { for n in scene.cs_notices { if n.weapon >= 213 && n.weapon <= 216 && scene.tick.wrapping_sub(n.tick) < 1024 { above += 1 } } }
+        chat_draw(mut r.chat,mut r.scratch,hud,r.q3_status.sheet,r.device,e,w.to_f32(),h.to_f32(),scene,above)
+    }
+    mac.Sys.end_encoding(e)
+    gfx.composite(cmd, target, mut r)
+    .Some(cmd)
+}
+
+pub fn draw(mut r: Renderer, layer: mac.Obj, eye: Pose, scene: game_host.Scene) -> bool needs { mac.Sys, Metal } {
+    let pool = mac.Sys.pool_push()
+    defer mac.Sys.pool_pop(pool)
+    let .Some(d) = mac.Sys.next_drawable(layer) else { return false }
+    let .Some(cmd) = encode(mut r, mac.Sys.target(d), eye, scene) else { return false }
+    mac.Sys.present(cmd, d)
+    mac.Sys.commit(cmd)
+    true
+}
+
+/// Caller owns the returned target and releases it after last use.
+pub fn preview_target(device: mac.Obj,w: u64,h: u64) -> Option<mac.Obj> needs { mac.Sys } {
+    if w == 0 || h == 0 { return .None }
+    let d = mac.Sys.describe_texture(mac.Sys.c_texture(),80,w,h,false)
+    mac.Sys.set_usage(d,5)
+    mac.Sys.texture(device,d)
+}
+
+/// Encode before the UI pass. No submission or CPU readback. Yaw zero faces the viewer.
+pub fn preview(mut r: Renderer,cmd: mac.Obj,target: mac.Obj,role: u64,yaw: f32,seconds: f32) -> bool needs { mac.Sys, Metal } {
+    let arena = r.arena.is_some()
+    let found = r.actors.lookup(role)
+    if !arena && found.is_none() { return false }
+    let (w,h) = (Metal.width(target),Metal.height(target))
+    let .Some(depth) = zbuffer(mut r,w,h) else { return false }
+    let pass = mac.Sys.pass(mac.Sys.c_pass())
+    let color = mac.Sys.slot(mac.Sys.attachments(pass),0)
+    mac.Sys.set_target(color,target)
+    mac.Sys.set_load(color,2)
+    mac.Sys.set_store(color,1)
+    mac.Sys.set_clear(color,mac.Clear { r: 0.0,g: 0.0,b: 0.0,a: 0.0 })
+    let z = Metal.depth(pass)
+    mac.Sys.set_target(z,depth)
+    mac.Sys.set_load(z,2)
+    mac.Sys.set_store(z,0)
+    Metal.clear(z,0.0)
+    let .Some(e) = mac.Sys.encoder(cmd,pass) else { return false }
+    // No map stands behind a portrait: no portal, fog or light of its own.
+    no_glass(mut r.scratch,e)
+    mac.fragment_bytes(e,r.scratch,32,2)
+    if arena {
+        let ok = q3_portrait(mut r,e,role,yaw,seconds,w.to_f32(),h.to_f32())
+        mac.Sys.end_encoding(e)
+        return ok
+    }
+    let .Some(m) = found else { mac.Sys.end_encoding(e); return false }
+    let aspect = h.to_f32()/w.to_f32()
+    let eye = Pose { x: std.f32.max(112.0,64.0*aspect),y: 0.0,z: 30.0,yaw: 180.0,pitch: 0.0,projection: 2.0 }
+    camera(mut r.scratch,e,eye,aspect)
+    // A menu figure has no map to take a display curve from.
+    r.scratch.clear()
+    vector(mut r.scratch,4.0,0.0,0.0,0.0)
+    mac.fragment_bytes(e,r.scratch,16,0)
+    mac.Sys.use_pipeline(e,r.pipeline)
+    Metal.use_depth(e,r.state)
+    if role >= 3072 { et_bust(mut r,e,m,(0.0,0.0,1.0,1.0),1.0); mac.Sys.end_encoding(e); return true }
+    if role < 256 && cs_preview(mut r,e,m,role,yaw,seconds) { mac.Sys.end_encoding(e); return true }
+    r.scratch.clear()
+    vector(mut r.scratch,0.0,0.0,0.0,yaw*DEG)
+    if m.motion is .Some(t) {
+        let f = std.f32.max(0.0,seconds)*2.0
+        let i = f.to_u64()
+        let stride = m.vertices*3
+        vector(mut r.scratch,((i%8)*stride).to_f32(),(((i+1)%8)*stride).to_f32(),f-i.to_f32(),6.0)
+        mac.Sys.vertex_buffer(e,t,0,3)
+    } else {
+        vector(mut r.scratch,1.0,1.0,1.0,1.0)
+        mac.Sys.vertex_buffer(e,m.mesh,0,3)
+    }
+    mac.vertex_bytes(e,r.scratch,32,2)
+    draw_mesh(e,r.batches,m)
+    mac.Sys.end_encoding(e)
+    true
+}

@@ -1,0 +1,310 @@
+namespace gamerender
+
+pub struct CsNotice {
+    pub tick: u32, pub killer: str, pub victim: str, pub weapon: u8
+    pub sex: u8 = 0, pub mine: bool = false, pub head: bool = false, pub killer_blue: bool = false, pub victim_blue: bool = false
+}
+struct CsOverlay {
+    // Fortress's list shows itself after a change, and keeps when that was.
+    scope: Option<mac.Obj> = .None, sheet: Option<mac.Obj> = .None, last: u8 = 0, changed: u32 = 0
+    names: Vec<(str,f32)> = [], slot: u64 = 0, named: str = "", named_at: u32 = 0, named_own: bool = false
+    // The flashlight's charge, and hints: which were given, the one that stands.
+    charge: f32 = 100.0, charged: u32 = 0, given: u8 = 0, hint: str = "", hint_at: u32 = 0, next: str = ""
+    // Health, armour, clip and reserve, each with the time it last changed.
+    shown: [u16; 4] = [0; 4], bright: [u32; 4] = [0; 4]
+    // The view after death: its name, since when, and who is watched.
+    ghost: Option<(str,u32,u16)> = .None
+    // Names over the overview, by where they stand on the screen from -1 to 1.
+    labels: Vec<(f32,f32,str,bool)> = []
+}
+
+// Widths of the original death icons, in weapon order.
+priv const DEATH_ICONS: [f32; 28] = [48.0,32.0,48.0,48.0,48.0,32.0,32.0,48.0,32.0,32.0,32.0,32.0,57.0,34.0,
+    32.0,48.0,48.0,48.0,48.0,48.0,48.0,48.0,44.0,48.0,48.0,48.0,48.0,32.0]
+
+fn cs_hud_scale(w: f32,h: f32) -> f32 {
+    std.f32.clamp(std.f32.min(w/1024.0,h/768.0),std.f32.min(1.0,std.f32.min(w/640.0,h/480.0)),16.0)
+}
+
+fn cs_sheet(device: mac.Obj, dir: str) -> Option<mac.Obj> needs { mac.Sys, Metal } {
+    let .Some(data) = uplink.atlas_bytes("$dir/../hud/cs.rgba",2097152) else { return .None }
+    let desc = mac.Sys.describe_texture(mac.Sys.c_texture(),70,1024,1024,false)
+    let .Some(t) = mac.Sys.texture(device,desc) else { return .None }
+    mac.Sys.fill(t,mac.Region { x: 0,y: 0,z: 0,w: 1024,h: 512,d: 1 },0,data,4096)
+    .Some(t)
+}
+
+fn cs_icon(mut b: std.bytes.Bytes, u: u32, v: u32, x: f32, y: f32, w: f32, h: f32, color: u32, alpha: f32) {
+    sprite(mut b,0x80000000u32 | u | (v<<10),x,y,w,h,color,1.0,alpha)
+}
+
+/// The same in our own sheet, twice as tall: the art, then names and speech.
+priv fn cs_part(mut b: std.bytes.Bytes, u: u32, v: u32, x: f32, y: f32, w: f32, h: f32, color: u32, alpha: f32) {
+    sprite(mut b,0xc0000000u32 | u | (v<<10),x,y,w,h,color,1.0,alpha)
+}
+
+/// Any name in any script, drawn once by CoreText in the engine's own console
+/// face and kept in the sheet. Returns its column, row and width.
+priv fn CsOverlay.name(mut o: CsOverlay, sheet: mac.Obj, text: str) -> (u32,u32,f32) needs { mac.Sys } { o.line(sheet,text,false) }
+
+// Notices are Verdana. HUD strings use CreditsFont: Trebuchet MS, 18 from top to
+// bottom, which is 15.5 to the em.
+priv fn CsOverlay.line(mut o: CsOverlay, sheet: mac.Obj, shown: str, credits: bool) -> (u32,u32,f32) needs { mac.Sys } {
+    let text = if credits { "\u{1}$shown" } else { shown }
+    let at = o.names.len()
+    for i in 0..o.names.len() { if o.names[i].0 == text { at = i; break } }
+    if at == o.names.len() {
+        let pool = mac.Sys.pool_push()
+        defer mac.Sys.pool_pop(pool)
+        let words = mac.text(shown)
+        let face = mac.Sys.font(mac.text(if credits { "TrebuchetMS-Bold" } else { "Verdana-Bold" }),if credits { 15.5 } else { 12.0 },mac.Slant { a: 1.0, b: 0.0, c: 0.0, d: 1.0, x: 0.0, y: 0.0 })
+        let attrs = mac.Sys.new(mac.Sys.c_dict())
+        let fit = mac.Sys.font_for(face,words,mac.Span { at: 0, len: mac.Sys.length(words) })
+        mac.Sys.put(attrs,fit,mac.text("NSFont"))
+        let rich = mac.Sys.attributed(mac.Sys.alloc(mac.Sys.c_attributed()),words,attrs)
+        let line = mac.Sys.line(rich)
+        let wide = std.f32.min(256.0,std.f64.min(256.0,mac.Sys.line_width(line,0,0,0)).to_f32()+1.0)
+        let px = Vec.filled(256*24*4,0u8)
+        if mac.Sys.bitmap(.None,mac.size(256),mac.size(24),mac.size(8),mac.size(256),.None,7) is .Some(c) {
+            mac.Sys.text_at(c,0.0,7.0)
+            mac.Sys.draw_line(line,c)
+            let mask = Vec.filled(256*24,0u8)
+            let _ = mac.Sys.copy_out(mut mask,mac.Sys.pixels(c),mac.size(256*24))
+            for i in 0..256*24u64 { for j in 0..4u64 { px[4*i+j] = mask[i] } }
+            mac.Sys.release(c)
+        }
+        mac.Sys.release(line); mac.Sys.release(rich); mac.Sys.release(attrs)
+        mac.Sys.release(fit); mac.Sys.release(face)
+        at = o.slot%80
+        o.slot += 1
+        mac.Sys.fill(sheet,mac.Region { x: at%4*256, y: 520+at/4*24, z: 0, w: 256, h: 24, d: 1 },0,px,1024)
+        if at < o.names.len() { o.names[at] = (text.clone(),wide) } else { o.names.push((text.clone(),wide)) }
+    }
+    ((at%4*256).to_u32(),(520+at/4*24).to_u32(),o.names[at].1)
+}
+
+// Five seconds from bright back to the resting hundred of 255, as the original.
+fn CsOverlay.glow(mut o: CsOverlay, i: u64, value: u16, tick: u32) -> f32 {
+    if o.shown[i] != value { o.shown[i] = value; o.bright[i] = tick+640 }
+    let left = o.bright[i].wrapping_sub(tick)
+    0.392+(if left <= 640 { left.to_f32()/640.0 } else { 0.0 })*0.502
+}
+
+priv fn cs_digits(mut b: std.bytes.Bytes, value: u16, right: f32, color: u32, alpha: f32) {
+    let n = value.to_u32()
+    let x = right
+    loop {
+        x -= 20.0
+        sprite(mut b,n%10,x,-36.0,20.0,25.0,color,1.0,alpha)
+        n = n/10
+        if n == 0 { break }
+    }
+}
+
+/// Health, armour and ammunition where the original keeps them at 1024 by 768.
+fn CsOverlay.status(mut o: CsOverlay, mut b: std.bytes.Bytes, width: f32, p: wire.GamePlayer, tick: u32) {
+    let gold: u32 = 0xffb000
+    let hp: u32 = if p.health <= 25 { 0xfa0000 } else { gold }
+    let alpha = if p.health <= 15 { 1.0 } else { o.glow(0,p.health,tick) }
+    sprite(mut b,10,12.0,-36.0,24.0,24.0,hp,1.0,alpha)
+    cs_digits(mut b,p.health,95.0,hp,alpha)
+    let suit = std.f32.min(204.0,width*0.2)
+    alpha = o.glow(1,p.armor,tick)
+    sprite(mut b,11,suit,-36.0,24.0,24.0,gold,1.0,alpha)
+    if p.armor > 0 { sprite(mut b,12,suit,-36.0,24.0,24.0,gold,std.f32.min(1.0,p.armor.to_f32()/100.0),alpha) }
+    cs_digits(mut b,p.armor,suit+84.0,gold,alpha)
+    if p.weapon <= 1 || p.weapon > 28 { return }
+    let spare = if wire.cs_slot(p.weapon) == 4 { 0 } else { wire.cs_reserve(p) }
+    alpha = std.f32.max(o.glow(2,p.ammo,tick),o.glow(3,spare,tick))
+    let x = width-44.0
+    if wire.cs_slot(p.weapon) != 4 {
+        cs_digits(mut b,spare,x,gold,alpha)
+        sprite(mut b,13,x-70.0,-36.0,2.0,24.0,gold,1.0,alpha)
+        x -= 82.0
+    }
+    cs_digits(mut b,p.ammo,x,gold,alpha)
+    sprite(mut b,16+p.weapon.to_u32(),width-42.0,-36.0,24.0,24.0,gold,1.0,alpha)
+}
+
+/// One hint after another, each once a map, in the words of the original.
+fn CsOverlay.tell(mut o: CsOverlay, which: u8, text: str) {
+    if o.given&which != 0 || !o.next.is_empty() { return }
+    o.given |= which
+    o.next = text.clone()
+}
+
+/// What helps the eye: goggles, flashlight, whoever stands in the crosshair,
+/// answers in the middle, hints, and the icons of guns just taken.
+priv fn CsOverlay.aids(mut o: CsOverlay, mut b: std.bytes.Bytes, t: mac.Obj, scene: game_host.Scene, width: f32, top: f32, aimed: (str,bool)) needs { mac.Sys } {
+    let p = scene.player
+    let tick = scene.tick
+    // CHudNightVision adds one green over the whole picture.
+    if scene.cs_goggles { sprite(mut b,0xe0000000u32 | 202 | (338<<10),0.0,top,width,-top,0x32e132,1.0,0.431) }
+    let lit = false
+    for a in scene.snapshot.shots { if a.weapon == wire.CS_LAMP && a.id == p.id { lit = true; o.charge = a.x } }
+    if !lit { o.charge = std.f32.min(100.0,o.charge+tick.wrapping_sub(o.charged).to_f32()/26.0) }
+    o.charged = tick
+    let low = o.charge < 20.0
+    let (color,bright): (u32,f32) = (if low { 0xff1010 } else { 0xffa000 },if lit { 0.882 } else { 0.392 })
+    let used = std.f32.floor(32.0*(1.0-o.charge/100.0))
+    cs_part(mut b,256,336,width-48.0,top+16.0,32.0,32.0,color,bright)
+    if used < 32.0 { cs_part(mut b,288+used.to_u32(),336,width-48.0+used,top+16.0,32.0-used,32.0,color,bright) }
+    if lit { cs_part(mut b,320,336,width-16.0,top+16.0,16.0,32.0,color,bright) }
+    if !aimed.0.is_empty() {
+        o.named = aimed.0.clone(); o.named_own = aimed.1; o.named_at = tick
+        o.tell(2,"You have spotted an enemy.")
+    }
+    if !o.named.is_empty() && tick.wrapping_sub(o.named_at) < 256 {
+        let (u,v,wide) = o.name(t,o.named)
+        cs_part(mut b,u,v,10.0,-72.0,wide,24.0,if o.named_own { 0x99ccff } else { 0xff4040 },1.0)
+    }
+    o.tell(1,"Press the BUY key to purchase items.")
+    if wire.cs_slot(p.weapon) <= 2 && p.weapon != 1 && p.ammo == 0 && wire.cs_reserve(p) == 0 { o.tell(4,"You are out of ammunition.") }
+    let gap = 0.0f32
+    for n in scene.cs_notices {
+        let age = tick.wrapping_sub(n.tick)
+        if n.weapon == 253 && age < 640 {
+            // HistoryResource: five seconds, the last three fading, one over the other.
+            let k = n.sex.to_u32()-1
+            cs_part(mut b,k%5*192,k/5*48,width-170.0,-120.0-gap,170.0,45.0,0xffa000,std.f32.min(1.0,(640-age).to_f32()/408.0))
+            gap += 29.0
+        }
+        if n.weapon == 254 && age < 256 {
+            let (u,v,wide) = o.line(t,n.victim,true)
+            cs_part(mut b,u,v,std.f32.floor((width-wide)*0.5),std.f32.floor(top*0.65),wide,24.0,0xffb41e,1.0)
+        }
+    }
+    // A hint writes itself in green, a letter every hundredth of a second,
+    // stays a second for each 25 and fades in seven tenths.
+    if o.hint.is_empty() && !o.next.is_empty() { o.hint = o.next.clone(); o.next = ""; o.hint_at = tick }
+    if o.hint.is_empty() { return }
+    let age = tick.wrapping_sub(o.hint_at).to_f32()/128.0
+    let n = o.hint.len().to_f32()
+    let hold = n*0.01+std.f32.max(1.0,std.f32.floor(n/25.0))
+    if age >= std.f32.max(6.0,hold+0.7) { o.hint = ""; return }
+    if age >= hold+0.7 { return }
+    // One place in the sheet holds 256 pixels, so a hint is drawn in two halves.
+    let cut = o.hint.len()/2
+    while cut < o.hint.len() && o.hint.byte(cut) != 32 { cut += 1 }
+    let (left,right) = (o.line(t,o.hint[0..cut].clone(),true),o.line(t,o.hint[cut..o.hint.len()].clone(),true))
+    let wide = left.2+right.2
+    let shown = std.f32.floor(wide*std.f32.min(1.0,age/(n*0.01)))
+    let x = std.f32.floor((width-wide)*0.5)
+    let glow = 0.784*std.f32.min(1.0,(hold+0.7-age)/0.7)
+    let first = std.f32.min(shown,left.2)
+    if first >= 1.0 { cs_part(mut b,left.0,left.1,x,std.f32.floor(top*0.3),first,24.0,0x28ff28,glow) }
+    if shown-first >= 1.0 { cs_part(mut b,right.0,right.1,x+left.2,std.f32.floor(top*0.3),shown-first,24.0,0x28ff28,glow) }
+}
+
+/// SpectatorGUI: whoever is watched in the lower bar, and the name of the view in the middle for as long as any answer.
+priv fn CsOverlay.watching(mut o: CsOverlay, mut b: std.bytes.Bytes, t: mac.Obj, scene: game_host.Scene, width: f32, top: f32, g: (str,u32,u16)) needs { mac.Sys } {
+    if scene.tick.wrapping_sub(g.1) < 256 {
+        let (u,v,wide) = o.line(t,g.0,true)
+        cs_part(mut b,u,v,std.f32.floor((width-wide)*0.5),std.f32.floor(top*0.65),wide,24.0,0xffb41e,1.0)
+    }
+    for l in o.labels.clone() {
+        if l.2.is_empty() || std.f32.abs(l.0) > 1.0 || std.f32.abs(l.1) > 1.0 { continue }
+        let (u,v,wide) = o.name(t,l.2)
+        cs_part(mut b,u,v,std.f32.floor((0.5+0.5*l.0)*width-wide*0.5),std.f32.floor((0.5+0.5*l.1)*top),wide,24.0,if l.3 { 0x99ccff } else { 0xff4040 },1.0)
+    }
+    for p in scene.snapshot.players {
+        if p.id != g.2 || g.2 == 0 { continue }
+        let (u,v,wide) = o.name(t,"${tfc_called(scene,p.id)} (${p.health})")
+        cs_part(mut b,u,v,std.f32.floor((width-wide)*0.5),std.f32.floor(top*26.0/480.0)-12.0,wide,24.0,if (if p.skin != 0 { p.skin } else { p.role })%2 == 0 { 0x99ccff } else { 0xff4040 },1.0)
+    }
+}
+
+fn CsOverlay.draw(mut o: CsOverlay, mut b: std.bytes.Bytes, hud: Hud, e: mac.Obj, w: f32, h: f32, scene: game_host.Scene, aimed: (str,bool)) needs { mac.Sys, Metal } {
+    let p = scene.player
+    let scale = cs_hud_scale(w,h)
+    let width = w/scale
+    let top = -h/scale
+    if p.health > 0 {
+        b.clear()
+        sprite(mut b,0,2.0/width,-2.0*scale/h,0.0,0.0,0,0.0,0.0)
+        o.status(mut b,width,p,scene.tick)
+        chat_batch(b,hud.pipeline,hud,e,hud.atlas)
+    }
+    let .Some(t) = o.sheet else { return }
+    b.clear()
+    sprite(mut b,0,2.0/width,-2.0*scale/h,0.0,0.0,0,0.0,0.0)
+    if p.health > 0 { o.aids(mut b,t,scene,width,top,aimed) }
+    if o.ghost is .Some(g) { o.watching(mut b,t,scene,width,top,g) }
+    if scene.cs_marked != 0 && p.health > 0 {
+        // CHudAmmo::DrawWList, for as long as a gun is marked.
+        let x = 138.0f32
+        for i in 0..5u32 {
+            cs_part(mut b,if i == 4 { 226 } else { i*24 },336,x,top+10.0,20.0,20.0,0xffa000,1.0)
+            let active = scene.cs_marked != 255 && wire.cs_slot(scene.cs_marked).to_u32() == i+1
+            let y = top+30.0
+            for w in 1..29u8 {
+                if wire.cs_slot(w).to_u32() != i+1 || !(wire.cs_owned(p.owned,w) || w == p.weapon) { continue }
+                let n = w.to_u32()-1
+                if active {
+                    // Red without a round left. DrawAmmoBar: what is beside the magazine.
+                    let full = uplink.cs_filled(scene.cs_stock,w)
+                    let (hue,glow): (u32,f32) = if full < 0.0 { (0xff1010,0.502) } else { (0xffa000,0.753) }
+                    cs_part(mut b,n%5*192,n/5*48,x,y,170.0,45.0,hue,if w == scene.cs_marked { glow } else { glow*0.5 })
+                    if w == scene.cs_marked { cs_part(mut b,576,240,x,y,170.0,45.0,hue,glow) }
+                    if full > 0.0 && w != 1 {
+                        let wide = std.f32.max(1.0,std.f32.floor(20.0*full))
+                        sprite(mut b,0xe0000000u32 | 202 | (338<<10),x+10.0,y+3.0,wide,4.0,0x00a000,1.0,1.0)
+                        if wide < 20.0 { sprite(mut b,0xe0000000u32 | 202 | (338<<10),x+10.0+wide,y+3.0,20.0-wide,4.0,0xffa000,1.0,0.502) }
+                    }
+                    y += 50.0
+                } else {
+                    let empty = uplink.cs_filled(scene.cs_stock,w) < 0.0
+                    cs_part(mut b,200,336,x,y,20.0,20.0,if empty { 0xff1010 } else { 0xffa000 },if empty { 0.376 } else { 0.502 })
+                    y += 25.0
+                }
+            }
+            x += if active { 175.0 } else { 25.0 }
+        }
+    }
+    let y = top+std.f32.max(34.0,-top/15.0+2.0)
+    for event in scene.cs_notices {
+        if event.weapon >= 253 { continue }
+        let (u,v,wide) = o.name(t,event.victim)
+        let x = width-wide
+        cs_part(mut b,u,v,x,y-3.0,wide,24.0,if event.victim_blue { 0x99ccff } else { 0xff4040 },1.0)
+        if event.head { x -= 36.0; cs_part(mut b,160,336,x,y,36.0,16.0,0xff5000,1.0) }
+        if event.weapon > 0 && event.weapon <= 28 {
+            let n = event.weapon.to_u32()-1
+            let span = DEATH_ICONS[n.to_u64()]
+            x -= span
+            cs_part(mut b,n%16*64+((64.0-span)*0.5).to_u32(),288+n/16*24,x,y,span,16.0,0xff5000,1.0)
+        } else { x -= 32.0; cs_part(mut b,112,336,x,y,32.0,16.0,0xff5000,1.0) }
+        if !event.killer.is_empty() {
+            let (u,v,wide) = o.name(t,event.killer)
+            cs_part(mut b,u,v,x-5.0-wide,y-3.0,wide,24.0,if event.killer_blue { 0x99ccff } else { 0xff4040 },1.0)
+        }
+        y += 20.0
+    }
+    if scene.cs_radio != 0 {
+        let (first,count) = wire.cs_radio_menu(scene.cs_radio)
+        let title = match scene.cs_radio { 1 => "Radio Commands", 2 => "Group Radio Commands", _ => "Radio Responses/Reports" }
+        // CHudMenu::Draw: centred by half its lines, lifted by three and a
+        // third, each line two pixels under the last.
+        let tall: f32 = 18.0
+        let row = std.f32.floor(top*0.5)-((count.to_u32()+3)/2).to_f32()*tall-60.0
+        let (u,v,wide) = o.line(t,title,true)
+        cs_part(mut b,u,v,20.0,row-1.0,wide,24.0,0xffd240,1.0)
+        row += 2.0*(tall+2.0)
+        for n in 0..count+1 {
+            let label = if n == count { "0. Exit" } else { "${n+1}. \"${wire.cs_radio_label(first+n)}\"" }
+            if n == count { row += tall+2.0 }
+            let (u,v,wide) = o.line(t,label,true)
+            cs_part(mut b,u,v,20.0,row-1.0,wide,24.0,0xffffff,1.0)
+            row += tall+2.0
+        }
+    }
+    chat_batch(b,hud.pipeline,hud,e,t)
+}
+
+fn cs_scope_texture(device: mac.Obj, dir: str) -> Option<mac.Obj> needs { mac.Sys, Metal } {
+    let .Some(data) = uplink.atlas_bytes("$dir/../hud/cs_scope.mask",262144) else { return .None }
+    let desc = mac.Sys.describe_texture(mac.Sys.c_texture(),10,512,512,false)
+    let .Some(t) = mac.Sys.texture(device,desc) else { return .None }
+    mac.Sys.fill(t,mac.Region { x: 0,y: 0,z: 0,w: 512,h: 512,d: 1 },0,data,512)
+    .Some(t)
+}

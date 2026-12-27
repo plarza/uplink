@@ -1,0 +1,56 @@
+/// The player's own clock. It cuts time into commands of 1/128 s, whatever the display does.
+namespace uplink
+
+priv const LONGEST: u64 = wire.STEP_NS*(wire.COMMANDS_MOST-1)
+
+pub struct Steps {
+    pub list: Vec<wire.GameInput> = []
+    pub seq: u32 = 0
+    due: u64 = 0
+    fresh: u64 = 0
+}
+
+/// Makes the commands that have come due from what is held now. A tap and a chosen
+/// weapon belong to the first of them. Returns how far the next one has got.
+pub fn Steps.run(mut s: Steps, now: u64, ack: u32, held: u16, taps: u16, cmd: wire.GameInput) -> (u64, u64) {
+    // Who comes back to a match goes on from the number it knows.
+    if s.due == 0 { s.seq = ack; s.due = now }
+    // A slow picture still plays all of its time, but of a pause only the last quarter of
+    // a second: more the server would not run.
+    if now > s.due+LONGEST { s.due = now-LONGEST }
+    let made: u64 = 0
+    while now >= s.due {
+        let c = cmd
+        s.seq = s.seq.wrapping_add(1)
+        c.seq = s.seq
+        c.buttons = if made == 0 { held | taps } else { held }
+        if made != 0 { c.weapon = 0 }
+        s.list.push(c)
+        s.due += wire.STEP_NS
+        made += 1
+    }
+    s.fresh += made
+    // The last one answered stays: it says whether jump was held.
+    let old: u64 = 0
+    while old+1 < s.list.len() && !wire.before(ack,s.list[old+1].seq) { old += 1 }
+    if s.list.len()-old > 128 { old = s.list.len()-128 }
+    if old > 0 { s.list.drop_front(old) }
+    (made, wire.STEP_NS-(s.due-now))
+}
+
+/// The tick that is on the screen: others are drawn on their way from the last
+/// snapshot but one to the last. The server aims at them there.
+pub fn drawn_tick(tick: u32, since: u64) -> u32 {
+    if tick < 4 { return tick }
+    tick-4+std.num.min(4,since/wire.STEP_NS).to_u32()
+}
+
+/// The packet that is due, if there is news: all that is new, and the last few again.
+pub fn Steps.parcel(mut s: Steps, mut b: std.bytes.Bytes) {
+    if s.fresh == 0 || s.list.is_empty() { return }
+    let n = std.num.min(std.num.min(s.list.len(),wire.COMMANDS_MOST),std.num.max(s.fresh+wire.COMMANDS_AGAIN/2,wire.COMMANDS_AGAIN))
+    // What is too old to be sent still says which weapon was chosen.
+    if s.fresh > n && s.fresh <= s.list.len() { wire.shed(mut s.list,s.list.len()-s.fresh,s.list.len()-n) }
+    s.fresh = 0
+    wire.put_commands(mut b,s.list[s.list.len()-n..s.list.len()])
+}

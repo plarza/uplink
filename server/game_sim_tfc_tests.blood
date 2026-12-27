@@ -1,0 +1,651 @@
+namespace uplinkd
+
+priv fn fortress_test(role: u8) -> Sim fails { wire.Bad } {
+    let s = Sim { game: 3, terrain: wire.Terrain.new([])? }
+    s.spawns.push(wire.Body { x: 0.0, y: 0.0, z: 0.0 })
+    s.angles.push(0.0)
+    s.join(1); s.join(2)
+    s.people[0].next_role = role
+    s.spawn(0)
+    s.people[1].b.x = 1024.0
+    move s
+}
+
+test "TFC class slots match spawn loadouts and offhand equipment cannot be selected" {
+    let s = fortress_test(1)?
+    for r in 1..11u64 {
+        let role = r.to_u8()
+        s.people[0].next_role = role
+        s.spawn(0)
+        let mask: u64 = 0
+        for w in wire.tfc_slots(role) { if w != 0 { mask |= 1u64<<w.to_u64() } }
+        assert s.people[0].p.owned == mask
+        assert mask&(1u64<<s.people[0].p.weapon.to_u64()) != 0
+        s.input(1,wire.pack(wire.GameInput { seq: r.to_u32(), weapon: 19 }))
+        s.tick()
+        assert s.people[0].p.weapon < 19
+    }
+}
+
+test "TFC cooking preserves reload and counts, release ignores momentum and keeps the original fuse" {
+    let s = fortress_test(3)?
+    s.people[0].rounds[6] = 1
+    s.input(1,wire.pack(wire.GameInput { seq: 1, buttons: 2304 }))
+    s.tick()
+    assert s.people[0].reload != 0 && s.people[0].tf.fuse == 487
+    let .Some(frame) = wire.decode_frame(s.snapshot()) else { assert false; return }
+    let mask = frame.players[0].owned
+    assert (mask>>36)&15 == 0 && (mask>>40)&511 == 486 && (mask>>49)&1 == 1
+    s.people[0].b.vx = 128.0
+    s.input(1,wire.pack(wire.GameInput { seq: 2 }))
+    s.tick()
+    assert s.missiles.is_empty()
+    for _ in 0..102 { s.tick() }
+    assert s.missiles.len() == 1 && s.missiles[0].shot.weapon == 26
+    assert s.missiles[0].expires == 487 && s.missiles[0].shot.vx == 600.0
+    assert s.people[0].reload != 0 && s.people[0].p.weapon == 6
+}
+
+test "TFC same-batch grenade tap and death drop each spend one grenade" {
+    let s = fortress_test(5)?
+    s.input(1,wire.pack(wire.GameInput { seq: 1, buttons: 1024 }))
+    s.input(1,wire.pack(wire.GameInput { seq: 2 }))
+    for _ in 0..104 { s.tick() }
+    assert s.missiles.len() == 1 && s.people[0].rounds[19] == 1
+    s.now = 192
+    s.input(1,wire.pack(wire.GameInput { seq: 3, buttons: 2048 }))
+    s.tick()
+    s.damage(0,1,512)
+    s.tick()
+    assert s.missiles.len() == 2 && s.missiles[1].expires == 679
+    assert s.missiles[1].shot.vx == 0.0 && s.people[0].tf.grenade == 0
+}
+
+test "TFC handheld concussion multiplies your own speed and throws others outward" {
+    let s = fortress_test(1)?
+    s.people[1].p.role = 6
+    s.people[1].b.x = 32.0
+    s.people[0].b.vx = 256.0; s.people[0].b.vz = 128.0
+    s.now = 1
+    s.people[0].tf = Fortress { grenade: 20, fuse: 1 }
+    s.tfc_throw(0)
+    s.fly()
+    assert s.missiles.is_empty() && s.people[0].b.vx > 512.0 && s.people[0].b.vx < 768.0 && s.people[0].b.vz > 448.0
+    assert s.people[1].b.vx > 200.0
+    assert s.people[0].p.health == 75 && s.people[1].tf.concussion == 1921
+}
+
+test "TFC nail grenade rises, sweeps opposite hulls and explodes once" {
+    let s = fortress_test(3)?
+    s.people[1].b.x = -128.0
+    s.now = 1
+    s.missiles.push(Missile { shot: wire.GameShot { weapon: 26 }, owner: 0, expires: 1, damage: 120 })
+    s.fly()
+    assert s.missiles.len() == 1 && s.missiles[0].shot.z == 48.0
+    assert s.people[1].p.health < 75
+    s.now = 385
+    s.fly()
+    assert s.missiles.is_empty()
+}
+
+test "TFC detpack cancels on release, completes after three seconds and can be disarmed by scout" {
+    let s = fortress_test(4)?
+    s.people[0].b.ground = true
+    s.people[0].cmd.buttons = 4096
+    s.people[0].tfc_actions(1)
+    assert s.people[0].tf.planting == 385
+    s.people[0].cmd.buttons = 0
+    s.people[0].tfc_actions(384)
+    assert s.people[0].tf.planting == 0 && s.people[0].tf.word == 40
+    s.people[0].cmd.buttons = 4096
+    s.people[0].tfc_actions(513)
+    s.now = 897
+    assert s.tfc_fire(0) && s.people[0].tf.spent
+    s.fly()
+    s.missiles.retain { m => m.shot.weapon != 36 }
+    assert s.missiles.len() == 1 && s.missiles[0].expires == 1537
+    s.people[1].b.x = 16.0
+    s.fly()
+    assert s.missiles.len() == 1 && s.missiles[0].shot.x == 42.0 && s.people[1].p.health == 75
+}
+
+test "TFC pipes share launcher magazine and remote works while holding shotgun" {
+    let s = fortress_test(4)?
+    s.people[0].p.weapon = 8
+    s.input(1,wire.pack(wire.GameInput { seq: 1, buttons: 64 }))
+    s.tick()
+    assert s.people[0].rounds[7] == 5 && s.people[0].rounds[8] == 5
+    for j in 1..8u64 {
+        s.missiles.push(Missile { shot: wire.GameShot { weapon: 8, y: 512.0 }, owner: 0, expires: 16384, damage: 120 })
+    }
+    s.tfc_pipe(0)
+    assert s.missiles[0].expires == 1 && s.missiles[1].expires == 16384
+    s.people[0].p.weapon = 2
+    s.input(1,wire.pack(wire.GameInput { seq: 2, buttons: 128 }))
+    s.tick()
+    assert s.missiles.is_empty()
+}
+
+test "TFC map supply honors separate grenade pools and detpack entitlement" {
+    let s = fortress_test(4)?
+    s.entities("[{\"classname\":\"info_tfgoal\",\"origin\":\"0 0 24\",\"mdl\":\"models/backpack.mdl\",\"no_grenades_2\":\"2\",\"ammo_detpack\":\"1\"}]")?
+    s.people[0].rounds[19] = 0; s.people[0].rounds[21] = 1
+    s.people[0].tf.spent = true
+    s.touch_world(0)
+    assert s.people[0].rounds[19] == 0 && s.people[0].rounds[21] == 2 && !s.people[0].tf.spent
+}
+
+test "TFC class special keys and spy contact" {
+    let s = fortress_test(8)?
+    s.people[0].invis = 512
+    s.people[1].b.x = 16.0
+    s.tfc_reveal(0)
+    assert s.people[0].invis == 0
+    s.people[0].pressed = 128
+    s.people[0].p.role = 5
+    s.people[0].tfc_actions(1)
+    assert s.people[0].requested == 18
+    s.people[0].p.role = 3
+    s.people[0].tfc_actions(2)
+    assert s.people[0].pressed&256 != 0
+}
+
+test "TFC supply consumes exact shell pairs and rocket packs leave chambers alone" {
+    let s = fortress_test(3)?
+    s.entities("[{\"classname\":\"info_tfgoal\",\"origin\":\"0 0 24\",\"mdl\":\"models/backpack.mdl\",\"ammo_rockets\":\"20\"}]")?
+    s.people[0].tf.rockets = 0
+    s.people[0].tf.shells = 3
+    s.people[0].rounds[6] = 0; s.people[0].rounds[3] = 0
+    s.touch_world(0)
+    assert s.people[0].tf.rockets == 20 && s.people[0].rounds[6] == 0
+    let .Some(frame) = wire.decode_frame(s.snapshot()) else { assert false; return }
+    assert (frame.players[0].owned>>19)&255 == 20
+    s.people[0].p.weapon = 3
+    s.people[0].start_reload(3,1)
+    assert !s.people[0].reloading(3,65,0)
+    assert s.people[0].rounds[3] == 2 && s.people[0].tf.shells == 1
+    s.people[0].p.weapon = 2; s.people[0].rounds[2] = 0
+    s.people[0].start_reload(3,66)
+    assert !s.people[0].reloading(3,130,0)
+    assert s.people[0].rounds[2] == 1 && s.people[0].tf.shells == 0
+}
+
+test "TFC last inventory is edge triggered and toggles after a successful switch" {
+    let s = fortress_test(3)?
+    s.input(1,wire.pack(wire.GameInput { seq: 1, weapon: 2 }))
+    s.tick()
+    assert s.people[0].p.weapon == 2
+    s.input(1,wire.pack(wire.GameInput { seq: 2, buttons: 8192 }))
+    for _ in 0..32 { s.tick() }
+    assert s.people[0].p.weapon == 6
+    for _ in 0..32 { s.tick() }
+    assert s.people[0].p.weapon == 6
+    s.input(1,wire.pack(wire.GameInput { seq: 3 }))
+    s.input(1,wire.pack(wire.GameInput { seq: 4, buttons: 8192 }))
+    s.tick()
+    assert s.people[0].p.weapon == 2
+}
+
+test "TFC running sniper cannot bank charge and only attacker receives hit confirmation" {
+    let s = fortress_test(2)?
+    s.people[0].b.vx = 256.0
+    s.input(1,wire.pack(wire.GameInput { seq: 1, buttons: 64 }))
+    s.tick()
+    assert s.people[0].charge == 0
+    s.people[0].b.vx = 0.0
+    s.tick()
+    assert s.people[0].charge == 2
+    s.damage(0,0,16)
+    assert s.people[0].tf.hit == 0
+    s.damage(1,0,512)
+    let .Some(frame) = wire.decode_frame(s.snapshot()) else { assert false; return }
+    assert frame.players[0].owned>>62 == 3 && frame.players[1].owned>>62 == 0
+    s.now += 32
+    let .Some(next) = wire.decode_frame(s.snapshot()) else { assert false; return }
+    assert next.players[0].owned>>62 == 0
+}
+
+test "TFC pipes reflect from a wall before remote detonation" {
+    let s = fortress_test(4)?
+    s.terrain = special_wall()?
+    s.missiles.push(Missile { shot: wire.GameShot { weapon: 8, x: 6.0, z: 32.0, vx: 600.0, vy: 128.0 }, owner: 0, expires: 16384, damage: 120 })
+    s.fly()
+    assert s.missiles.len() == 1 && s.missiles[0].shot.vx < 0.0 && s.missiles[0].shot.vy == 96.0
+    s.people[0].p.health = 0
+    s.fly()
+    assert s.missiles.is_empty()
+}
+
+test "TFC automatic and charged rifle shots spend one shell pool including remainders" {
+    let s = fortress_test(2)?
+    s.people[0].p.weapon = 11
+    s.input(1,wire.pack(wire.GameInput { seq: 1, buttons: 64 }))
+    s.tick()
+    assert s.people[0].rounds[10] == 19 && s.people[0].rounds[11] == 59
+    s.people[0].p.weapon = 10
+    s.people[0].ready = 0
+    s.tick()
+    s.people[0].b.ground = true
+    s.input(1,wire.pack(wire.GameInput { seq: 2 }))
+    s.people[0].trigger(3,s.now)
+    s.people[0].tfc_spent_round(10)
+    assert s.people[0].rounds[11] == 56 && s.people[0].rounds[10] == 18
+    assert s.people[0].tfc_supply(WorldSupply { shells: 1 })
+    assert s.people[0].rounds[11] == 57 && s.people[0].rounds[10] == 19
+    assert s.people[0].tfc_supply(WorldSupply { shells: 65535 })
+    assert !s.people[0].tfc_supply(WorldSupply { shells: 1 })
+}
+
+test "TFC cannon and shotgun reload see the same shells" {
+    let s = fortress_test(6)?
+    s.people[0].spin = 1
+    s.input(1,wire.pack(wire.GameInput { seq: 1, buttons: 64 }))
+    s.tick()
+    assert s.people[0].tf.shells == 175
+    s.people[0].p.weapon = 3
+    s.people[0].rounds[3] = 0
+    s.people[0].tfc_load(gun(3,3))
+    assert s.people[0].rounds[9] == 173
+    assert s.people[0].tfc_supply(WorldSupply { shells: 1 })
+    assert s.people[0].rounds[9] == 174 && s.people[0].tf.shells == 174
+}
+
+test "TFC nails and darts have one counter and one pickup" {
+    let s = fortress_test(8)?
+    s.people[0].p.weapon = 14
+    s.input(1,wire.pack(wire.GameInput { seq: 1, buttons: 64 }))
+    s.tick()
+    assert s.people[0].rounds[4] == 23 && s.people[0].rounds[14] == 23
+    s.people[0].p.weapon = 4
+    s.people[0].ready = 0
+    s.tick()
+    assert s.people[0].rounds[4] == 22 && s.people[0].rounds[14] == 22
+    assert s.people[0].tfc_supply(WorldSupply { nails: 1 })
+    assert s.people[0].rounds[4] == 23 && s.people[0].rounds[14] == 23
+}
+
+test "TFC grenade chord uses secondary if primary is empty and walking slows spin" {
+    let s = fortress_test(6)?
+    s.people[0].rounds[19] = 0
+    s.input(1,wire.pack(wire.GameInput { seq: 1, buttons: 3072 }))
+    s.tick()
+    assert s.people[0].tf.grenade == 21 && s.people[0].rounds[21] == 0
+    assert wire.tfc_speed(6,9,640) < wire.tfc_speed(6,9,128)
+    assert !wire.tfc_tip(1).contains("detpack") && wire.tfc_tip(4).contains("detpack")
+}
+
+test "TFC projectiles stop at near sentry hull and cannot pass a wall" {
+    let s = fortress_test(9)?
+    s.sentries.push(Sentry { pos: wire.Body { x: 24.0, y: 0.0, z: 24.0 }, owner: 1, id: 2, next: 0 })
+    let m = Missile { shot: wire.GameShot { weapon: 16, z: 24.0, vx: 1500.0 }, owner: 0, damage: 23, expires: 128 }
+    assert !s.tfc_intercept(m,0.5)
+    s.missiles.push(m)
+    s.fly()
+    assert s.missiles.is_empty() && s.sentries[0].hp == 127
+    s.terrain = special_wall()?
+    s.sentries[0].pos.x = 32.0
+    s.missiles.push(m)
+    s.fly()
+    assert s.missiles.is_empty() && s.sentries[0].hp == 127
+}
+
+test "TFC empty sentry can launch its remaining rocket without free bullet damage" {
+    let s = fortress_test(9)?
+    s.sentries.push(Sentry { pos: wire.Body { x: 64.0, y: 0.0, z: 24.0 }, owner: 0, id: 1, level: 3, shells: 0, rockets: 1, next: 0 })
+    s.defenses()
+    assert s.missiles.len() == 1 && s.sentries[0].rockets == 0
+    assert s.people[1].p.health == 75 && s.people[1].p.armor == 25
+}
+
+test "TFC sequenced menu requests preserve authority and class identity" {
+    let s = fortress_test(8)?
+    s.input(1,wire.pack(wire.GameInput { seq: 1, weapon: 43 }))
+    s.people[0].tfc_actions(1)
+    let q = s.people[0].p
+    s.people[0].tfc_snapshot(mut q,1)
+    assert q.skin != 3 && q.owned&(1u64<<28) != 0
+    s.people[0].tfc_actions(513)
+    let p = s.people[0].p
+    s.people[0].tfc_snapshot(mut p,513)
+    assert p.role == 8 && p.skin == 3 && s.people[0].requested == 0
+    s.people[0].cmd.buttons = 64
+    s.people[0].tfc_actions(2)
+    assert s.people[0].tf.disguise == 0
+    s.people[0].requested = 51
+    s.people[0].tfc_actions(3)
+    assert s.people[0].tf.build == 0
+    s.people[0].p.role = 4
+    s.people[0].requested = 34
+    s.people[0].tfc_actions(4)
+    assert s.people[0].tf.timer == 6400
+}
+
+test "TFC dispenser resupplies nearby players and never fires" {
+    let s = fortress_test(3)?
+    s.sentries.push(Sentry { dispenser: true, pos: s.people[0].b, owner: 0, id: 1, next: 0, rockets: 40, armor: 60 })
+    s.people[0].tf.rockets = 0
+    s.people[0].p.armor = 0
+    s.people[1].p.armor = 0
+    s.defenses()
+    assert s.people[0].tf.rockets == 10 && s.people[0].p.armor == 20 && s.sentries[0].rockets == 30
+    assert s.people[1].p.armor == 0 && s.missiles.len() == 1 && s.missiles[0].shot.weapon == 35
+}
+
+test "TFC fatal damage records the projectile even after switching weapons" {
+    let s = fortress_test(3)?
+    s.people[0].p.weapon = 2
+    s.apply_damage(1,0,1024,6,false)
+    let p = s.people[1].p
+    s.people[1].tfc_snapshot(mut p,1)
+    assert p.health == 0 && (p.owned>>19)&65535 == 1 && (p.owned>>35)&31 == 6
+}
+
+test "TFC feign remains targetable and silent until released" {
+    let s = fortress_test(8)?
+    s.people[0].requested = 55
+    s.people[0].b.ground = true
+    s.people[0].tfc_actions(8)
+    assert s.people[0].tf.feign == 2 && s.people[0].invis == 0
+    let p = s.people[0].p
+    s.people[0].tfc_snapshot(mut p,8)
+    assert p.skin == 11 && p.owned&(1u64<<27) != 0
+    s.people[0].requested = 56
+    s.people[0].tfc_actions(9)
+    assert s.people[0].tf.feign == 0
+}
+
+test "TFC engineer can initially afford the dispenser and gains metal from world supplies" {
+    let s = fortress_test(9)?
+    let p = s.people[0].p
+    s.people[0].tfc_snapshot(mut p,1)
+    assert p.owned>>27&3 == 1
+    assert s.people[0].tfc_supply(WorldSupply { cells: 32 })
+    s.people[0].tfc_snapshot(mut p,2)
+    assert p.owned>>27&3 == 3
+}
+
+test "TFC flames stack to four and burn out five seconds after the last" {
+    let s = fortress_test(3)?
+    for _ in 0..6 { s.people[0].tfc_ignite(1,s.now) }
+    assert s.people[0].tf.flames == 4 && s.people[0].burn == s.now+640
+    s.people[0].p.armor = 0
+    for _ in 0..700 { s.tick() }
+    assert s.people[0].burn <= s.now && s.people[0].p.health == 65
+}
+
+test "TFC dispenser takes a quarter, serves once a second and makes more" {
+    let s = fortress_test(9)?
+    s.people[0].p.armor = 40; s.people[0].tf.metal = 100; s.people[0].tf.shells = 40
+    s.sentries.push(Sentry { dispenser: true, pos: s.people[1].b, owner: 0, id: 1, next: 0, shells: 0 })
+    s.people[0].tfc_stock(mut s.sentries[0])
+    assert s.sentries[0].shells == 10 && s.sentries[0].cells == 25 && s.sentries[0].armor == 10
+    assert s.people[0].tf.shells == 8 && s.people[0].tf.metal == 19 && s.people[0].p.armor == 8
+    s.people[0].b.x = 512.0
+    s.people[1].tf.shells = 0; s.people[1].p.armor = 0
+    s.now = 1; s.tfc_distribute(0)
+    assert s.people[1].tf.shells == 10 && s.people[1].p.armor == 10 && s.sentries[0].shells == 0
+    s.now = 1537; s.tfc_distribute(0)
+    assert s.sentries[0].rockets > 0 && s.people[1].tf.shells == 30 && s.people[1].p.armor == 30 && s.sentries[0].armor == 30
+}
+
+test "TFC discard boxes what a class cannot fire and an engineer pays in metal" {
+    let s = fortress_test(1)?
+    assert s.people[0].tf.spare[2] == 50
+    s.tfc_discard(0)
+    assert s.prizes.len() == 1 && s.prizes[0].supply.cells == 50 && s.people[0].tf.spare[2] == 0
+    s.tfc_discard(0)
+    assert s.prizes.len() == 1
+    let e = fortress_test(9)?
+    e.people[0].tf.metal = 100
+    e.tfc_discard(0)
+    let a = e.prizes[0].supply
+    assert a.shells == 12 && a.nails == 20 && a.cells == 10 && a.rockets == 10 && e.people[0].tf.metal == 16
+}
+
+test "TFC grenades go out in closed rooms, and nothing is built in others" {
+    let s = fortress_test(3)?
+    let room = wire.Body { x: -64.0, y: -64.0, z: -64.0 }
+    s.bans.push(TfcBan { lo: room, hi: wire.Body { x: 64.0, y: 64.0, z: 64.0 }, build: false })
+    let hp = s.people[0].p.health
+    s.blast(Missile { shot: wire.GameShot { weapon: 19, z: 24.0 }, owner: 1, damage: 180, expires: 1 },s.people.len())
+    assert s.people[0].p.health == hp
+    s.blast(Missile { shot: wire.GameShot { weapon: 6, z: 24.0 }, owner: 1, damage: 100, expires: 1 },s.people.len())
+    assert s.people[0].p.health < hp && !s.tfc_banned(0.0,0.0,0.0,true)
+}
+
+test "TFC caltrops scatter six spikes, each wounds one foot, and healing closes it" {
+    let s = fortress_test(1)?
+    s.terrain = fortress_floor()?
+    s.people[0].p.role = 1; s.people[0].p.health = 75
+    // Days into a match, where a careless product would overflow.
+    s.now = 1u64<<40
+    s.people[0].tf.grenade = 24; s.people[0].tf.fuse = s.now+1
+    s.now += 1
+    s.tfc_throw(0)
+    assert s.missiles.len() == 6 && s.people[0].tf.grenade == 0
+    s.people[0].p.health = 0; s.people[1].p.health = 0
+    for _ in 0..256 { s.now += 1; s.fly() }
+    let m = s.missiles[0]
+    assert s.missiles.len() == 6 && m.shot.vz == 0.0 && m.shot.z > 0.0 && m.shot.z < 1.0
+    s.people[1].p.role = 3; s.people[1].p.health = 100; s.people[1].p.armor = 0
+    s.people[1].b.x = m.shot.x; s.people[1].b.y = m.shot.y; s.people[1].b.z = 0.0; s.people[1].b.ground = true
+    s.fly()
+    assert s.missiles.len() < 6 && s.people[1].tf.legs >= 2.0 && s.people[1].p.health < 100
+    let p = wire.GamePlayer { health: 50, role: 3 }
+    s.people[1].tf.legs = 4.0
+    s.people[1].tfc_snapshot(mut p,s.now)
+    assert wire.tfc_limp(p.owned) == 0.6
+    s.people[1].p.health = 40; s.people[1].tf.seen = 40
+    s.people[1].tfc_mend()
+    assert s.people[1].tf.legs == 4.0
+    s.people[1].p.health = 60
+    s.people[1].tfc_mend()
+    assert s.people[1].tf.legs == 0.0
+}
+
+priv fn fortress_floor() -> wire.Terrain fails { wire.Bad } {
+    let data = std.bytes.Bytes.new()
+    data.push_u32_le(6)
+    let planes: [f32;24] = [-1.0,0.0,0.0,512.0, 1.0,0.0,0.0,512.0, 0.0,-1.0,0.0,512.0, 0.0,1.0,0.0,512.0, 0.0,0.0,-1.0,64.0, 0.0,0.0,1.0,0.0]
+    for v in planes { data.push_u32_le(v.to_bits()) }
+    wire.Terrain.new(data)?
+}
+
+test "TFC buildings take their time, are paid for when done and leave a wreck" {
+    let s = fortress_test(9)?
+    s.terrain = fortress_floor()?
+    s.people[0].tf.metal = 200; s.people[0].b.ground = true
+    s.tfc_order(0,50)
+    assert s.sentries.len() == 1 && s.people[0].tf.metal == 200 && s.people[0].tf.rooted == s.now+640
+    assert s.sentries[0].pos.x == 64.0 && std.f32.abs(s.sentries[0].pos.z-24.0) < 0.1
+    s.tfc_order(0,51)
+    assert s.sentries.len() == 1
+    s.tfc_order(0,30)
+    assert s.sentries.is_empty() && s.people[0].tf.rooted == 0
+    s.tfc_order(0,50)
+    s.now += 640
+    s.defenses()
+    assert s.sentries[0].done == 0 && s.people[0].tf.metal == 70
+    s.tfc_order(0,20)
+    assert s.sentries[0].front == 360.0
+    s.people[0].tf.metal = 0
+    s.tfc_order(0,52)
+    assert s.sentries.is_empty() && s.people[0].tf.metal == 65
+    s.people[0].tf.metal = 200
+    s.tfc_order(0,51)
+    s.now += 256
+    s.defenses()
+    s.people[0].b.x = 40.0
+    let hurt = s.people[0].p.health+s.people[0].p.armor
+    s.tfc_order(0,23)
+    s.defenses()
+    assert s.sentries.is_empty() && s.missiles.len() == 1 && s.people[0].p.health+s.people[0].p.armor < hurt
+}
+
+test "TFC teleporters pair up, carry their engineer and cool for ten seconds" {
+    let s = fortress_test(9)?
+    s.terrain = fortress_floor()?
+    s.people[1].b.x = -400.0
+    for (kind,x) in [(24u8,0.0f32),(27,256.0)] {
+        s.people[0].tf.metal = 125; s.people[0].b.x = x; s.people[0].b.ground = true; s.people[0].tf.rooted = 0
+        s.tfc_order(0,kind)
+        s.now += 512
+        s.defenses()
+        assert s.people[0].tf.metal == 0
+    }
+    assert s.sentries.len() == 2 && s.sentries[0].gate == 32 && s.sentries[1].gate == 33
+    for _ in 0..64 { s.now += 1; s.defenses() }
+    assert s.sentries[0].state == 2 && s.sentries[1].state == 2
+    s.people[0].tf.rooted = 0
+    s.people[0].b.x = 64.0; s.people[0].b.vx = 0.0; s.people[0].b.vy = 0.0
+    for _ in 0..52 { s.now += 1; s.defenses() }
+    assert s.people[0].b.x == 320.0 && s.people[0].tf.rooted > s.now && s.sentries[0].state == 6
+    for _ in 0..33 { s.now += 1; s.defenses() }
+    assert s.people[0].tf.rooted == 0 && s.sentries[1].state == 6
+    for _ in 0..1408 { s.now += 1; s.defenses() }
+    assert s.sentries[0].state == 2 && s.sentries[1].state == 2
+}
+
+test "TFC starts hand out what their map says, within each class's limits" {
+    let s = fortress_test(3)?
+    s.gifts.push(tfc_gift([MapEntity { goal_no: "100", ammo_rockets: "30", ammo_shells: "200", armorvalue: "200", no_grenades_1: "4", no_grenades_2: "-4" }],"100"))
+    s.spawn(0)
+    let f = s.people[0].p
+    assert f.armor == 200 && s.people[0].rounds[19] == 4 && s.people[0].rounds[26] == 0 && s.people[0].tf.rockets == 36
+    assert tfc_gift([],"7").first == 0
+}
+
+test "TFC buildings stop walkers, bear those on top and let out whoever is inside" {
+    for (kind,tall) in [(17u8,69.2f32),(28,24.0),(32,12.0)] {
+        let s = fortress_test(9)?
+        s.terrain = fortress_floor()?
+        s.people[1].b.x = -400.0; s.people[0].b.x = 0.0; s.people[0].b.ground = true
+        s.sentries.push(Sentry { dispenser: kind == 28, gate: if kind == 32 { 32 } else { 0 }, pos: wire.Body { x: 96.0, y: 0.0, z: 24.0 }, owner: 9, id: 9, next: std.u64.MAX, shells: 0 })
+        for n in 1u32..193u32 { s.input(1,wire.pack(wire.GameInput { seq: n, buttons: 1 })); s.tick() }
+        // Only the teleporter is low enough to walk over.
+        if kind == 32 { assert s.people[0].b.x > 160.0 } else { assert s.people[0].b.x > 62.0 && s.people[0].b.x < 65.0 }
+        s.people[0].b = wire.Body { x: 96.0, y: 0.0, z: 100.0 }
+        for n in 193u32..321u32 { s.input(1,wire.pack(wire.GameInput { seq: n })); s.tick() }
+        assert s.people[0].b.ground && std.f32.abs(s.people[0].b.z-tall) < 0.5
+        s.people[0].b = wire.Body { x: 100.0, y: 0.0, z: 0.0, ground: true }
+        for n in 321u32..449u32 { s.input(1,wire.pack(wire.GameInput { seq: n, buttons: 1 })); s.tick() }
+        assert s.people[0].b.x > 160.0
+    }
+}
+
+priv fn press(mut s: Sim, n: u64, buttons: u16, pitch: f32) {
+    for _ in 0..n { s.input(1,wire.pack(wire.GameInput { seq: s.now.to_u32()+1, buttons, pitch })); s.tick() }
+}
+
+test "TFC ladders are climbed by looking up them and let go by a jump" {
+    let s = fortress_test(3)?
+    s.terrain = fortress_floor()?
+    s.people[1].b.x = -400.0
+    s.terrain.cs_zone(wire.Body { x: 60.0, y: -16.0, z: 0.0 },wire.Body { x: 64.0, y: 16.0, z: 400.0 },false)?
+    s.people[0].b = wire.Body { x: 40.0, y: 0.0, z: 0.0, ground: true }
+    press(mut s,128,1,45.0)
+    assert s.people[0].b.z > 100.0 && s.people[0].b.z < 300.0
+    let held = s.people[0].b.z
+    press(mut s,64,0,0.0)
+    assert std.f32.abs(s.people[0].b.z-held) < 1.0
+    press(mut s,1,16,0.0)
+    assert s.people[0].b.vx < -200.0
+}
+
+test "TFC water carries, drowns after twelve seconds and breaks a fall" {
+    let s = fortress_test(3)?
+    s.terrain = fortress_floor()?
+    s.people[1].b.x = -400.0
+    s.terrain.cs_zone(wire.Body { x: -500.0, y: -500.0, z: 0.0 },wire.Body { x: 500.0, y: 500.0, z: 300.0 },true)?
+    s.people[0].b = wire.Body { x: 0.0, y: 0.0, z: 280.0, vz: -900.0 }
+    press(mut s,16,0,0.0)
+    assert s.people[0].p.health == 100
+    s.people[0].b = wire.Body { x: 0.0, y: 0.0, z: 100.0 }
+    press(mut s,128,16,0.0)
+    assert s.people[0].b.z > 150.0
+    press(mut s,64,1,0.0)
+    assert s.people[0].b.vx > 100.0 && s.people[0].b.vx <= 192.5
+    s.people[0].b = wire.Body { x: 0.0, y: 0.0, z: 310.0 }
+    press(mut s,1,0,0.0)
+    s.people[0].b = wire.Body { x: 0.0, y: 0.0, z: 0.0, ground: true }
+    press(mut s,1500,0,0.0)
+    assert s.people[0].p.health == 100
+    press(mut s,512,0,0.0)
+    assert s.people[0].p.health < 100 && s.people[0].p.health > 60
+}
+
+test "TFC landings hurt by speed and by class" {
+    for (role,most,least) in [(1u8,75u16,60u16),(3,100,80),(6,100,70)] {
+        let s = fortress_test(role)?
+        s.terrain = fortress_floor()?
+        s.people[1].b.x = -400.0
+        let before = s.people[0].p.health
+        s.people[0].b = wire.Body { x: 0.0, y: 0.0, z: 1.0, vz: -600.0 }
+        press(mut s,4,0,0.0)
+        assert s.people[0].p.health == before
+        s.people[0].b = wire.Body { x: 0.0, y: 0.0, z: 1.0, vz: -900.0 }
+        press(mut s,4,0,0.0)
+        assert s.people[0].p.health < most && s.people[0].p.health >= least
+    }
+}
+
+test "TFC spanner fills a dispenser from the engineer's pockets and says what it holds" {
+    let s = fortress_test(9)?
+    s.sentries.push(Sentry { dispenser: true, pos: s.people[0].b, owner: 0, id: 1, next: 0, hp: 150, armor: 60 })
+    s.people[0].tf.shells = 50; s.people[0].tf.metal = 30; s.people[0].rounds[16] = 25; s.people[0].tf.spare[1] = 4
+    s.tfc_service(0,0)
+    let g = s.sentries[0]
+    assert (g.shells,g.nails,g.rockets,g.cells) == (65,25,4,30)
+    assert s.people[0].tf.shells == 10 && s.people[0].tf.metal == 0 && s.people[0].tf.spare[1] == 0
+    let a = s.pending[0].shot
+    assert a.weapon == 36 && a.id == s.people[0].p.id && a.x == 26.0 && a.y == 150.0 && a.z == 4.0 && a.vx == 61470.0
+}
+
+test "TFC medics heal two every three seconds, up to their own ninety" {
+    for (role,want) in [(5u8,54u16),(3,50)] {
+        let s = fortress_test(role)?
+        s.people[0].p.health = 50
+        for _ in 0..768u64 { s.tick() }
+        assert s.people[0].p.health == want
+    }
+    let s = fortress_test(5)?
+    s.people[0].p.health = 89
+    for _ in 0..768u64 { s.tick() }
+    assert s.people[0].p.health == 90
+}
+
+test "TFC infection jumps to everyone near but medics and names both sides" {
+    let s = fortress_test(5)?
+    s.people[1].b = s.people[0].b
+    s.people[1].b.x += 64.0
+    s.people[1].infected = true; s.people[1].infector = 0
+    s.tfc_contagion(1)
+    assert !s.people[0].infected && s.pending.is_empty()
+    s.people[0].p.role = 3
+    s.tfc_contagion(1)
+    assert s.people[0].infected && s.pending.len() == 2 && s.pending[0].shot.x == 51.0 && s.pending[1].shot.x == 52.0
+}
+
+test "TFC tripod keeps the way it was built while the gun turns" {
+    for base in [0.0f32,90.0,-45.0,725.0] {
+        for aim in [0.0f32,-180.0,359.9,1234.5] {
+            let v = wire.tfc_stance(aim,base)
+            let (x,y) = (std.f32.abs(wire.tfc_aim(v)-(aim-std.f32.floor(aim/360.0)*360.0)),std.f32.abs(wire.tfc_base(v)-(base-std.f32.floor(base/360.0)*360.0)))
+            assert v < 0.0625 && (x < 0.1 || x > 359.8) && (y < 0.8 || y > 359.0)
+        }
+    }
+}
+
+test "TFC a nail that leaves the map is forgotten, one inside it flies on" {
+    let slab = std.bytes.Bytes.new()
+    slab.push_u32_le(6)
+    for v in [1.0f32,0.0,0.0,512.0,-1.0,0.0,0.0,512.0,0.0,1.0,0.0,512.0,0.0,-1.0,0.0,512.0,0.0,0.0,1.0,0.0,0.0,0.0,-1.0,64.0] { slab.push_u32_le(v.to_bits()) }
+    let s = Sim { game: 3, terrain: wire.Terrain.new(slab.view_of())? }
+    s.spawns.push(wire.Body { x: 0.0, y: 0.0, z: 0.03125, ground: true }); s.angles.push(0.0)
+    s.join(1)
+    s.missiles.push(Missile { owner: s.people[0].score, damage: 9, expires: 4096, shot: wire.GameShot { id: 1, weapon: 4, x: 100.0, z: 100.0, vx: 1000.0 } })
+    for _ in 0..32u64 { s.tick() }
+    assert s.missiles.len() == 1
+    for _ in 0..64u64 { s.tick() }
+    assert s.missiles.is_empty()
+}

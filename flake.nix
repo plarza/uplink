@@ -26,7 +26,16 @@
               sha256 = release.${program};
             };
             dontUnpack = true;
-            installPhase = "install -Dm755 $src $out/bin/uplinkd";
+            # The maps of the same release, where the server looks for them.
+            installPhase = ''
+              install -Dm755 $src $out/bin/uplinkd
+            '' + nixpkgs.lib.optionalString (release ? "uplinkd-games.tar.gz") ''
+              mkdir -p $out/share/uplink
+              tar -xzf ${pkgs.fetchurl {
+                url = "https://github.com/plarza/uplink/releases/download/v${release.version}/uplinkd-games.tar.gz";
+                sha256 = release."uplinkd-games.tar.gz";
+              }} -C $out/share/uplink
+            '';
             meta.mainProgram = "uplinkd";
           };
         }

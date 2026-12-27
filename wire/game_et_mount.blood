@@ -1,0 +1,93 @@
+/// The MG42s that stand on the maps (misc_mg42), and whoever is behind one.
+namespace wire
+
+/// In the hands of whoever mans one, in place of what they carried.
+pub const ET_MOUNTED: u8 = 25
+priv const BEHIND: f32 = 36.0
+
+// Where the barrel turns, the middle of its arc, and how far it goes each
+// way. High guns fire from 16 units further up. Tripods are drawn and solid.
+@derive(Copy)
+pub struct EtMount { pub x: f32, pub y: f32, pub z: f32, pub yaw: f32, pub harc: f32, pub varc: f32, pub high: bool }
+
+priv fn et_way(yaw: f32, pitch: f32) -> Axis3 {
+    let (a,e) = (yaw.to_f64()*0.017453292519943295,pitch.to_f64()*0.017453292519943295)
+    let level = std.f64.cos(e)
+    xyz((std.f64.cos(a)*level).to_f32(),(std.f64.sin(a)*level).to_f32(),std.f64.sin(e).to_f32())
+}
+
+/// PM_UpdateViewAngles: half as far down as up, and so far to either side.
+pub fn EtMount.hold(m: EtMount, yaw: f32, pitch: f32) -> (f32,f32) {
+    let off = yaw-m.yaw
+    while off > 180.0 { off -= 360.0 }
+    while off < -180.0 { off += 360.0 }
+    (yaw-off+std.f32.clamp(off,-m.harc,m.harc),std.f32.clamp(pitch,-m.varc*0.5,m.varc))
+}
+
+/// The one this soldier stands behind.
+pub fn Terrain.et_manned(t: Terrain, b: Body) -> Option<u64> {
+    let (best,at) = (4096.0f32,t.mounts.len())
+    for i in 0..t.mounts.len() {
+        let m = t.mounts[i]
+        let (x,y,z) = (m.x-b.x,m.y-b.y,m.z-b.z-24.0)
+        if z < -8.0 || z > 48.0 { continue }
+        let d = x*x+y*y
+        if d < best { best = d; at = i }
+    }
+    if at < t.mounts.len() { .Some(at) } else { .None }
+}
+
+/// clamp_playerbehindgun: 36 units behind the pivot, wherever that is.
+pub fn Terrain.et_crew(t: Terrain, mut b: Body, m: EtMount, yaw: f32, pitch: f32) {
+    let way = et_way(yaw,pitch)
+    b.x = m.x-way.x*BEHIND; b.y = m.y-way.y*BEHIND
+    b.vx = 0.0; b.vy = 0.0; b.vz = 0.0
+    b.ground = true; b.duck = false; b.et_prone = false; b.et_lean = 0.0
+}
+
+/// Back to the middle of the arc if the gun was let go of inside a wall.
+pub fn Terrain.et_release(t: Terrain, mut b: Body, m: EtMount) {
+    if t.sweep(xyz(b.x,b.y,b.z),xyz(0.0,0.0,0.0),18.0,b.height(2)).inside { t.et_crew(mut b,m,m.yaw,0.0) }
+}
+
+/// Cmd_Activate_f: the gun looked at within 96 units, from behind and standing.
+pub fn Terrain.et_grip(t: Terrain, b: Body, yaw: f32, pitch: f32) -> Option<u64> {
+    if b.duck || b.et_prone { return .None }
+    let (from,way) = (xyz(b.x,b.y,b.eye(2)),et_way(yaw,pitch).scale(96.0))
+    let (best,at) = (1.0f32,t.mounts.len())
+    for i in 0..t.mounts.len() {
+        let m = t.mounts[i]
+        let up = m.z-b.z-24.0
+        if up < 0.0 || up >= 40.0 { continue }
+        let ahead = et_way(m.yaw,0.0)
+        if (b.x-m.x)*ahead.x+(b.y-m.y)*ahead.y > 0.0 { continue }
+        let (enter,leave) = (0.0f32,1.0f32)
+        for k in 0..3u8 {
+            let (lo,hi) = match k { 0 => (m.x-24.0,m.x+24.0), 1 => (m.y-24.0,m.y+24.0), _ => (m.z-8.0,m.z+48.0) }
+            let (p,d) = (from.axis(k),way.axis(k))
+            if d == 0.0 { if p < lo || p > hi { leave = -1.0 }; continue }
+            let (a,c) = ((lo-p)/d,(hi-p)/d)
+            enter = std.f32.max(enter,std.f32.min(a,c)); leave = std.f32.min(leave,std.f32.max(a,c))
+        }
+        if enter <= leave && enter < best { best = enter; at = i }
+    }
+    if at == t.mounts.len() || (best > 0.0 && t.ray(from.x,from.y,from.z,way.x*best,way.y*best,way.z*best) < 1.0) { return .None }
+    .Some(at)
+}
+
+test "ET mounted guns hold their crew behind them and inside their arc" {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(16); b.push_u32_le(3)
+    for v in [100.0f32,0.0,48.0,90.0,50.0,45.0,1.0,0.0,0.0,0.0,0.0,0.0] { b.push_u32_le(v.to_bits()) }
+    let t = Terrain.new([])?
+    t.et_places(b.view_of())?
+    let m = t.mounts[0]
+    assert m.high && m.hold(170.0,60.0) == (140.0,45.0) && m.hold(30.0,-60.0) == (40.0,-22.5) && m.hold(450.0,0.0).0 == 450.0
+    let p = Body { x: 100.0, y: -60.0, z: 0.0, ground: true }
+    assert t.et_grip(p,90.0,0.0) is .Some(0) && t.et_grip(p,-90.0,0.0).is_none()
+    // Not from the wrong end, from the floor or from below.
+    assert t.et_grip(Body { x: 100.0, y: 60.0, z: 0.0, ground: true },-90.0,0.0).is_none()
+    assert t.et_grip(Body { x: 100.0, y: -60.0, z: -40.0, ground: true },90.0,30.0).is_none()
+    t.et_crew(mut p,m,90.0,0.0)
+    assert std.f32.abs(p.y+36.0) < 0.001 && std.f32.abs(p.x-100.0) < 0.001 && t.et_manned(p) is .Some(0)
+}

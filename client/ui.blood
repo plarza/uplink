@@ -17,13 +17,14 @@ pub struct Lines {
     pub home: str
     pub open: str
     pub user: str
+    pub packs: std.sync.Sink<u64>
     pub checks: std.sync.Sink<update.Order>
     /// The app on disk, when it can be replaced.
     pub app: str
 }
 
 /// A window on screen.
-priv struct Win { key: u32, kind: Kind, sheet: u32, window: Option<mac.Obj>, layer: Option<mac.Obj>, number: i64, w: f32, h: f32, scale: f32, mem: kit.Mem, dirty: bool, wake: u64, last: u64, seen: bool, sized: (f32, f32, f32), shown: bool, cursor: kit.Cursor }
+priv struct Win { playing: bool = false, overlay: bool = false, key: u32, kind: Kind, sheet: u32, window: Option<mac.Obj>, layer: Option<mac.Obj>, number: i64, w: f32, h: f32, scale: f32, mem: kit.Mem, dirty: bool, wake: u64, last: u64, seen: bool, sized: (f32, f32, f32), shown: bool, cursor: kit.Cursor }
 /// Pictures the GPU may still be reading.
 priv struct Held { image: mac.Obj, luma: mac.Obj, chroma: mac.Obj, until: u64 }
 
@@ -42,7 +43,7 @@ pub fn save_settings(dir: str, s: Settings) needs { std.sys.Fs } {
     let ok = try { std.sys.Fs.write("$dir/settings.json.new", std.bytes.of_str(pretty))?; std.sys.Fs.rename("$dir/settings.json.new", "$dir/settings.json")?; true } catch { _ => false }
 }
 
-pub fn ui(l: Lines) needs { std.sys.Process, mac.Sys, mac.Kit, mac.Low, stage.Notes, video.Cap, photo.Img, audio.Core, net.Wake, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.Unsafe } {
+pub fn ui(l: Lines) needs { gamerender.Metal, std.sys.Process, mac.Sys, mac.Kit, mac.Low, stage.Notes, video.Cap, photo.Img, audio.Core, net.Wake, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.Unsafe } {
     let _ = audio.Core.hurry(0x21, 0)
     // The sound first: the speakers take a moment, and it should come with the window rather than after it.
     let a = App.new(load_settings(l.home, l.user))
@@ -57,6 +58,8 @@ pub fn ui(l: Lines) needs { std.sys.Process, mac.Sys, mac.Kit, mac.Low, stage.No
     let letters = match (try gfx.Letters.open(gpu.device, 2.0, icons)) { .Ok(x) => x, .Err(_) => return }
     icons = []
     let k = kit.Kit.new(move letters)
+    a.on_disk = installed(l.home)
+    if a.on_disk { a.pack_queue.push(WARM_PACK) }
     a.dir = l.home.clone()
     a.country = if mac.Sys.country(mac.Sys.locale(mac.Sys.c_locale())) is .Some(c) { mac.read_text(c) } else { "" }
     a.zone = std.sys.Clock.zone_offset(std.sys.Clock.wall()) catch { _ => 0 }
@@ -73,6 +76,7 @@ pub fn ui(l: Lines) needs { std.sys.Process, mac.Sys, mac.Kit, mac.Low, stage.No
     let alarm: u64 = 0
     // The menu bar is made anew only after something that could change it.
     let menus_due = true
+    let last_scores: u64 = 0
     let over = false
     if !a.set.hotkeys.is_empty() { a.jobs.push(.Listen) }
     if l.open.is_empty() && a.set.rejoin && !a.set.last.is_empty() { for m in a.set.marks.clone() { if m.address == a.set.last { a.connect(m, "") } } }
@@ -93,7 +97,7 @@ pub fn ui(l: Lines) needs { std.sys.Process, mac.Sys, mac.Kit, mac.Low, stage.No
         if move first is .Ok(e) { queue.push(move e) }
         // Everything already waiting, but only so much before drawing.
         while queue.len() < 512 { match l.events.try_recv() { .Ok(e) => queue.push(move e), .Err(_) => break } }
-        for e in queue { if !(e is .Mouse { .. } || e is .Video { .. } || e is .Sound { .. } || e is .Size { .. }) { menus_due = true } }
+        for e in queue { if !(e is .Net { news: .Game { .. }, .. } || e is .Mouse { .. } || e is .Video { .. } || e is .Sound { .. } || e is .Size { .. }) { menus_due = true } }
         for e in move queue {
             match move e {
                 .Opened { key, window, layer, number, w, h, scale } => {
@@ -126,12 +130,46 @@ pub fn ui(l: Lines) needs { std.sys.Process, mac.Sys, mac.Kit, mac.Low, stage.No
                 }
                 .Key { window, key } => {
                     if a.catching { continue }
+                    if a.live() && a.conns[a.at].arena != wire.NO_MAP && wins.view_of().any({ w => w.kind == .Main && w.number == window }) {
+                        let title = (a.conns[a.at].arena/256).to_u64()+1
+                        if a.conns[a.at].typing.is_some() {
+                            if key.mods.main() && key.text == "v" { paste_to = window; l.desk.ask(.Read); continue }
+                            if a.say_press(key) { a.conns[a.at].typing = .None; if !l.desk.hidden { game_host.typed() } }
+                            all_dirty(mut wins)
+                            continue
+                        }
+                        if !key.again && !key.mods.main() && !a.conns[a.at].choosing && a.conns[a.at].game_menu == 0 {
+                            if say_key(key.code,title) is .Some(side) { a.conns[a.at].typing = .Some(Typing { side }); a.skip_letter = true; all_dirty(mut wins); continue }
+                        }
+                    }
+                    // Before the first click, or after a focus change, AppKit
+                    // delivers keys to the content view. Keep menu keys live.
+                    let page = game_host.menu_page(key.code,if a.live() && a.conns[a.at].arena != wire.NO_MAP { (a.conns[a.at].arena/256).to_u64()+1 } else { 0 })
+                    if page != 0 && a.live() && a.conns[a.at].arena != wire.NO_MAP && wins.view_of().any({ w => w.kind == .Main && w.number == window }) {
+                        if key.again { continue }
+                        if !a.conns[a.at].choosing && a.conns[a.at].game_menu == 0 {
+                            a.conns[a.at].game_menu = page
+                            all_dirty(mut wins)
+                            continue
+                        }
+                    }
                     if key.mods.main() && key.text == "v" { paste_to = window; l.desk.ask(.Read); continue }
                     if wins.find_index({ q => q.number == window }) is .Some(i) { wins[i].mem.input.mods = key.mods; wins[i].mem.input.keys.push(key); pass(l, mut k, mut a, mut wins, i, tags) }
                 }
-                .Text { window, text } => if !a.catching { if wins.find_index({ q => q.number == window }) is .Some(i) { wins[i].mem.input.typed.push(text); pass(l, mut k, mut a, mut wins, i, tags) } }
-                .Marked { window, text } => for x in mut wins { if x.number == window { x.mem.input.marked = text.clone(); x.dirty = true } }
-                .Clip { text } => { k.clip = text; if wins.find_index({ q => q.number == paste_to }) is .Some(i) { wins[i].mem.input.keys.push(kit.Key { code: 9, text: "v", mods: kit.Mods { cmd: true }, again: false }); pass(l, mut k, mut a, mut wins, i, tags) } }
+                .Text { window, text } => if a.live() && a.conns[a.at].typing.is_some() {
+                    // The letter of the key that opened the line is not part of it.
+                    let first = std.mem.replace(mut a.skip_letter,false)
+                    if !first { if std.mem.replace(mut a.conns[a.at].typing,.None) is .Some(t) { t.push(text,(a.conns[a.at].arena/256).to_u8()); t.marked = ""; a.conns[a.at].typing = .Some(move t) } }
+                    all_dirty(mut wins)
+                } else if !a.catching { if wins.find_index({ q => q.number == window }) is .Some(i) { wins[i].mem.input.typed.push(text); pass(l, mut k, mut a, mut wins, i, tags) } }
+                .Marked { window, text } => if a.live() && a.conns[a.at].typing.is_some() {
+                    if std.mem.replace(mut a.conns[a.at].typing,.None) is .Some(t) { t.marked = text.clone(); a.conns[a.at].typing = .Some(move t) }
+                    all_dirty(mut wins)
+                } else { for x in mut wins { if x.number == window { x.mem.input.marked = text.clone(); x.dirty = true } } }
+                .Clip { text } => if a.live() && a.conns[a.at].typing.is_some() {
+                    if std.mem.replace(mut a.conns[a.at].typing,.None) is .Some(t) { t.push(text,(a.conns[a.at].arena/256).to_u8()); a.conns[a.at].typing = .Some(move t) }
+                    all_dirty(mut wins)
+                } else { k.clip = text; if wins.find_index({ q => q.number == paste_to }) is .Some(i) { wins[i].mem.input.keys.push(kit.Key { code: 9, text: "v", mods: kit.Mods { cmd: true }, again: false }); pass(l, mut k, mut a, mut wins, i, tags) } }
                 .Menu { tag } => {
                     if tag == -1 { for x in wins { if x.kind == .Main { if x.window is .Some(w) { l.desk.ask(.Front { window: w }) } } } }
                     else if tag >= 100000 {
@@ -141,11 +179,28 @@ pub fn ui(l: Lines) needs { std.sys.Process, mac.Sys, mac.Kit, mac.Low, stage.No
                         if c == "v" { l.desk.ask(.Read) } else if wins.find_index({ q => q.number == paste_to }) is .Some(i) { wins[i].mem.input.keys.push(kit.Key { code: 0, text: c, mods: kit.Mods { cmd: true }, again: false }); pass(l, mut k, mut a, mut wins, i, tags) }
                     } else if tag >= 0 && tag.to_u64() < tags.len() { a.act(tags[tag.to_u64()]); all_dirty(mut wins) }
                 }
-                .Global { code, mods, down } => { global_key(mut a, code, mods, down); all_dirty(mut wins) }
+                .Global { code, mods, down } => {
+                    // -commandmenu.
+                    if code == 4 && !down && a.live() && a.conns[a.at].game_menu == 15 { menu_back(mut a.conns[a.at]) }
+                    global_key(mut a, code, mods, down); all_dirty(mut wins)
+                }
                 .Url { url } => { a.act(.OpenUrl { url }); all_dirty(mut wins) }
                 .File { id, path } => { picked(mut a, id, path); all_dirty(mut wins) }
                 .Dropped { path } => { drop_file(mut a, path); all_dirty(mut wins) }
                 .Quit => a.quit = true
+                .GameCapture => all_dirty(mut wins)
+                .GameSay { side } => {
+                    if a.live() && a.conns[a.at].arena != wire.NO_MAP && a.conns[a.at].game_menu == 0 { a.skip_letter = false; a.conns[a.at].typing = .Some(Typing { side }) } else { game_host.typed() }
+                    all_dirty(mut wins)
+                }
+                .GameHush => { for c in mut a.conns { c.typing = .None }; all_dirty(mut wins) }
+                .GameMenu { page } => {
+                    if a.live() && a.conns[a.at].arena != wire.NO_MAP { a.conns[a.at].game_menu = page; all_dirty(mut wins) }
+                }
+                .Pack { why } => {
+                    finish_pack(mut a,gpu,why,l.desk.hidden)
+                    all_dirty(mut wins)
+                }
                 .Update { news } => {
                     match news {
                         .Ready { version } => { a.newer = version; menus_due = true }
@@ -153,8 +208,13 @@ pub fn ui(l: Lines) needs { std.sys.Process, mac.Sys, mac.Kit, mac.Low, stage.No
                     }
                     all_dirty(mut wins)
                 }
-                .Script { line } => { play(l, gpu, mut k, mut a, mut wins, tags, line); all_dirty(mut wins) }
+                .Script { line } => { play(l, mut gpu, mut k, mut a, mut wins, tags, line); all_dirty(mut wins) }
                 .Net { conn, news } => {
+                    if news is .Game { .. } {
+                        a.net_news(conn, move news)
+                        if a.now - last_scores >= 128 * MS { last_scores = a.now; for w in mut wins { if w.kind == .Main { w.dirty = true } } }
+                        continue
+                    }
                     let was = standing_of(a)
                     let small = news is .Pulse { .. } || news is .Sent { .. }
                     a.net_news(conn, move news)
@@ -169,6 +229,21 @@ pub fn ui(l: Lines) needs { std.sys.Process, mac.Sys, mac.Kit, mac.Low, stage.No
             }
         }
         alarm = a.tick()
+        if a.downloading {
+            let root = pack_root(a.dir)
+            let n = if (try std.sys.Fs.stat("$root.upa")).ok() is .Some(f) { f.len } else { 0 }
+            if n != a.progress { a.progress = n; all_dirty(mut wins) }
+            alarm = sooner(alarm,a.now+128*MS)
+        }
+        if a.observe_fun && !a.conns.is_empty() {
+            let c = a.conns[a.at]
+            let line = "fun: ${c.clients.len()} ${c.you} ${c.arena} ${c.snapshot.tick} ${c.game_menu} ${wins[0].overlay} roster"
+            for p in c.playing { line.push(" ${p.0}:${p.1}") }
+            line.push(" players")
+            for p in c.snapshot.players { line.push(" ${p.id}:${p.seq}:${p.kills}:${p.skin}:${p.deaths}:${p.health}:${p.weapon}:${p.x}:${p.y}:${p.z}:${p.yaw}:${p.ammo}:${p.armor}:${p.role}:${p.owned}:${p.flags}") }
+            if line != a.last_fun && c.arena != wire.NO_MAP { std.sys.Stdio.eprintln("match-state ${c.arena} ${wire.digest(c.snapshot)}") }
+            if line != a.last_fun { std.sys.Stdio.eprintln(line); a.last_fun = move line }
+        }
         work(l, mut a, gpu)
         // Dialogs come and go with their sheets.
         for i in 0..a.sheets.len() {
@@ -200,7 +275,7 @@ pub fn ui(l: Lines) needs { std.sys.Process, mac.Sys, mac.Kit, mac.Low, stage.No
             if wins[i].wake != 0 && a.now >= wins[i].wake { wins[i].dirty = true }
             if !wins[i].dirty { continue }
             pass(l, mut k, mut a, mut wins, i, tags)
-            show(l, gpu, k, mut wins[i])
+            show(l, mut gpu, k, mut wins[i])
         }
         if a.ask_health() { alarm = sooner(alarm, a.now + 4096 * MS) }
         work(l, mut a, gpu)
@@ -218,6 +293,7 @@ pub fn ui(l: Lines) needs { std.sys.Process, mac.Sys, mac.Kit, mac.Low, stage.No
             let _ = mac.Low.signal(l.audio_bell)
             // Long enough for the goodbye to leave.
             std.sys.Clock.sleep(std.time.millis(64))
+            let _ = l.packs.try_send(4)
             let _ = l.checks.try_send(.Quit)
             // What is waiting takes this one's place now, whichever way it was quit.
             if !a.newer.is_empty() { let done = update.install(l.app, "${a.dir}/Update"); if a.restart && done { update.reopen(l.app) } }
@@ -262,9 +338,27 @@ priv fn pass(l: Lines, mut k: kit.Kit, mut a: App, mut wins: Vec<Win>, i: u64, t
     k.now = wins[i].last
     wins[i].last = now
     let busy = k.m.input.press || k.m.input.release || k.m.input.right || !k.m.input.keys.is_empty() || !k.m.input.typed.is_empty()
+    let playing = wins[i].kind == .Main && a.live() && a.conns[a.at].arena != wire.NO_MAP
+    if playing { k.m.popup = .None }
     k.begin(wins[i].w, wins[i].h, wins[i].scale, now)
     if wins[i].kind == .Main {
+        a.viewport = .None
+        // Opening and dismissing can land in the same event batch, before
+        // even one menu frame has been published.
+        let in_menu = playing && (a.conns[a.at].game_menu != 0 || a.conns[a.at].choosing)
         main_window(mut k, mut a)
+        let was_menu = wins[i].overlay
+        wins[i].playing = a.viewport.is_some()
+        wins[i].overlay = wins[i].playing && a.live() && (a.conns[a.at].game_menu != 0 || a.conns[a.at].choosing)
+        if !l.desk.hidden && a.viewport != a.displayed {
+            a.displayed = a.viewport
+            if a.viewport is .Some(b) && wins[i].window is .Some(w) { game_host.show(w, b.x, b.y, b.w, b.h) }
+            else { game_host.hide() }
+        }
+        let resume = in_menu && busy && !wins[i].overlay
+        if !l.desk.hidden && wins[i].playing && (was_menu != wins[i].overlay || resume) {
+            game_host.pointer(wins[i].overlay, resume)
+        }
     } else if wins[i].kind == .Theatre { let s = sheet(.Theatre, ""); dialog(mut k, mut a, mut s) }
     else {
         let mark = wins[i].sheet
@@ -293,9 +387,19 @@ priv fn pass(l: Lines, mut k: kit.Kit, mut a: App, mut wins: Vec<Win>, i: u64, t
     if busy || chosen.is_some() { for w in mut wins { w.dirty = true } }
 }
 
-priv fn show(l: Lines, gpu: gfx.Gpu, k: kit.Kit, mut w: Win) needs { mac.Sys, mac.Low } {
+priv fn show(l: Lines, mut gpu: gfx.Gpu, k: kit.Kit, mut w: Win) needs { gamerender.Metal, mac.Sys, mac.Low } {
     // A hidden test draws only when it plays at being in front, into layers no window shows.
     if l.desk.hidden && !w.mem.input.active { return }
+    if w.kind == .Main && !l.desk.hidden {
+        if w.playing { gpu.close_preview() }
+        gpu.publish(k.c, k.l, w.overlay)
+        // The game owns the entire surface. Keep the previous app drawable
+        // behind it until the first match frame is ready.
+        if w.playing {
+            if !w.shown { w.shown = true; let _ = mac.Low.signal(l.desk.frame) }
+            return
+        }
+    }
     let .Some(layer) = w.layer else { return }
     if w.sized != (w.w, w.h, w.scale) { w.sized = (w.w, w.h, w.scale); mac.Sys.set_drawable(layer, mac.Pair { x: (w.w * w.scale).to_f64(), y: (w.h * w.scale).to_f64() }) }
     let .Some(d) = mac.Sys.next_drawable(layer) else { return }
@@ -309,8 +413,12 @@ priv fn show(l: Lines, gpu: gfx.Gpu, k: kit.Kit, mut w: Win) needs { mac.Sys, ma
 
 // ---- Handing work on ----
 
-priv fn work(l: Lines, mut a: App, gpu: gfx.Gpu) needs { mac.Sys, mac.Kit, mac.Low, stage.Notes, net.Wake, photo.Img, audio.Core, std.sys.Fs, std.sys.Random } {
+priv fn work(l: Lines, mut a: App, gpu: gfx.Gpu) needs { gamerender.Metal, mac.Sys, mac.Kit, mac.Low, stage.Notes, net.Wake, photo.Img, audio.Core, std.sys.Fs, std.sys.Random } {
     if a.wants_devices { a.wants_devices = false; let now = audio.devices(); if now != a.devices { a.devices = now } }
+    cancel_unused_pack(mut a)
+    sync_menu_music(mut a)
+    for g in std.mem.replace(mut a.pack_queue, []) { let _ = l.packs.try_send(g) }
+    sync_match(mut a)
     let sent = !a.orders.is_empty()
     for o in std.mem.replace(mut a.orders, []) { if o is .Open { .. } { let _ = l.look.try_send(o.clone()) } else { let _ = l.net.try_send(o.clone()) } }
     if sent { net.ring(l.waker) }
@@ -509,16 +617,73 @@ fn menu_rows(a: App, mut tags: Vec<act.Cmd>) -> Vec<stage.Row> {
     rows
 }
 
-pub fn Lines.close(move l: Lines) { let Lines { events, desk, net: a, look, audio: b, video: c, waker, checks, .. } = move l; std.sync.Sink.release(move checks); std.sync.Receiver.release(move events); desk.close(); std.sync.Sink.release(move a); std.sync.Sink.release(move look); std.sync.Sink.release(move b); std.sync.Sink.release(move c); net.drop_bell(move waker) }
+pub fn Lines.close(move l: Lines) { let Lines { events, desk, net: a, look, audio: b, video: c, waker, checks, packs, .. } = move l; std.sync.Sink.release(move packs); std.sync.Sink.release(move checks); std.sync.Receiver.release(move events); desk.close(); std.sync.Sink.release(move a); std.sync.Sink.release(move look); std.sync.Sink.release(move b); std.sync.Sink.release(move c); net.drop_bell(move waker) }
 
 /// Does one line of a test's script.
-priv fn play(l: Lines, gpu: gfx.Gpu, mut k: kit.Kit, mut a: App, mut wins: Vec<Win>, tags: Vec<act.Cmd>, line: str) needs { photo.Img, mac.Kit, mac.Sys, mac.Low, stage.Notes, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+priv fn play(l: Lines, mut gpu: gfx.Gpu, mut k: kit.Kit, mut a: App, mut wins: Vec<Win>, tags: Vec<act.Cmd>, line: str) needs { gamerender.Metal, photo.Img, mac.Kit, mac.Sys, mac.Low, stage.Notes, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let w: Vec<str> = []
     for p in line.split(" ") { w.push(p.clone()) }
     let rest = if w.len() > 1 { line[w[0].len() + 1..line.len()].clone() } else { "" }
     let top = wins.len() - 1
     match w[0] {
         "connect" => a.act(.OpenUrl { url: rest })
+        "observe" => if l.desk.hidden { a.observe_fun = true; a.trial_input = .Some(wire.GameInput {}) }
+        "drive" => if l.desk.hidden && w.len() == 5 {
+            a.trial_input = .Some(wire.GameInput {
+                yaw: (std.num.parse_f64(w[1]) ?? 0.0).to_f32(),
+                pitch: (std.num.parse_f64(w[2]) ?? 0.0).to_f32(),
+                buttons: (std.num.parse_u64(w[3]) ?? 0).to_u16(),
+                weapon: (std.num.parse_u64(w[4]) ?? 0).to_u8()
+            })
+        }
+        "letters" => if l.desk.hidden && !wins.is_empty() { stage.tell(.Text { window: wins[0].number, text: rest }) }
+        "chat" => if l.desk.hidden && a.live() {
+            let t = a.conns[a.at].typing
+            std.sys.Stdio.eprintln("typing ${if t is .Some(q) { "${q.side} ${q.text}" } else { "no" }}")
+            for line in say_lines() { std.sys.Stdio.eprintln("heard $line") }
+        }
+        "gamekey" => if l.desk.hidden && !wins.is_empty() {
+            stage.tell(.Key { window: wins[0].number, key: kit.Key { code: (std.num.parse_u64(rest) ?? 0).to_u16(), text: "", mods: kit.Mods {}, again: false } })
+        }
+        "gamekeyup" => if l.desk.hidden { stage.tell(.Global { code: (std.num.parse_u64(rest) ?? 0).to_u16(), mods: kit.Mods {}, down: false }) }
+        "character" => if l.desk.hidden && a.live() {
+            let id = std.num.parse_u64(rest) ?? 0
+            let g = id/256
+            let skin = (id%256).to_u8()
+            if g < 4 && wire.character_role(g.to_u8(),skin) != 0 { a.skins[g] = skin }
+        }
+        "gallery" => if l.desk.hidden && a.live() { enter_lobby(mut a, (std.num.parse_u64(rest) ?? 65535).to_u16()) }
+        "sidebar" => if l.desk.hidden && a.live() {
+            std.sys.Stdio.eprintln("click ${std.sys.Clock.now()/1000}")
+            let map = (std.num.parse_u64(rest) ?? 65535).to_u16()
+            a.trial_row = .Some((map,gfx.box(0.0,0.0,0.0,0.0)))
+            pass(l,mut k,mut a,mut wins,0,tags)
+            if a.trial_row is .Some((_,r)) {
+                if r.w > 0.0 {
+                    wins[0].mem.input.x = r.x+r.w*0.5
+                    wins[0].mem.input.y = r.y+r.h*0.5
+                    wins[0].mem.input.press = true
+                    wins[0].mem.input.held = true
+                    pass(l,mut k,mut a,mut wins,0,tags)
+                    wins[0].mem.input.release = true
+                    wins[0].mem.input.held = false
+                    pass(l,mut k,mut a,mut wins,0,tags)
+                } else { std.sys.Stdio.eprintln("error: no visible lobby for $map") }
+            }
+            a.trial_row = .None
+        }
+        "join_map" => if l.desk.hidden && a.live() {
+            let map = (std.num.parse_u64(rest) ?? 65535).to_u16()
+            if a.conns[a.at].playing.view_of().any({ p => p.1 == map }) { enter_lobby(mut a, map) }
+        }
+        "arena" => if l.desk.hidden && a.live() {
+            let id = (std.num.parse_u64(rest) ?? 65535).to_u16()
+            if id == wire.NO_MAP { a.up(.Play { map: id }) } else { enter_lobby(mut a,id) }
+        }
+        "score" => if !a.conns.is_empty() {
+            let c = a.conns[a.at]
+            for p in c.snapshot.players { if p.id == c.you { std.sys.Stdio.eprintln("arena: ${c.arena} tick ${c.snapshot.tick} players ${c.snapshot.players.len()} input ${p.seq} kills ${p.kills}") } }
+        }
         "quiet" => a.set.sounds = 0
         "say" => a.up(.Say { scope: .Channel, text: rest })
         "click" | "right" | "twice" => {
@@ -550,7 +715,7 @@ priv fn play(l: Lines, gpu: gfx.Gpu, mut k: kit.Kit, mut a: App, mut wins: Vec<W
         "size" => { wins[0].w = (std.num.parse_f64(w[1]) ?? 698.0).to_f32(); wins[0].h = (std.num.parse_f64(w[2]) ?? 865.0).to_f32() }
         "sounds" => a.sounds.push(.Report)
         "video" => { let v = a.ages.clone(); std.sys.Stdio.eprintln("pictures: ${v.len()} seen, ${trial.middle(v) / 1000} ms old (95%: ${trial.worst(v) / 1000} ms)"); a.ages.clear(); a.shows.push(.Report) }
-        "state" => { std.sys.Stdio.eprintln("state: ${a.conns.len()} connections"); for c in a.conns { std.sys.Stdio.eprintln("  ${c.server.name}: ${match c.stage { .On => "on", .Trying => "trying", .Lost => "lost" }}, ${c.clients.len()} people, ${c.channels.len()} channels, ping ${c.ping} ms"); for t in c.tabs { for q in t.lines { let s = ""; for r in q.runs { s.push(r.text) }; std.sys.Stdio.eprintln("    [${t.title}] ${q.clock} $s") } } } }
+        "state" => { std.sys.Stdio.eprintln("state: ${a.conns.len()} connections"); for c in a.conns { std.sys.Stdio.eprintln("  ${c.server.name}: ${match c.stage { .On => "on", .Trying => "trying", .Lost => "lost" }}, ${c.clients.len()} people, ${c.channels.len()} channels, ping ${c.ping} ms"); if !c.denied.is_empty() { std.sys.Stdio.eprintln("  games: ${c.denied}") }; for t in c.tabs { for q in t.lines { let s = ""; for r in q.runs { s.push(r.text) }; std.sys.Stdio.eprintln("    [${t.title}] ${q.clock} $s") } } } }
         // Draws a window, the front one or the main one, and keeps the picture.
         "shot" | "main" => {
             let i = if w[0] == "main" { 0 } else { top }

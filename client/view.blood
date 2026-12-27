@@ -45,9 +45,48 @@ fn split_line(mut k: kit.Kit, name: str, b: gfx.Box, upright: bool) -> Option<f3
 /// Where everything under the toolbar starts.
 priv const TOP: f32 = 118.0
 
+// Resolve a title switch before publishing the frame. The outgoing page
+// may have consumed Escape before drawing anything. Never replay its input.
+fn title_page(a: App) -> u64 {
+    if !a.live() { return 0 }
+    let c = a.conns[a.at]
+    if c.arena != wire.NO_MAP || (a.prepared && c.choosing && !c.game_list) { return 1+c.game_menu.to_u64() }
+    0
+}
+
 pub fn main_window(mut k: kit.Kit, mut a: App) needs { mac.Sys } {
-    let inside = glass(mut k, "Uplink", true)
+    let before = title_page(a)
+    draw_main(mut k,mut a)
+    if before != title_page(a) {
+        let (w,h,scale) = (k.c.w,k.c.h,k.c.scale)
+        k.m.input.clear()
+        k.m.grip = 0
+        k.m.fields.clear()
+        k.cursor = .Arrow
+        k.c.begin(w,h,scale)
+        draw_main(mut k,mut a)
+    }
+}
+
+priv fn draw_main(mut k: kit.Kit, mut a: App) needs { mac.Sys } {
     let (w, h) = (k.c.w, k.c.h)
+    if a.live() && ((a.prepared && a.conns[a.at].choosing && !a.conns[a.at].game_list) || a.conns[a.at].arena != wire.NO_MAP) {
+        let screen = gfx.box(0.0,0.0,w,h)
+        if a.conns[a.at].arena != wire.NO_MAP { a.viewport = .Some(screen) }
+        if a.conns[a.at].choosing || a.conns[a.at].game_menu != 0 {
+            game_screen(mut k,mut a,screen)
+        } else {
+            a.conns[a.at].menu_screen = 0
+            if a.conns[a.at].arena < 256 && a.conns[a.at].snapshot.players.is_empty() {
+                q3_entry(mut k,a,screen,a.conns[a.at].arena)
+            } else if a.conns[a.at].arena/256 == 2 && a.conns[a.at].snapshot.players.is_empty() {
+                et_entry(mut k,a,screen,a.conns[a.at].arena)
+            }
+        }
+        return
+    }
+    if a.live() && !a.conns.is_empty() { ready_lobby(mut a) } else if a.map_device is .Some(d) { gamerender.cool(d) }
+    let inside = glass(mut k, "Uplink", true)
     menu_bar(mut k, mut a, gfx.box(inside.x, inside.y, inside.w, 29.0))
     if a.conns.is_empty() { welcome(mut k, mut a, gfx.box(inside.x, inside.y + 29.0, inside.w, inside.h - 29.0)); return }
     toolbar(mut k, mut a, gfx.box(inside.x, inside.y + 29.0, inside.w, 44.0))
@@ -69,7 +108,11 @@ pub fn main_window(mut k: kit.Kit, mut a: App) needs { mac.Sys } {
         info_view(mut k, mut a, gfx.box(inner.x, inner.y, inner.w, inner.h - tall))
         stream_view(mut k, mut a, gfx.box(inner.x, inner.bottom() - tall, inner.w, tall))
     } else { info_view(mut k, mut a, inner) }
-    if split_line(mut k, "split tree", gfx.box(tree.right(), tree.y, 6.0, tree.h), true) is .Some(x) { a.set.tree = std.f32.clamp((x - 3.0 - tree.x) / (views.w - 6.0), 0.1, 0.9); a.save = true }
+    if split_line(mut k, "split tree", gfx.box(tree.right(), tree.y, 6.0, tree.h), true) is .Some(x) {
+        let width = x - 3.0 - tree.x
+        a.set.tree = std.f32.clamp(width / (views.w - 6.0), 0.1, 0.9)
+        a.save = true
+    }
     if split_line(mut k, "split chat", gfx.box(17.0, views.bottom(), w - 34.0, 7.0), false) is .Some(y) { a.set.chat = std.f32.clamp(h - 119.0 - y - 3.5, 72.0, std.f32.max(h - TOP - 398.0, 72.0)); a.save = true }
     k.c.panel(chat, gfx.ink(0xf4f6f8), gfx.ink(0xf4f6f8), 0.0, LOW, 1.0)
     k.c.panel(gfx.box(chat.x + 2.0, chat.y + 2.0, chat.w - 4.0, chat.h - 6.0), kit.WHITE, kit.WHITE, 0.0, gfx.ink(0xc6ccd8), 1.0)
@@ -244,6 +287,59 @@ fn flag(mut k: kit.Kit, country: str, x: f32, y: f32) -> bool {
     true
 }
 
+// Both occurrences of a person use the same status, role and share controls.
+fn person_row(mut k: kit.Kit, a: App, index: u64, r: gfx.Box, dim: f32, selected: bool, dragging: bool, group: str) -> bool needs { mac.Sys } {
+    let c = a.conns[a.at]
+    let y = r.y+12.0
+    let end = r.right()-6.0
+    let hot = k.over(r)
+    let used = false
+    let p = c.clients[index]
+    let id = p.id
+    let x = r.x + 46.0
+    k.row_face(gfx.box(x - 6.0, r.y, r.right() - x + 4.0, 23.0), selected, hot && !dragging)
+    let talk = c.talking.contains(id)
+    let mine = id == c.you
+    let muted = a.set.is_muted(p.uid)
+    if talk { let g = k.glow(kit.sub_id(kit.id("talk"), id.to_u64()), true, 120.0); k.c.shadow(gfx.box(x + 4.0, y - 6.0, 12.0, 12.0), gfx.ink(0x35c3f5).fade(0.75 * g), 6.0, 7.0) }
+    let ball = gfx.box(x, y - 10.0, 20.0, 20.0)
+    k.icon_in(if talk { "ball_on" } else if p.status.away { "o_away" } else { "ball_off" }, ball, dim)
+    k.tip(kit.sub_id(kit.id("ball"), id.to_u64()), ball, if talk { "Talking" } else if p.status.away { "Away" } else { "Online" })
+    let e = end
+    let near = p.channel == c.here()
+    // Keep stable status columns in the full tree. In the compact
+    // tree only visible controls reserve space beside the name.
+    let compact = r.w < 320.0
+    if p.status.mic_muted || p.status.no_mic { let z = e; badge(mut k, "mic_off_s", mut z, y, if p.status.no_mic { "No microphone" } else { "Muted" }) }
+    if !compact || p.status.mic_muted || p.status.no_mic { e -= 23.0 }
+    if p.status.sound_muted || muted { let z = e; if muted { badge(mut k, "local_mute", mut z, y, "Muted by you") } else { badge(mut k, "speaker_off_s", mut z, y, "Sound off") } }
+    if !compact || p.status.sound_muted || muted { e -= 23.0 }
+    if p.status.recording { badge(mut k, "record", mut e, y, "Recording") }
+    for s in p.showing {
+        let (icon, seen) = (if s.kind == .Screen { "screen_s" } else { "camera_s" }, c.watching.contains((id, s.kind)))
+        if near && compact {
+            let target = gfx.box(e - 24.0, y - 10.0, 24.0, 20.0)
+            let key = kit.id("$group watch $id $icon")
+            k.plate(key, target, k.over(target), k.m.grip == key && k.over(target), true, seen)
+            k.icon_in(icon, gfx.box(target.x + 4.0, y - 8.0, 16.0, 16.0), 1.0)
+            k.tip(key, target, if seen { "Stop watching" } else if mine { "Preview" } else { "Watch" })
+            if k.click(key, target) { k.chosen = .Some(.Watch { client: id, kind: s.kind }) }
+            if k.over(target) { used = true }
+            e -= 28.0
+        } else if near { let z = e; if chip(mut k, "$group watch $id $icon", icon, if seen { "Stop" } else if mine { "Preview" } else { "Watch" }, "Watch", mut e, y, if s.kind == .Screen { "${s.w} × ${s.h}, ${s.fps} fps" } else { "Camera" }) { k.chosen = .Some(.Watch { client: id, kind: s.kind }) }; if k.over(r) && k.m.input.x > e && k.m.input.x < z { used = true } }
+        else { badge(mut k, icon, mut e, y, if s.kind == .Screen { "Sharing screen" } else { "Camera on" }) }
+    }
+    let ty = if mine { kit.BOLD } else { kit.BASE }
+    let tail = if p.status.away { "away" } else if p.role == .Guest { "guest" } else { "" }
+    let room = e - x - 56.0 - (if p.role == .Admin { 23.0 } else { 0.0 }) - (if tail.is_empty() { 0.0 } else { k.l.width(tail, kit.SMALL) + 6.0 })
+    let s = k.l.fit(p.nick, ty, if compact { std.f32.max(0.0, e - x - 28.0) } else { room })
+    let nx = k.mid(s, x + 27.0, y, ty, if p.status.away || muted { SOFT } else { kit.TEXT }) + 7.0
+    if nx + 27.0 <= e && flag(mut k, p.country, nx, y) { nx += 27.0 }
+    if p.role == .Admin && nx + 18.0 <= e { let q = gfx.box(nx, y - 9.0, 18.0, 18.0); k.icon_in("crown", q, 1.0); k.tip(kit.sub_id(kit.id("crown"), id.to_u64()), q, "Admin"); nx += 23.0 }
+    if !tail.is_empty() && nx + k.l.width(tail, kit.SMALL) <= e { let _ = k.mid(tail, nx, y, kit.SMALL, SOFT) }
+    used
+}
+
 struct Leaf { what: Pick, at: u64 }
 
 fn tree_view(mut k: kit.Kit, mut a: App, whole: gfx.Box) needs { mac.Sys } {
@@ -262,8 +358,66 @@ fn tree_view(mut k: kit.Kit, mut a: App, whole: gfx.Box) needs { mac.Sys } {
             for i in inside { list.push(Leaf { what: .Client { id: c.clients[i].id }, at: i }) }
         }
     }
-    let rows = k.rows("tree", gfx.box(b.x, b.y + 2.0, b.w, b.h - 2.0), list.len(), 24.0)
+    if a.conns[at].choosing && a.find.is_none() && !k.blocked && k.m.focus != kit.id("say") && k.take_key(kit.ESCAPE) {
+        menu_back(mut a.conns[at])
+        k.m.focus = if a.conns[at].choosing { kit.id("Fun titles") } else { kit.id("tree") }
+        k.wake(k.now+1)
+    }
+    // Retry works even if the transfer scrolled out of view.
+    if k.m.focus == kit.id("Fun transfer") && pack_wanted(a) && !a.pack_error.is_empty() && !k.blocked && k.take_key(kit.RETURN) {
+        let (game,map) = (a.conns[at].title_index,a.conns[at].join_after)
+        request_pack(mut a,game,map)
+        k.m.focus = kit.id("Fun reveal transfer")
+        k.wake(k.now+1)
+    }
+    let fun = fun_rows(a.conns[at])
+    let total = list.len()+fun.len()
+    let first_title = list.len()+1+(if a.conns[at].denied.is_empty() { 0u64 } else { 1u64 })
+    if k.m.focus == kit.id("Fun reveal transfer") {
+        k.m.focus = kit.id("Fun transfer")
+        let top = list.len().to_f32()*24.0
+        let offset = k.m.scrolls.lookup(kit.id("tree")) ?? 0.0
+        if top < offset || top+50.0 > offset+b.h {
+            k.m.scrolls.insert(kit.id("tree"),std.f32.max(0.0,top+50.0-b.h))
+        }
+    }
+    if k.m.focus == kit.id("Fun opening") {
+        k.m.focus = kit.id("Fun titles")
+        let edge = (first_title+4).to_f32()*24.0+2.0
+        let offset = k.m.scrolls.lookup(kit.id("tree")) ?? 0.0
+        if edge > b.h+offset || offset > list.len().to_f32()*24.0 { k.m.scrolls.insert(kit.id("tree"),edge-b.h) }
+    }
+    if a.conns[at].choosing && a.conns[at].game_list && k.m.focus == kit.id("Fun titles") {
+        let g = a.conns[at].title_index
+        let moved = k.take_key(kit.UP)
+        if moved { g = menu_step(g,4,1,false) }
+        if k.take_key(kit.DOWN) { moved = true; g = menu_step(g,4,1,true) }
+        a.conns[at].title_index = g
+        if a.live() && !k.blocked && k.take_key(kit.RETURN) {
+            k.m.focus = kit.id("Fun reveal transfer")
+            a.conns[at].denied = ""
+            request_pack(mut a,g,wire.NO_MAP)
+            k.wake(k.now+1)
+        }
+        let top = (first_title+g).to_f32()*24.0
+        let offset = k.m.scrolls.lookup(kit.id("tree")) ?? 0.0
+        if (moved || k.take_key(kit.RIGHT)) && (top < offset || top+24.0 > offset+b.h-2.0) {
+            k.m.scrolls.insert(kit.id("tree"),std.f32.max(0.0,top-b.h*0.5))
+        }
+    }
+    let rows = k.rows("tree", gfx.box(b.x, b.y + 2.0, b.w, b.h - 2.0), total, 24.0)
     k.c.push_clip(b)
+    if k.m.focus == kit.id("Fun titles") && a.conns[at].choosing && a.conns[at].game_list {
+        let (x,y) = (k.m.input.x,k.m.input.y)
+        let moved = a.conns[at].menu_x != x || a.conns[at].menu_y != y
+        if moved && k.m.input.keys.is_empty() && k.m.input.wheel == 0.0 {
+            for g in 0..4u64 {
+                if k.over(rows.box(first_title+g)) { a.conns[at].title_index = g }
+            }
+        }
+        a.conns[at].menu_x = x
+        a.conns[at].menu_y = y
+    }
     let dim: f32 = if a.conns[at].stage == .On { 1.0 } else { 0.5 }
     // Dragging a person to a channel, or a channel to another place.
     let drag = kit.id("tree drag")
@@ -272,9 +426,11 @@ fn tree_view(mut k: kit.Kit, mut a: App, whole: gfx.Box) needs { mac.Sys } {
     let picked: Option<Pick> = .None
     let menu = false
     let now = a.conns[at].pick
+    let selected = k.m.focus != kit.id("Fun titles") && k.m.focus != kit.id("Fun transfer") && k.m.focus != kit.id("Fun person")
     for n in rows.first..rows.last {
         let r = rows.box(n)
         let y = r.y + 12.0
+        if n >= list.len() { fun_row(mut k,mut a,fun[n-list.len()],r); continue }
         let leaf = list[n].what
         let end = r.right() - 6.0
         let hot = k.over(r)
@@ -284,7 +440,7 @@ fn tree_view(mut k: kit.Kit, mut a: App, whole: gfx.Box) needs { mac.Sys } {
         match leaf {
             .Server => {
                 let x = b.x + 6.0
-                k.row_face(gfx.box(b.x + 2.0, r.y, r.w - 4.0, 23.0), now == leaf, hot && !dragging)
+                k.row_face(gfx.box(b.x + 2.0, r.y, r.w - 4.0, 23.0), selected && now == leaf, hot && !dragging)
                 k.icon_in("server", gfx.box(x, y - 10.0, 20.0, 20.0), dim)
                 let s = k.l.fit(c.server.name, kit.BOLD, end - x - 40.0)
                 let _ = k.mid(s, x + 27.0, y, kit.BOLD, kit.TEXT)
@@ -293,7 +449,7 @@ fn tree_view(mut k: kit.Kit, mut a: App, whole: gfx.Box) needs { mac.Sys } {
                 let ch = c.channels[list[n].at]
                 let x = b.x + 20.0
                 let here = c.here() == id
-                k.row_face(gfx.box(b.x + 2.0, r.y, r.w - 4.0, 23.0), now == leaf, hot && !dragging)
+                k.row_face(gfx.box(b.x + 2.0, r.y, r.w - 4.0, 23.0), selected && now == leaf, hot && !dragging)
                 k.icon_in(room_icon(c, ch), gfx.box(x, y - 10.0, 20.0, 20.0), dim)
                 let e = end
                 let shut = c.shut(ch)
@@ -309,37 +465,7 @@ fn tree_view(mut k: kit.Kit, mut a: App, whole: gfx.Box) needs { mac.Sys } {
                 if dragging && hot { k.c.frame(gfx.box(b.x + 2.0, r.y, r.w - 4.0, 23.0), gfx.ink(0x3399ff), 2.0) }
             }
             .Client { id } => {
-                let p = c.clients[list[n].at]
-                let x = b.x + 46.0
-                k.row_face(gfx.box(x - 6.0, r.y, r.right() - x + 4.0, 23.0), now == leaf, hot && !dragging)
-                let talk = c.talking.contains(id)
-                let mine = id == c.you
-                let muted = a.set.is_muted(p.uid)
-                if talk { let g = k.glow(kit.sub_id(kit.id("talk"), id.to_u64()), true, 120.0); k.c.shadow(gfx.box(x + 4.0, y - 6.0, 12.0, 12.0), gfx.ink(0x35c3f5).fade(0.75 * g), 6.0, 7.0) }
-                let ball = gfx.box(x, y - 10.0, 20.0, 20.0)
-                k.icon_in(if talk { "ball_on" } else if p.status.away { "o_away" } else { "ball_off" }, ball, dim)
-                k.tip(kit.sub_id(kit.id("ball"), id.to_u64()), ball, if talk { "Talking" } else if p.status.away { "Away" } else { "Online" })
-                let e = end
-                let near = p.channel == c.here()
-                // Each sign has its own column, so one that comes or goes moves none of the others.
-                if p.status.mic_muted || p.status.no_mic { let z = e; badge(mut k, "mic_off_s", mut z, y, if p.status.no_mic { "No microphone" } else { "Muted" }) }
-                e -= 23.0
-                if p.status.sound_muted || muted { let z = e; if muted { badge(mut k, "local_mute", mut z, y, "Muted by you") } else { badge(mut k, "speaker_off_s", mut z, y, "Sound off") } }
-                e -= 23.0
-                if p.status.recording { badge(mut k, "record", mut e, y, "Recording") }
-                for s in p.showing {
-                    let (icon, seen) = (if s.kind == .Screen { "screen_s" } else { "camera_s" }, c.watching.contains((id, s.kind)))
-                    if near { let z = e; if chip(mut k, "watch $id $icon", icon, if seen { "Stop" } else if mine { "Preview" } else { "Watch" }, "Watch", mut e, y, if s.kind == .Screen { "${s.w} × ${s.h}, ${s.fps} fps" } else { "Camera" }) { k.chosen = .Some(.Watch { client: id, kind: s.kind }) }; if k.over(r) && k.m.input.x > e && k.m.input.x < z { used = true } }
-                    else { badge(mut k, icon, mut e, y, if s.kind == .Screen { "Sharing screen" } else { "Camera on" }) }
-                }
-                let ty = if mine { kit.BOLD } else { kit.BASE }
-                let tail = if p.status.away { "away" } else if p.role == .Guest { "guest" } else { "" }
-                let room = e - x - 56.0 - (if p.role == .Admin { 23.0 } else { 0.0 }) - (if tail.is_empty() { 0.0 } else { k.l.width(tail, kit.SMALL) + 6.0 })
-                let s = k.l.fit(p.nick, ty, room)
-                let nx = k.mid(s, x + 27.0, y, ty, if p.status.away || muted { SOFT } else { kit.TEXT }) + 7.0
-                if flag(mut k, p.country, nx, y) { nx += 27.0 }
-                if p.role == .Admin { let q = gfx.box(nx, y - 9.0, 18.0, 18.0); k.icon_in("crown", q, 1.0); k.tip(kit.sub_id(kit.id("crown"), id.to_u64()), q, "Admin"); nx += 23.0 }
-                if !tail.is_empty() { let _ = k.mid(tail, nx, y, kit.SMALL, SOFT) }
+                used = person_row(mut k,a,list[n].at,r,dim,selected && now == leaf,dragging,"voice")
             }
         }
         if !used && (k.pressed(r) || k.right_pressed(r)) {
@@ -368,18 +494,27 @@ fn tree_view(mut k: kit.Kit, mut a: App, whole: gfx.Box) needs { mac.Sys } {
         }
     }
     // Room under the last row is the server's.
-    let rest = gfx.box(rows.inner.x, rows.box(list.len()).y, rows.inner.w, std.f32.max(b.bottom() - rows.box(list.len()).y, 0.0))
+    let rest = gfx.box(rows.inner.x, rows.box(total).y, rows.inner.w, std.f32.max(b.bottom() - rows.box(total).y, 0.0))
     if k.pressed(rest) { picked = .Some(.Server) }
     if k.right_pressed(rest) { picked = .Some(.Server); menu = true }
     k.c.pop_clip()
-    if k.m.focus == kit.id("tree") {
+    if k.m.focus == kit.id("tree") || k.m.focus == kit.id("Fun person") {
         let n = list.find_index({ l => l.what == now }) ?? 0
-        if k.take_key(kit.DOWN) && n + 1 < list.len() { picked = .Some(list[n + 1].what) }
+        if k.take_key(kit.DOWN) {
+            if n+1 < list.len() { picked = .Some(list[n+1].what) }
+            else if a.live() && !a.downloading {
+                a.conns[at].choosing = true
+                a.conns[at].game_list = true
+                k.m.focus = kit.id("Fun titles")
+                k.m.scrolls.insert(kit.id("tree"),std.f32.max(0.0,(list.len()+5).to_f32()*24.0-b.h+2.0))
+                k.wake(k.now+1)
+            }
+        }
         if k.take_key(kit.UP) && n > 0 { picked = .Some(list[n - 1].what) }
         if now is .Channel { id } { if k.take_key(kit.RETURN) { k.chosen = .Some(.Join { channel: id }) } }
         else if now is .Client { id } { if k.take_key(kit.RETURN) && id != a.conns[at].you { k.chosen = .Some(.Chat { client: id }) } }
     }
-    if picked is .Some(p) { a.conns[at].pick = p; if menu { k.open_menu(k.m.input.x, k.m.input.y, menus.leaf(a, p)) } }
+    if picked is .Some(p) { k.m.focus = kit.id("tree"); a.conns[at].pick = p; if menu { k.open_menu(k.m.input.x, k.m.input.y, menus.leaf(a, p)) } }
 }
 fn find_bar(mut k: kit.Kit, mut a: App, b: gfx.Box) needs { mac.Sys } {
     k.c.panel(b, gfx.ink(0xf1f1f1), gfx.ink(0xe8e8e8), 0.0, gfx.NONE, 0.0)

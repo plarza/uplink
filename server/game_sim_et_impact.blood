@@ -1,0 +1,58 @@
+namespace uplinkd
+
+// ET shot records 29..79 carry the actual end and origin of a hitscan,
+// including the server's spread and rewind. They never enter the missile sim.
+// 30 is flesh, 31 is out of range or into the sky, the rest name a surface.
+fn et_impact(a: wire.GameShot, f: f32, flesh: bool, face: u8) -> wire.GameShot {
+    let w = if flesh { 30 } else if f >= 1.0 || face&wire.ET_VOID != 0 { 31 }
+        else if face&wire.ET_CLEAN != 0 { wire.ET_HIT_CLEAN+(face&15) } else { wire.ET_HIT+(face&15) }
+    wire.GameShot { id: a.id, weapon: w,
+        x: a.x+a.vx*f, y: a.y+a.vy*f, z: a.z+a.vz*f, vx: a.x, vy: a.y, vz: a.z }
+}
+
+/// PM_Footsteps and PM_CrashLand. A run puts a foot down every 320 ms, and a
+/// landing is judged by the speed it kills. Crawling, crouching and walking are silent.
+fn Sim.et_tread(mut s: Sim, i: u64, before: wire.Body) {
+    let b = s.people[i].b
+    let depth = s.terrain.et_depth(b)
+    // P_WorldEffects: twelve seconds under, then two points more each second.
+    if depth < 3 || s.people[i].et.air == 0 { s.people[i].et.air = s.now+1536; s.people[i].et.choke = 2 }
+    else if s.now >= s.people[i].et.air {
+        s.people[i].et.air = s.now+128
+        s.people[i].et.choke = std.num.min(15,s.people[i].et.choke+2)
+        let owner = s.people[i].score
+        s.apply_damage(i,owner,s.people[i].et.choke,100,true)
+        if s.people[i].p.health == 0 { return }
+    }
+    let hurt: u16 = 0
+    let event: u8 = 0
+    if !before.ground && b.ground {
+        // The exact speed at contact, not that of the last step.
+        let fall = (before.vz*before.vz+1600.0*(before.z-b.z))*0.0001*(match depth { 0 => 1.0, 1 => 0.5, 2 => 0.25, _ => 0.0 })
+        if before.vz > 0.0 || fall < 1.0 { return }
+        event = if fall > 7.0 { wire.ET_LAND } else { wire.ET_STEP }
+        hurt = if fall > 77.0 { 9999 } else if fall > 67.0 { 50 } else if fall > 58.0 { 25 }
+            else if fall > 48.0 { 15 } else if fall > 38.75 { 10 } else { 0 }
+        s.people[i].et.stride = 0.0
+    } else if b.ground {
+        let run = s.people[i].cmd.buttons&15 != 0
+        if !run { if b.vx*b.vx+b.vy*b.vy < 25.0 { s.people[i].et.stride = 0.0 }; return }
+        let old = s.people[i].et.stride
+        let walk = wire.et_walks(s.people[i].cmd.buttons)
+        let pace: f32 = if b.et_prone { 0.2 } else if b.duck { 0.5 } else if walk { 0.3 } else { 0.4 }
+        let next = old+pace*7.8125
+        s.people[i].et.stride = if next >= 256.0 { next-256.0 } else { next }
+        if b.et_prone || b.duck || walk || !((old < 64.0 && next >= 64.0) || (old < 192.0 && next >= 192.0)) { return }
+        event = wire.ET_STEP
+    } else { return }
+    let face = if depth > 0 { 9 } else { s.ground.under(s.terrain,b) }
+    if face&wire.ET_SILENT == 0 {
+        s.people[i].et.tread = event+(face&15)
+        s.people[i].et.tread_until = s.now+8
+    }
+    if hurt != 0 {
+        s.people[i].b.vx = 0.0; s.people[i].b.vy = 0.0; s.people[i].b.vz = 0.0
+        let owner = s.people[i].score
+        s.apply_damage(i,owner,hurt,101,true)
+    }
+}

@@ -4,7 +4,7 @@ namespace uplinkd
 priv const SEC: u64 = 1000000000
 priv const PIECE: u64 = 32768
 
-pub struct Post { pub to: std.sys.SocketAddr, pub data: std.bytes.Bytes }
+pub struct Post { pub to: std.sys.SocketAddr, pub data: std.bytes.Bytes, game_for: u16 = 0 }
 
 priv struct Half { cid: u32, app: u32, shake: wire.Shake, at: u64, reply: std.bytes.Bytes }
 
@@ -14,7 +14,15 @@ priv struct Job { id: u32, path: str, up: bool, size: u64, at: u64, started: boo
 /// Pictures one person is sending.
 priv struct Feed { kind: wire.Shown, shelf: wire.Shelf, repair: wire.Repair }
 
+pub struct GameInput { pub id: u16, pub map: u16, pub data: std.bytes.Bytes }
+
 pub struct Peer {
+    pub skin: u8 = 1
+    pub playing: u16
+    pack: u64 = 0
+    frame: u32 = 0
+    input_tail: u64 = 0
+    queued: u64 = 0
     pub cid: u32
     app: u32
     pub addr: std.sys.SocketAddr
@@ -26,8 +34,13 @@ pub struct Peer {
     jobs: Vec<Job>
     said: f64
     said_at: u64
+    /// When they last said something in a match.
+    spoke: u64 = 0
     gone: bool
 }
+
+/// One typed line, and whose.
+pub struct GameLine { pub id: u16, pub map: u16, pub text: str, pub side: bool }
 
 pub struct Core {
     pub dir: str
@@ -37,6 +50,11 @@ pub struct Core {
     half: Vec<Half>
     next_id: u16
     pub out: Vec<Post>
+    pub inputs: Vec<GameInput>
+    /// Lines typed in matches, until the match they belong to says who is alive.
+    pub says: Vec<GameLine> = []
+    /// Where the maps are. Empty in tests, which need none.
+    pub library: Vec<str>
     dirty: bool
     saved_at: u64
     scratch: std.bytes.Bytes
@@ -46,7 +64,7 @@ pub fn Core.new(dir: str, move saved: Saved) -> Core fails { wire.Bad } {
     let keys = wire.Keys.from_secret(wire.unhex32(saved.secret)?)
     // Temporary channels do not outlive the server.
     saved.channels.retain { ch => !ch.room.temporary }
-    Core { dir: dir.clone(), saved: move saved, keys, peers: [], half: [], next_id: 1, out: [], dirty: false, saved_at: 0, scratch: std.bytes.Bytes.with_capacity(2048) }
+    Core { dir: dir.clone(), saved: move saved, keys, peers: [], half: [], next_id: 1, out: [], inputs: [], library: [], dirty: false, saved_at: 0, scratch: std.bytes.Bytes.with_capacity(2048) }
 }
 
 priv fn unix() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1000000000).to_u64() }
@@ -100,7 +118,7 @@ pub fn Core.take(mut c: Core, from: std.sys.SocketAddr, d: [u8], now: u64) needs
             let ip = from.ip().text()
             if !c.peers[i].gone && c.peers[i].client.address != ip { c.peers[i].client.address = ip; c.refresh(i) }
         }
-        for m in mut took.media { c.media(i, mut m, now) }
+        for m in move took.media { c.media(i, move m, now) }
         for m in took.messages {
             if c.peers[i].gone { return }
             let up: Option<wire.Up> = wire.unpack(m.1)
@@ -148,7 +166,7 @@ fn Core.finish(mut c: Core, from: std.sys.SocketAddr, cid: u32, m: [u8], now: u6
     let uid = wire.uid(shake.their_static)
     let ip = from.ip().text()
     let peer = Peer {
-        cid, app, addr: from, link: move link, watching: [], ringing: [], feeds: [], jobs: [], said: 0.0, said_at: now, gone: false,
+        cid, app, playing: wire.NO_MAP, addr: from, link: move link, watching: [], ringing: [], feeds: [], jobs: [], said: 0.0, said_at: now, gone: false,
         client: wire.Client { id: 0, uid: uid.clone(), nick: "", channel: 0, role: .Guest, status: hello.status.clone(), version: clip(hello.app, 64), platform: clip(hello.platform, 64), country: clip(hello.country, 8), address: ip.clone(), since: unix(), avatar: 0, showing: [] },
     }
     c.peers.push(move peer)
@@ -173,8 +191,9 @@ fn Core.judge(mut c: Core, hello: wire.Hello, uid: str, ip: str) -> std.Result<w
         if k.uid == uid { was = .Some(k.clone()) }
     }
     let live: u64 = 0
-    for p in c.peers { if !p.gone { live += 1 } }
-    if live > c.saved.server.max.to_u64() { return .Err("Server full") }
+    // Admission happens before enter retires the previous connection.
+    for p in c.peers { if !p.gone && p.client.uid != uid { live += 1 } }
+    if live >= c.saved.server.max.to_u64() { return .Err("Server full") }
     if c.use_token(hello.token) { return .Ok(.Admin) }
     let role: wire.Role = if was is .Some(k) { k.role } else { .Guest }
     if role.is(.Member) { return .Ok(role) }
@@ -222,6 +241,12 @@ fn Core.enter(mut c: Core, i: u64, hello: wire.Hello) needs { std.sys.Clock, std
     for p in c.peers { if !p.gone && p.client.id != 0 { clients.push(seen_by(p.client, role)) } }
     let hi = wire.Down.Welcome { you: c.peers[i].client.id, server: c.saved.server.clone(), code: if role.is(.Member) { c.saved.code.clone() } else { "" }, channels: c.saved.channels.clone(), clients }
     c.tell(i, hi)
+    let (ready, pack) = library_state(c.library)
+    c.tell(i, .Games { ready, pack })
+    for j in 0..c.peers.len() {
+        let map = c.peers[j].playing
+        if !c.peers[j].gone && map != wire.NO_MAP { c.tell(i, .Playing { id: c.peers[j].client.id, map }) }
+    }
     c.recall(i)
     let mine: Vec<wire.Past> = []
     for m in c.saved.letters { if m.to == uid { mine.push(m.line.clone()) } }
@@ -251,6 +276,7 @@ fn Core.leave(mut c: Core, i: u64, why: wire.Why, by: str, reason: str) needs { 
     let id = c.peers[i].client.id
     let channel = c.peers[i].client.channel
     c.stop_ringing(i)
+    c.clear_game(i)
     c.tell_all(.Went { id, why, by: by.clone(), reason: reason.clone() })
     c.peers[i].gone = true
     if c.known(c.peers[i].client.uid) is .Some(k) { c.saved.known[k].last = unix(); c.dirty = true }
@@ -303,10 +329,30 @@ fn Core.move_to(mut c: Core, j: u64, channel: u32, why: wire.Why, by: str) needs
 // ---- Requests ----
 
 fn Core.handle(mut c: Core, i: u64, move up: wire.Up) needs { std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs } {
+    if c.peers[i].gone { return }
     let me = c.peers[i].client.id
     let nick = c.peers[i].client.nick.clone()
     let uid = c.peers[i].client.uid.clone()
     match up {
+        .Pack { id } => { c.peers[i].pack = id }
+        .GameSay { text, side } => {
+            let map = c.peers[i].playing
+            if map == wire.NO_MAP || c.says.len() >= 64 { return }
+            let now = std.sys.Clock.now()
+            if c.peers[i].spoke != 0 && wire.since(now,c.peers[i].spoke) < wire.say_every((map/256).to_u8())*(SEC/1000) { return }
+            let line = wire.say_clean(clip(text,1024),(map/256).to_u8())
+            if line.is_empty() { return }
+            c.peers[i].spoke = now
+            c.says.push(GameLine { id: me, map, text: move line, side })
+        }
+        .Play { map } => c.play(i, map)
+        .PlayAs { map, skin } => {
+            if wire.character_role((map/256).to_u8(),skin) == 0 { c.tell(i,.GameDenied { map, why: "Unknown character" }); return }
+            // The Civilian exists only on The Hunted.
+            let skin = if map/256 == 3 && skin == 10 && map != 777 { 1u8 } else { skin }
+            c.play(i,map)
+            if c.peers[i].playing == map { c.peers[i].skin = skin }
+        }
         .Bye { reason } => c.leave(i, .Left, "", clip(reason, 80))
         .Say { scope, text } => c.say(i, scope, clip(text, 8192))
         .Poke { client, text } => if c.calm(i) { if c.at(client) is .Some(j) { c.tell(j, .Poked { from: me, uid, nick, text: clip(text, 256) }); c.tell(i, .Poke) } }
@@ -644,24 +690,32 @@ fn Core.feed(mut c: Core, i: u64) needs { std.sys.Fs } {
 
 // ---- Voice and pictures ----
 
+fn Core.prepare(mut c: Core, kind: u8, data: [u8]) {
+    c.scratch.clear()
+    let at = wire.begin_media(mut c.scratch, kind)
+    c.scratch.push_bytes(data)
+    wire.end_media(mut c.scratch, at)
+}
+
+fn Core.deliver(mut c: Core, j: u64) { c.post_media(j, 0) }
+
+priv fn Core.post_media(mut c: Core, j: u64, game_for: u16) {
+    let d = std.bytes.Bytes.with_capacity(c.scratch.len() + 32)
+    c.peers[j].link.wrap(c.scratch, mut d)
+    c.out.push(Post { to: c.peers[j].addr, data: d, game_for })
+}
+
 fn Core.pass(mut c: Core, j: u64, kind: u8, data: [u8]) {
-    let body = std.mem.replace(mut c.scratch, std.bytes.Bytes.new())
-    body.clear()
-    let at = wire.begin_media(mut body, kind)
-    body.push_bytes(data)
-    wire.end_media(mut body, at)
-    let d = std.bytes.Bytes.with_capacity(body.len() + 32)
-    c.peers[j].link.wrap(body, mut d)
-    c.out.push(Post { to: c.peers[j].addr, data: d })
-    c.scratch = move body
+    c.prepare(kind, data)
+    c.deliver(j)
 }
 
 fn kind_of(k: u8) -> wire.Shown { if k == 1 { .Camera } else { .Screen } }
 
-fn Core.media(mut c: Core, i: u64, mut m: wire.Media, now: u64) {
+fn Core.media(mut c: Core, i: u64, move m: wire.Media, now: u64) {
     if c.peers[i].gone { return }
     let me = c.peers[i].client.id
-    let data = std.mem.replace(mut m.data, std.bytes.Bytes.new())
+    let data = move m.data
     if m.kind == wire.F_VOICE {
         let .Some(h) = wire.get_voice(data) else { return }
         data.put_u16_le(0, me)
@@ -669,11 +723,16 @@ fn Core.media(mut c: Core, i: u64, mut m: wire.Media, now: u64) {
         for ch in c.saved.channels { if ch.id == channel && ch.room.silent && h.flags & wire.V_STREAM == 0 { return } }
         // A stream's own sound goes only to those watching it.
         let own = h.flags & wire.V_STREAM != 0
+        c.prepare(wire.F_VOICE, data)
         for j in 0..c.peers.len() {
             if j == i || c.peers[j].gone || c.peers[j].client.channel != channel || c.peers[j].client.status.sound_muted { continue }
             if own && !c.peers[j].watching.contains((me, wire.Shown.Screen)) { continue }
-            c.pass(j, wire.F_VOICE, data)
+            c.deliver(j)
         }
+    } else if m.kind == wire.F_INPUT {
+        if c.peers[i].playing == wire.NO_MAP { return }
+        let .Some((map, payload)) = wire.game_packet(move data) else { return }
+        if map == c.peers[i].playing && !payload.is_empty() { c.queue_input(i, move payload) }
     } else if m.kind == wire.F_VIDEO {
         let .Some(h) = wire.get_video(data) else { return }
         let kind = kind_of(h.kind)
@@ -747,4 +806,86 @@ pub fn Core.close(mut c: Core, now: u64) needs { std.sys.Clock, std.sys.Stdio, s
     for i in 0..c.peers.len() { let id = c.peers[i].client.id; c.tell(i, .Went { id, why: .Restart, by: "", reason: "server shutdown" }) }
     let _ = c.tick(now)
     c.keep(now)
+}
+
+// Games share the connection, never the voice channel or its notifications.
+// Keep button transitions in normal bursts. Once a peer exhausts its share
+// of this worker drain, replace only its last intent so releases still arrive.
+priv const INPUT_BURST: u64 = 8
+
+priv fn Core.queue_input(mut c: Core, i: u64, move data: std.bytes.Bytes) {
+    let id = c.peers[i].client.id
+    let tail = c.peers[i].input_tail
+    // matches clears the vector after every drain. A slot with this id
+    // cannot exist in a fresh batch until this peer has queued its first input.
+    if tail >= c.inputs.len() || c.inputs[tail].id != id { c.peers[i].queued = 0 }
+    if c.peers[i].queued >= INPUT_BURST {
+        c.inputs[tail].data = move data
+        return
+    }
+    c.peers[i].input_tail = c.inputs.len()
+    c.peers[i].queued += 1
+    c.inputs.push(GameInput { id, map: c.peers[i].playing, data: move data })
+}
+
+priv fn Core.clear_game(mut c: Core, i: u64) {
+    if c.peers[i].playing == wire.NO_MAP { return }
+    let id = c.peers[i].client.id
+    // Only this player's (at most INPUT_BURST) slots disappear. Adjust
+    // the remaining tails without looking up every queued id in the roster.
+    let removed: Vec<u64> = []
+    for k in 0..c.inputs.len() { if c.inputs[k].id == id { removed.push(k) } }
+    if !removed.is_empty() {
+        c.inputs.retain { x => x.id != id }
+        for p in mut c.peers {
+            let tail = p.input_tail
+            for k in removed { if k < tail { p.input_tail -= 1 } }
+        }
+    }
+    c.peers[i].queued = 0
+    c.says.retain { s => s.id != id }
+    c.out.retain { post => post.game_for != id }
+    c.peers[i].playing = wire.NO_MAP
+}
+
+priv fn Core.play(mut c: Core, i: u64, map: u16) needs { std.sys.Stdio, std.sys.Fs } {
+    let id = c.peers[i].client.id
+    if c.peers[i].playing == map { c.tell(i, .Playing { id, map }); return }
+    if map != wire.NO_MAP {
+        if !valid_map(map) { c.tell(i, .GameDenied { map, why: "Unknown map" }); return }
+        let count: u64 = 0
+        for p in c.peers { if !p.gone && p.playing == map { count += 1 } }
+        if count >= wire.MAP_CAP { c.tell(i, .GameDenied { map, why: "Map full" }); return }
+        if !c.library.is_empty() && library_fault(c.library, map, c.peers[i].pack) is .Some(fault) {
+            note("uplinkd: refused a game: ${fault.log}")
+            c.tell(i, .GameDenied { map, why: fault.say })
+            return
+        }
+    }
+    c.clear_game(i)
+    c.peers[i].skin = 1
+    c.peers[i].playing = map
+    c.tell_all(.Playing { id, map })
+}
+
+pub fn Core.end_game(mut c: Core, map: u16) {
+    if map == wire.NO_MAP { return }
+    for i in 0..c.peers.len() {
+        if c.peers[i].playing != map { continue }
+        c.clear_game(i)
+        c.peers[i].skin = 1
+        c.tell_all(.Playing { id: c.peers[i].client.id, map: wire.NO_MAP })
+    }
+}
+
+/// Called after voice has drained. Ignore replies from a worker the player has left.
+pub fn Core.snapshot(mut c: Core, id: u16, map: u16, data: [u8]) {
+    let .Some(i) = c.at(id) else { return }
+    if map == wire.NO_MAP || c.peers[i].playing != map || data.is_empty() || data.len() > wire.GAME_LIMIT { return }
+    let frame = c.peers[i].frame.wrapping_add(1)
+    c.peers[i].frame = frame
+    for part in 0..((data.len() + wire.GAME_CHUNK - 1) / wire.GAME_CHUNK) {
+        wire.snapshot_part(mut c.scratch, map, frame, part, data)
+        c.post_media(i, id)
+    }
 }

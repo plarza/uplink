@@ -1,0 +1,147 @@
+namespace gamerender
+
+/// What overviews/<map>.txt says: how far in, about which point, whether the
+/// picture lies on its side, and the height it lies at.
+@derive(Copy) struct CsChart { zoom: f32, x: f32, y: f32, z: f32, turned: bool, floor: f32 }
+struct CsOverview { chart: Option<CsChart> = .None, sheet: Option<mac.Obj> = .None, pipeline: Option<mac.Obj> = .None, asked: bool = false }
+
+fn cs_chart(text: str) -> Option<CsChart> {
+    let v: Vec<f32> = []
+    for word in text.trim().split(" ") { v.push((std.num.parse_f64(word) ?? 0.0).to_f32()) }
+    if v.len() != 6 || !(v[0] >= 0.5 && v[0] <= 16.0) { return .None }
+    .Some(CsChart { zoom: v[0], x: v[1], y: v[2], z: v[3], turned: v[4] != 0.0, floor: v[5] })
+}
+
+/// Read when somebody first lies dead long enough to want it.
+fn CsOverview.open(mut o: CsOverview, device: mac.Obj, dir: str) needs { mac.Sys, Metal } {
+    if o.asked { return }
+    o.asked = true
+    let .Some(file) = Metal.data(Metal.data_class(),mac.text("$dir/overview.txt")) else { return }
+    let n = mac.Sys.length(file)
+    let raw = Vec.filled(n,0u8)
+    if n > 0 { let _ = mac.Sys.copy_out(mut raw,Metal.bytes(file),mac.size(n)) }
+    let .Some(chart) = cs_chart(std.text.from_utf8_lossy(raw)) else { return }
+    let .Some(data) = uplink.atlas_bytes("$dir/overview.rgba",3145728) else { return }
+    let err = mac.Out { raw: 0 }
+    let .Some(lib) = game_library(device,SOURCE,mut err) else { return }
+    defer mac.Sys.release(lib)
+    let .Some(v) = mac.Sys.function(lib,mac.text("spray_vertex")) else { return }
+    defer mac.Sys.release(v)
+    let .Some(f) = mac.Sys.function(lib,mac.text("chart_fragment")) else { return }
+    defer mac.Sys.release(f)
+    let d = mac.Sys.new(mac.Sys.c_pipeline())
+    defer mac.Sys.release(d)
+    mac.Sys.set_vertex(d,v)
+    mac.Sys.set_fragment(d,f)
+    Metal.depth_format(d,252)
+    let a = mac.Sys.slot(mac.Sys.attachments(d),0)
+    mac.Sys.set_format(a,80)
+    mac.Sys.set_blend(a,true)
+    mac.Sys.set_src_rgb(a,1); mac.Sys.set_dst_rgb(a,5)
+    mac.Sys.set_src_alpha(a,1); mac.Sys.set_dst_alpha(a,5)
+    let desc = mac.Sys.describe_texture(mac.Sys.c_texture(),70,1024,768,false)
+    let .Some(t) = mac.Sys.texture(device,desc) else { return }
+    mac.Sys.fill(t,mac.Region { x: 0,y: 0,z: 0,w: 1024,h: 768,d: 1 },0,data,4096)
+    let .Some(made) = mac.Sys.pipeline(device,d,mut err) else { mac.Sys.release(t); return }
+    o.chart = .Some(chart); o.sheet = .Some(t); o.pipeline = .Some(made)
+}
+
+fn CsOverview.close(o: CsOverview) needs { mac.Sys } {
+    if o.sheet is .Some(t) { mac.Sys.release(t) }
+    if o.pipeline is .Some(p) { mac.Sys.release(p) }
+}
+
+/// V_GetMapFreePosition and V_GetMapChasePosition: never less than an eighth of
+/// a turn down, 4096 over the zoom away from the point, or 1536 from a player.
+fn chart_eye(mut eye: Pose, at: [f32; 3], away: f32) -> f32 {
+    let down = 51.25+std.f32.clamp(0.0-eye.pitch,-89.0,89.0)/90.0*38.75
+    let flat = (90.0-down)/90.0
+    eye.pitch = 0.0-down
+    let (yaw,pitch) = (eye.yaw*DEG,eye.pitch*DEG)
+    eye.x = at[0]-away*std.f32.cos(yaw)*std.f32.cos(pitch)
+    eye.y = at[1]-away*std.f32.sin(yaw)*std.f32.cos(pitch)
+    eye.z = at[2]*flat-away*std.f32.sin(pitch)
+    flat
+}
+
+/// Two triangles of the spray's corner layout.
+priv fn chart_quad(mut b: std.bytes.Bytes, p: [[f32; 3]; 4], uv: [[f32; 2]; 4], alpha: f32, cover: f32) {
+    b.clear()
+    for i in [0u64,1,2,0,2,3] {
+        vector(mut b,p[i][0],p[i][1],p[i][2],uv[i][0])
+        vector(mut b,uv[i][1],alpha,cover,0.0)
+    }
+}
+
+priv fn chart_draw(mut b: std.bytes.Bytes, e: mac.Obj) needs { mac.Sys } {
+    mac.vertex_bytes(e,b,b.len(),0)
+    mac.Sys.draw(e,3,0,6,1,0)
+}
+
+priv fn chart_ink(mut b: std.bytes.Bytes, e: mac.Obj, color: u32) needs { mac.Sys } {
+    b.clear()
+    vector(mut b,(color>>16&255).to_f32()/255.0,(color>>8&255).to_f32()/255.0,(color&255).to_f32()/255.0,0.0)
+    mac.vertex_bytes(e,b,16,2)
+}
+
+/// CHudSpectator::DrawOverview in place of the world: the picture on its floor,
+/// everybody a mark of 128 units turned the way they look, on a stalk of light.
+fn cs_overview(mut r: Renderer, e: mac.Obj, eye: Pose, shape: f32, scene: game_host.Scene) needs { mac.Sys, Metal } {
+    let (.Some(c),.Some(sheet),.Some(pipe)) = (r.overview.chart,r.overview.sheet,r.overview.pipeline) else { return }
+    let marks: Option<mac.Obj> = .None
+    if r.fx is .Some(fx) { Metal.use_depth(e,fx.depth); marks = fx.cs_art } else { return }
+    camera(mut r.scratch,e,eye,shape)
+    mac.Sys.use_pipeline(e,pipe)
+    place_brush(mut r.scratch,e,[0.0,0.0,0.0],[0.0,0.0,0.0],0.0)
+    mac.Sys.use_texture(e,.Some(sheet),0)
+    let flat = (90.0+eye.pitch)/90.0
+    let floor = c.floor*flat
+    let (long,wide) = (4096.0/c.zoom,3072.0/c.zoom)
+    chart_ink(mut r.scratch,e,0xffffff)
+    // The picture's right is -y and its foot -x, or +x and -y when it lies on its side.
+    let corners: [[f32; 3]; 4] = if c.turned { [[c.x-long,c.y+wide,floor],[c.x+long,c.y+wide,floor],[c.x+long,c.y-wide,floor],[c.x-long,c.y-wide,floor]] }
+        else { [[c.x+wide,c.y+long,floor],[c.x+wide,c.y-long,floor],[c.x-wide,c.y-long,floor],[c.x-wide,c.y+long,floor]] }
+    chart_quad(mut r.scratch,corners,[[0.0,0.0],[1.0,0.0],[1.0,1.0],[0.0,1.0]],1.0,1.0)
+    chart_draw(mut r.scratch,e)
+    let .Some(art) = marks else { return }
+    mac.Sys.use_texture(e,.Some(art),0)
+    let gain = 4.0f32/3.0
+    let (yaw,pitch) = (eye.yaw*DEG,eye.pitch*DEG)
+    let (cy,sy,cp,sp) = (std.f32.cos(yaw),std.f32.sin(yaw),std.f32.cos(pitch),std.f32.sin(pitch))
+    for p in scene.snapshot.players {
+        if p.health == 0 { continue }
+        let (x,y,z) = (p.x,p.y,(p.z+36.0)*flat)
+        let blue = (if p.skin != 0 { p.skin } else { p.role })%2 == 0
+        let a = p.yaw*DEG
+        let (fx2,fy) = (64.0*std.f32.cos(a),64.0*std.f32.sin(a))
+        // Forward is to the right of the picture and the player's right is up.
+        let (rx,ry) = (fy,0.0-fx2)
+        let u = if blue { 896.0f32 } else { 928.0 }
+        let (u0,u1,v0,v1) = ((u+0.5)/1024.0,(u+31.5)/1024.0,0.12548828f32,0.15576172f32)
+        chart_ink(mut r.scratch,e,0xffffff)
+        chart_quad(mut r.scratch,[[x+rx+fx2,y+ry+fy,z],[x+rx-fx2,y+ry-fy,z],[x-rx-fx2,y-ry-fy,z],[x-rx+fx2,y-ry+fy,z]],[[u1,v0],[u0,v0],[u0,v1],[u1,v1]],1.0,1.0)
+        chart_draw(mut r.scratch,e)
+        // The stalk needs no picture: one spot of the sheet that is solid.
+        chart_ink(mut r.scratch,e,0xffa000)
+        for side in [1.0f32,-1.0] {
+            chart_quad(mut r.scratch,[[x+4.0,y+4.0*side,z-flat],[x-4.0,y-4.0*side,z-flat],[x-4.0,y-4.0*side,floor],[x+4.0,y+4.0*side,floor]],[[-1.0,0.0],[-1.0,0.0],[-1.0,0.0],[-1.0,0.0]],0.3,0.0)
+            chart_draw(mut r.scratch,e)
+        }
+        let (dx,dy,dz) = (x-eye.x,y-eye.y,z-eye.z)
+        let depth = dx*cy*cp+dy*sy*cp+dz*sp
+        if depth < 1.0 { continue }
+        r.cs_overlay.labels.push(((dx*sy-dy*cy)*gain*shape/depth,(0.0-dx*cy*sp-dy*sy*sp+dz*cp)*gain/depth,tfc_called(scene,p.id),blue))
+    }
+}
+
+test "the overview camera looks down an eighth of a turn at least and reads its chart" {
+    let .Some(c) = cs_chart("1.5 -223 1097 -192 0 -192\n") else { assert false; return }
+    assert c.zoom == 1.5 && c.y == 1097.0 && !c.turned && cs_chart("1.5 2").is_none() && cs_chart("0 0 0 0 0 0").is_none()
+    let eye = Pose { x: 0.0, y: 0.0, z: 0.0, yaw: 90.0, pitch: 0.0 }
+    let flat = chart_eye(mut eye,[c.x,c.y,c.z],4096.0/c.zoom)
+    assert eye.pitch == -51.25 && std.f32.abs(flat-0.43056) < 0.001
+    assert std.f32.abs(eye.x+223.0) < 0.1 && std.f32.abs(eye.y-(1097.0-1709.1)) < 1.0 && std.f32.abs(eye.z-(2129.6-82.7)) < 1.0
+    eye.pitch = -89.0
+    let _ = chart_eye(mut eye,[0.0,0.0,0.0],1536.0)
+    assert eye.pitch < -89.0 && eye.z > 1535.0
+}

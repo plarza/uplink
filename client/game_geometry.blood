@@ -1,0 +1,811 @@
+/// Map geometry. UTM1 holds mesh rows, UTH1 collision hulls. Both predict from
+/// the shapes themselves and code what is left with adaptive binary odds.
+namespace utx
+
+priv struct Bits { range: u64, code: u64, at: u64 }
+
+priv fn start(src: [u8]) -> Bits {
+    let b = Bits { range: 0xffffffff, code: 0, at: 0 }
+    for _ in 0..4u64 { b.code = (b.code<<8)|byte_at(src,b.at); b.at += 1 }
+    b
+}
+
+@inline
+priv fn byte_at(src: [u8], i: u64) -> u64 { if i < src.len() { src[i].to_u64() } else { 0 } }
+
+// Every context is a fast and a slow estimate of the chance of zero, and how often it was used,
+// from 16384 up. A new one learns from its first bits at once and settles down after. The outcome
+// is as good as random by design, so it steers masks and never a branch.
+@inline
+@overflow(wrap)
+priv fn bit(mut c: Bits, src: [u8], mut m: [u16], i: u64) -> u64 {
+    let odds = m[4*i..4*i+4]
+    let a = odds[0].to_u64()
+    let b = odds[1].to_u64()
+    let n = odds[2].to_u64()-16384
+    let f = std.num.min(n+1,3)
+    let g = std.num.min(n+1,6)
+    let q = std.num.clamp((a+b)>>4,4,4092)
+    let cut = (c.range>>12)*q
+    let one: u64 = if c.code >= cut { 1 } else { 0 }
+    let yes = 0-one
+    let no = one-1
+    c.code -= cut&yes
+    let range = (cut&no)|((c.range-cut)&yes)
+    m[4*i] = (a+(((32768-a)>>f)&no)-((a>>f)&yes)).to_u16()
+    m[4*i+1] = (b+(((32768-b)>>g)&no)-((b>>g)&yes)).to_u16()
+    m[4*i+2] = (16384+g).to_u16()
+    while range < 16777216 {
+        range <<= 8
+        c.code = (c.code<<8)|byte_at(src,c.at)
+        c.at += 1
+    }
+    c.range = range
+    one
+}
+
+// Four zero flags, a sign, then lengths, trailing zeros and middle bits.
+priv const NUMBER: u64 = 1574
+
+@overflow(wrap)
+priv fn value(mut c: Bits, src: [u8], mut m: [u16], at: u64, z: u64) -> i64 {
+    if bit(mut c,src,mut m,at+z) == 0 { return 0 }
+    let minus = bit(mut c,src,mut m,at+4)
+    let n: u64 = 1
+    while n < 31 && bit(mut c,src,mut m,at+6+n) == 1 { n += 1 }
+    let t: u64 = 0
+    while t < n-1 && bit(mut c,src,mut m,at+38+n*16+std.num.min(t,15)) == 1 { t += 1 }
+    let o: u64 = 0
+    let b = n
+    while b > t {
+        b -= 1
+        if b == n-1 || b == t { o |= 1u64<<b }
+        else {
+            let k = n-1-b
+            o |= bit(mut c,src,mut m,at+550+n*32+(if k > 2 { 3+b } else { k }))<<b
+        }
+    }
+    if minus == 1 { -o.to_i64() } else { o.to_i64() }
+}
+
+@derive(Copy) priv struct Corner { x: i64, y: i64, z: i64, u: f64, v: f64, s: f64, t: f64, m: i64 }
+@derive(Copy) priv struct Plane { ax: u64, au: f64, bu: f64, cu: f64, av: f64, bv: f64, cv: f64 }
+
+priv fn no_corner() -> Corner { Corner { x: 0, y: 0, z: 0, u: 0.0, v: 0.0, s: 0.0, t: 0.0, m: 0 } }
+
+@inline
+priv fn first(p: Corner, ax: u64) -> f64 { (if ax == 0 { p.y } else { p.x }).to_f64()/64.0 }
+@inline
+priv fn second(p: Corner, ax: u64) -> f64 { (if ax == 2 { p.y } else { p.z }).to_f64()/64.0 }
+
+priv fn fit(a: Corner, b: Corner, c: Corner, light: bool) -> Option<Plane> {
+    let x1 = (b.x-a.x).to_f64()/64.0
+    let y1 = (b.y-a.y).to_f64()/64.0
+    let z1 = (b.z-a.z).to_f64()/64.0
+    let x2 = (c.x-a.x).to_f64()/64.0
+    let y2 = (c.y-a.y).to_f64()/64.0
+    let z2 = (c.z-a.z).to_f64()/64.0
+    let nx = std.f64.abs(y1*z2-z1*y2)
+    let ny = std.f64.abs(z1*x2-x1*z2)
+    let nz = std.f64.abs(x1*y2-y1*x2)
+    let ax: u64 = if nz >= nx && nz >= ny { 2 } else if ny >= nx { 1 } else { 0 }
+    if (if ax == 2 { nz } else if ax == 1 { ny } else { nx }) < 1.0 { return .None }
+    let i1 = if ax == 0 { y1 } else { x1 }
+    let j1 = if ax == 2 { y1 } else { z1 }
+    let i2 = if ax == 0 { y2 } else { x2 }
+    let j2 = if ax == 2 { y2 } else { z2 }
+    let d = i1*j2-j1*i2
+    let (u0,v0,u1,v1,u2,v2) = if light { (a.s,a.t,b.s,b.t,c.s,c.t) } else { (a.u,a.v,b.u,b.v,c.u,c.v) }
+    let pi = first(a,ax)
+    let pj = second(a,ax)
+    let s = u1-u0
+    let t = u2-u0
+    let au = (s*j2-t*j1)/d
+    let bu = (t*i1-s*i2)/d
+    let p = v1-v0
+    let q = v2-v0
+    let av = (p*j2-q*j1)/d
+    let bv = (q*i1-p*i2)/d
+    .Some(Plane { ax, au, bu, cu: u0-au*pi-bu*pj, av, bv, cv: v0-av*pi-bv*pj })
+}
+
+priv fn remember(mut c: [Plane; 4], m: Plane) {
+    let k: u64 = 0
+    while k < 3 {
+        let o = c[k]
+        if o.ax == m.ax && std.f64.abs(o.au-m.au)+std.f64.abs(o.bu-m.bu)+std.f64.abs(o.av-m.av)+std.f64.abs(o.bv-m.bv) < 0.0001 { break }
+        k += 1
+    }
+    while k > 0 { c[k] = c[k-1]; k -= 1 }
+    c[0] = m
+}
+
+priv const FAR: u64 = 196608
+priv const FARB: u64 = 196640
+priv const MAT: u64 = 197664
+priv const SAME: u64 = 197666
+priv const HITS: u64 = 197674
+priv const PLACE: u64 = 197866
+priv const AGAIN: u64 = 198122
+priv const NUMS: u64 = 198138
+priv const MODEL: u64 = 215452
+
+priv struct Aim { u: f64, v: f64, last: u64 }
+
+// Known planes first, then a step from the previous corner.
+@overflow(wrap)
+priv fn aim(mut c: Bits, src: [u8], mut m: [u16], light: bool, last: u64, known: [Plane; 4], p: Corner, prev: Option<Corner>, back: Option<(Corner,Corner)>) -> Aim {
+    let h = HITS+(if light { 96 } else { 0 })+last*12
+    for j in 0..9u64 {
+        let u = 0.0
+        let v = 0.0
+        if j == 8 {
+            if back is .Some(b) { u = 2.0*b.0.s-b.1.s; v = 2.0*b.0.t-b.1.t } else { break }
+        } else {
+            let k = known[j>>1]
+            if k.ax > 2 { continue }
+            let tied = if light { j&1 == 0 } else { j&1 == 1 }
+            if tied && prev is .None { continue }
+            let x = first(p,k.ax)
+            let y = second(p,k.ax)
+            if tied {
+                let o = prev ?? p
+                let dx = x-first(o,k.ax)
+                let dy = y-second(o,k.ax)
+                u = (if light { o.s } else { o.u })+k.au*dx+k.bu*dy
+                v = (if light { o.t } else { o.v })+k.av*dx+k.bv*dy
+            } else {
+                u = k.au*x+k.bu*y+k.cu
+                v = k.av*x+k.bv*y+k.cv
+            }
+        }
+        if bit(mut c,src,mut m,h+j) == 0 { return Aim { u, v, last: std.num.min(j,6) } }
+    }
+    let q = if light { 32768.0 } else { 4096.0 }
+    let u = 0.0
+    let v = 0.0
+    let z: u64 = 1
+    if prev is .Some(o) {
+        z = 0
+        u = if light { o.s } else { o.u }
+        v = if light { o.t } else { o.v }
+    }
+    let n = NUMS+(if light { 8 } else { 6 })*NUMBER
+    let du = value(mut c,src,mut m,n,z).to_f64()
+    let dv = value(mut c,src,mut m,n+NUMBER,z).to_f64()
+    Aim { u: (std.f64.floor(u*q+0.5)+du)/q, v: (std.f64.floor(v*q+0.5)+dv)/q, last: 7 }
+}
+
+@inline
+priv fn axis(p: Corner, i: u64) -> i64 { if i == 0 { p.x } else if i == 1 { p.y } else { p.z } }
+@inline
+priv fn spot(a: Corner, b: Corner) -> bool { a.x == b.x && a.y == b.y && a.z == b.z }
+
+@overflow(wrap)
+priv fn rows(src: [u8], count: u64) -> Option<Vec<u8>> {
+    let c = start(src)
+    let m = Vec.filled(MODEL*4,16384u16)
+    let out = Vec.filled(count*32,0u8)
+    let g: Vec<Corner> = []
+    let size: u64 = 1
+    while size < count { size *= 2 }
+    let seen = Vec.filled(size,0u32)
+    let old: Vec<u32> = []
+    let ag: u64 = 0
+    let none: u64 = 0xffffffff
+    let t0 = [none,none,none]
+    let t1 = [none,none,none]
+    let c0 = [no_corner(),no_corner(),no_corner()]
+    let c1 = [no_corner(),no_corner(),no_corner()]
+    let empty = Plane { ax: 9, au: 0.0, bu: 0.0, cu: 0.0, av: 0.0, bv: 0.0, cv: 0.0 }
+    let ku = [empty,empty,empty,empty]
+    let kl = [empty,empty,empty,empty]
+    let lu: u64 = 7
+    let ll: u64 = 7
+    let pat: u64 = 0
+    let mat: i64 = 0
+    let ph = [0u64,0,0]
+    let f: u64 = 0
+    while f < count {
+        let have: u64 = f/3
+        let t = [none,none,none]
+        let q = [no_corner(),no_corner(),no_corner()]
+        let np: u64 = 0
+        for k in 0..std.num.min(3,count-f) {
+            if c.at > src.len()+8 { return .None }
+            let tp = (k*2+(if have > 0 { 1 } else { 0 }))*32768+pat*512+(np&63)*8
+            let node: u64 = 1
+            for _ in 0..3u64 { node = node*2+bit(mut c,src,mut m,tp+node) }
+            let s = node-8
+            np = np*8+s
+            let id: u64 = 0
+            if s == 7 {
+                let n: u64 = 0
+                while n < 31 && bit(mut c,src,mut m,FAR+n) == 1 { n += 1 }
+                let d: u64 = if n > 0 { 1u64<<(n-1) } else { 0 }
+                let b = if n > 0 { n-1 } else { 0 }
+                while b > 0 { b -= 1; d |= bit(mut c,src,mut m,FARB+n*32+b)<<b }
+                if d >= g.len() { return .None }
+                id = g.len()-1-d
+            } else if s > 3 { id = t1[s-4] } else if s > 0 { id = t0[s-1] }
+            if s > 0 && id >= g.len() { return .None }
+            let prev: Option<Corner> = if k > 0 { .Some(q[k-1]) } else { .None }
+            let v = no_corner()
+            if s == 0 {
+                if bit(mut c,src,mut m,MAT+(if g.is_empty() { 1 } else { 0 })) == 1 { mat += value(mut c,src,mut m,NUMS+10*NUMBER,0) }
+                v.m = mat
+                let near = if k > 0 { q[k-1] } else if g.len() > 0 { g[g.len()-1] } else { no_corner() }
+                let some = k > 0 || g.len() > 0
+                let par = no_corner()
+                let hp = false
+                if k == 2 && have > 0 {
+                    let o: u64 = 3
+                    let shared: u64 = 0
+                    for j in 0..3u64 { if t0[j] == t[0] || t0[j] == t[1] { shared += 1 } else { o = j } }
+                    if shared == 2 && o < 3 {
+                        hp = true
+                        par.x = q[0].x+q[1].x-c0[o].x
+                        par.y = q[0].y+q[1].y-c0[o].y
+                        par.z = q[0].z+q[1].z-c0[o].z
+                    }
+                }
+                let whole = false
+                if some {
+                    let ia = if k > 0 { t[k-1] } else { g.len()-1 }
+                    let e = old[ia].to_u64()
+                    let before = none
+                    let tries: u64 = 0
+                    let sl: u64 = 0
+                    while tries < 3 && e > 0 && !whole {
+                        for d in 0..2u64 {
+                            if whole { continue }
+                            let z = if d == 1 { e } else { e.wrapping_sub(2) }
+                            if z >= g.len() { continue }
+                            let w = g[z]
+                            if spot(w,near) { continue }
+                            if before != none && spot(w,g[before]) { continue }
+                            before = z
+                            if bit(mut c,src,mut m,AGAIN+ag*4+sl) == 0 {
+                                v.x = w.x
+                                v.y = w.y
+                                v.z = w.z
+                                whole = true
+                            }
+                            sl = std.num.min(sl+1,3)
+                        }
+                        tries += 1
+                        e = old[e-1].to_u64()
+                    }
+                    ag = ((ag<<1)|(if whole { 1 } else { 0 }))&3
+                }
+                if !whole {
+                    let cx: u64 = if k == 0 { 3 } else if k == 1 { 2 } else if hp { 0 } else { 1 }
+                    for i in 0..3u64 {
+                        let h = PLACE+cx*64+((if i > 0 { ph[0] } else { 3 })+(if i > 1 && ph[1] > 0 { 4 } else { 0 }))*8
+                        let step: u64 = if i == 2 { 4 } else { 0 }
+                        let got: i64 = 0
+                        let how: u64 = 3
+                        if hp && bit(mut c,src,mut m,h) == 0 { got = axis(par,i); how = 0 }
+                        if how == 3 && some && bit(mut c,src,mut m,h+1+step) == 0 { got = axis(near,i); how = 1 }
+                        if how == 3 && k == 2 && axis(q[0],i) != axis(near,i) && bit(mut c,src,mut m,h+2+step) == 0 { got = axis(q[0],i); how = 2 }
+                        if how == 3 { got = axis(near,i)+value(mut c,src,mut m,NUMS+(i*2+(if k == 0 { 1 } else { 0 }))*NUMBER,0) }
+                        if i == 0 { v.x = got } else if i == 1 { v.y = got } else { v.z = got }
+                        if i < 2 { ph[i] = how }
+                    }
+                }
+                let a = aim(mut c,src,mut m,false,lu,ku,v,prev,.None)
+                v.u = a.u
+                v.v = a.v
+                lu = a.last
+                id = g.len()
+                let h = v.x.to_u32().wrapping_mul(0x9e3779b1u32)^v.y.to_u32().wrapping_mul(0x85ebca6bu32)^v.z.to_u32().wrapping_mul(0xc2b2ae35u32)
+                h ^= h>>15
+                let slot = h.to_u64()&(size-1)
+                let e = seen[slot].to_u64()
+                old.push(if e > 0 && spot(g[e-1],v) { e.to_u32() } else { 0 })
+                seen[slot] = (id+1).to_u32()
+            } else { v = g[id] }
+            if s == 0 || bit(mut c,src,mut m,SAME+(if s == 7 { 1 } else { 0 })+2*k) == 1 {
+                let back: Option<(Corner,Corner)> = if have > 1 { .Some((c0[k],c1[k])) } else { .None }
+                let a = aim(mut c,src,mut m,true,ll,kl,v,prev,back)
+                v.s = a.u
+                v.t = a.v
+                ll = a.last
+            }
+            if s == 0 { g.push(v) } else { g[id] = v }
+            q[k] = v
+            t[k] = id
+            let w = (f+k)*32
+            put_f32(mut out,w,(v.x.to_f64()/64.0).to_f32())
+            put_f32(mut out,w+4,(v.y.to_f64()/64.0).to_f32())
+            put_f32(mut out,w+8,(v.z.to_f64()/64.0).to_f32())
+            put_f32(mut out,w+12,v.u.to_f32())
+            put_f32(mut out,w+16,v.v.to_f32())
+            put_f32(mut out,w+20,v.s.to_f32())
+            put_f32(mut out,w+24,v.t.to_f32())
+            put_u32(mut out,w+28,v.m.to_u32())
+        }
+        if fit(q[0],q[1],q[2],false) is .Some(p) { remember(mut ku,p) }
+        if fit(q[0],q[1],q[2],true) is .Some(p) { remember(mut kl,p) }
+        c1 = c0
+        c0 = q
+        t1 = t0
+        t0 = t
+        pat = ((np>>3)&7)|((np&7)<<3)
+        f += 3
+    }
+    .Some(move out)
+}
+
+@inline
+priv fn put_u32(mut out: [u8], at: u64, v: u32) {
+    out[at] = v.to_u8()
+    out[at+1] = (v>>8).to_u8()
+    out[at+2] = (v>>16).to_u8()
+    out[at+3] = (v>>24).to_u8()
+}
+@inline
+priv fn put_f32(mut out: [u8], at: u64, v: f32) { put_u32(mut out,at,std.f32.to_bits(v)) }
+
+/// Slices of a large shape: start in the file, length, start in the result, its length.
+pub fn slices(src: [u8]) -> Vec<(u64,u64,u64,u64)> {
+    let out: Vec<(u64,u64,u64,u64)> = []
+    if src.len() < 16 || std.bytes.load_u32_le(src,0) != 0x31505455 { return move out }
+    let total = std.bytes.load_u32_le(src,4).to_u64()
+    let n = std.bytes.load_u32_le(src,8).to_u64()
+    if n == 0 || n > 4096 || 12+n*4 > src.len() { return [] }
+    let from = 12+n*4
+    let to: u64 = 0
+    for i in 0..n {
+        let len = std.bytes.load_u32_le(src,12+i*4).to_u64()
+        if len < 16 || len > src.len()-from { return [] }
+        let kind = std.bytes.load_u32_le(src,from)
+        let size = std.bytes.load_u32_le(src,from+4).to_u64()*(if kind == 0x314d5455 { 32 } else { 4 })
+        if (kind != 0x314d5455 && kind != 0x31485455) || size > total-to { return [] }
+        out.push((from,len,to,size))
+        from += len
+        to += size
+    }
+    if to != total || from != src.len() { return [] }
+    move out
+}
+
+/// The bytes the renderer always used, or nothing if this is another format.
+pub fn geometry(src: [u8]) -> Option<Vec<u8>> {
+    if src.len() < 16 { return .None }
+    let kind = std.bytes.load_u32_le(src,0)
+    if kind == 0x31505455 {
+        let out = std.bytes.Bytes.new()
+        let parts = slices(src)
+        if parts.is_empty() { return .None }
+        for p in parts {
+            let .Some(b) = geometry(src[p.0..p.0+p.1]) else { return .None }
+            if b.len() != p.3 { return .None }
+            out.push_bytes(b)
+        }
+        return .Some(std.bytes.Bytes.into_vec(move out))
+    }
+    let n = std.bytes.load_u32_le(src,4).to_u64()
+    if n > 8388608 && kind == 0x314d5455 || n > 134217728 { return .None }
+    if kind == 0x314d5455 { return rows(src[8..],n) }
+    if kind == 0x31415455 {
+        let count = std.bytes.load_u32_le(src,8).to_u64()
+        if count > (src.len()-16)/4 { return .None }
+        return motion(src,n,count)
+    }
+    if kind == 0x314b5455 { return bones(src,n) }
+    if kind != 0x31485455 { return .None }
+    let tris = std.bytes.load_u32_le(src,8).to_u64()
+    let split = std.bytes.load_u32_le(src,12).to_u64()+16
+    if split > src.len() || tris*21 > n { return .None }
+    let made: Vec<u8> = []
+    if tris > 0 {
+        let .Some(t) = rows(src[split..],tris*3) else { return .None }
+        made = move t
+    }
+    hulls(src[16..split],n,made)
+}
+
+priv const KIND: u64 = 0
+priv const COUNT: u64 = 4
+priv const SORT: u64 = 516
+priv const FOLLOW: u64 = 1540
+priv const REPEAT: u64 = 1544
+priv const REACH: u64 = 1560
+priv const REACHB: u64 = 1608
+priv const FLIP: u64 = 2184
+priv const GRID: u64 = 2188
+priv const KNOWN: u64 = 2192
+priv const DIR: u64 = 2196
+priv const DIRB: u64 = 2220
+priv const RAW: u64 = 2796
+priv const STEPS: u64 = 3052
+priv const HULLS: u64 = 43976
+
+@overflow(wrap)
+priv fn branch(mut c: Bits, src: [u8], mut m: [u16], at: u64, n: u64) -> u64 {
+    let v: u64 = 1
+    for _ in 0..n { v = v*2+bit(mut c,src,mut m,at+v) }
+    v-(1u64<<n)
+}
+
+// A float whose sign, exponent and top fraction bits are modelled.
+@overflow(wrap)
+priv fn real(mut c: Bits, src: [u8], mut m: [u16], at: u64) -> f32 {
+    let v: u64 = 0
+    let b: u64 = 32
+    while b > 0 {
+        b -= 1
+        if b >= 20 { v |= bit(mut c,src,mut m,at+b)<<b }
+        else {
+            let cut = (c.range>>12)*2048
+            if c.code >= cut { v |= 1u64<<b; c.code -= cut; c.range -= cut } else { c.range = cut }
+            while c.range < 16777216 {
+                c.range <<= 8
+                c.code = (c.code<<8)|byte_at(src,c.at)
+                c.at += 1
+            }
+        }
+    }
+    std.f32.from_bits(v.to_u32())
+}
+
+@overflow(wrap)
+priv fn away(mut c: Bits, src: [u8], mut m: [u16], size: u64, low: u64) -> u64 {
+    let k: u64 = 0
+    while k < 23 && bit(mut c,src,mut m,size+k) == 1 { k += 1 }
+    let d: u64 = if k > 0 { 1u64<<(k-1) } else { 0 }
+    let b = if k > 0 { k-1 } else { 0 }
+    while b > 0 { b -= 1; d |= bit(mut c,src,mut m,low+k*24+b)<<b }
+    d
+}
+
+// Damaged input can hold any float. Converting one that does not fit would trap.
+priv fn whole(v: f64) -> i64 { if std.f64.abs(v) < 1000000000000.0 { v.to_i64() } else { 0 } }
+
+priv fn side_of(n: [f32; 4]) -> u64 {
+    for ax in 0..3u64 {
+        let clear = true
+        for j in 0..3u64 { if j != ax && n[j] != 0.0 { clear = false } }
+        if clear && n[ax] == -1.0 { return 2*ax }
+        if clear && n[ax] == 1.0 { return 2*ax+1 }
+    }
+    6
+}
+
+priv fn get_f32(b: [u8], at: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(b,at)) }
+
+// The thin wedge behind one facet of a curve: its two faces, then three edges.
+priv fn wedge(t: [u8], at: u64, mut out: [u8], to: u64) {
+    let p = [0.0f64; 9]
+    for i in 0..9u64 { p[i] = get_f32(t,at+(i/3)*32+(i%3)*4).to_f64() }
+    let e = [0.0f64; 9]
+    for i in 0..3u64 { for j in 0..3u64 { e[i*3+j] = p[((i+1)%3)*3+j]-p[i*3+j] } }
+    let n = [e[1]*e[5]-e[2]*e[4],e[2]*e[3]-e[0]*e[5],e[0]*e[4]-e[1]*e[3]]
+    let l = std.f64.max(std.f64.sqrt(n[0]*n[0]+n[1]*n[1]+n[2]*n[2]),0.000000000001)
+    for j in 0..3u64 { n[j] = n[j]/l }
+    let d = n[0]*p[0]+n[1]*p[1]+n[2]*p[2]
+    for j in 0..3u64 {
+        put_f32(mut out,to+j*4,n[j].to_f32())
+        put_f32(mut out,to+16+j*4,(-n[j]).to_f32())
+    }
+    put_f32(mut out,to+12,(d+0.125).to_f32())
+    put_f32(mut out,to+28,(-d+0.125).to_f32())
+    for i in 0..3u64 {
+        let a = i*3
+        let s = [e[a+1]*n[2]-e[a+2]*n[1],e[a+2]*n[0]-e[a]*n[2],e[a]*n[1]-e[a+1]*n[0]]
+        let q = std.f64.max(std.f64.sqrt(s[0]*s[0]+s[1]*s[1]+s[2]*s[2]),0.000000000001)
+        let r = 0.0f64
+        for j in 0..3u64 {
+            s[j] = s[j]/q
+            r += s[j]*p[a+j]
+            put_f32(mut out,to+32+i*16+j*4,s[j].to_f32())
+        }
+        put_f32(mut out,to+44+i*16,r.to_f32())
+    }
+}
+
+@overflow(wrap)
+priv fn hulls(src: [u8], words: u64, tris: [u8]) -> Option<Vec<u8>> {
+    let c = start(src)
+    let m = Vec.filled(HULLS*4,16384u16)
+    let out = Vec.filled(words*4,0u8)
+    let past: Vec<u32> = []
+    let normals: Vec<[i64; 3]> = []
+    let follow: u64 = 0
+    let ptr: u64 = 0xffffffff
+    let side = [0.0f32; 6]
+    let at: u64 = 0
+    let pk: u64 = 0
+    let last: u64 = 6
+    let used: u64 = 0
+    while at < words {
+        if c.at > src.len()+8 { return .None }
+        pk = bit(mut c,src,mut m,KIND+pk)
+        if pk == 1 {
+            if at+21 > words || (used+1)*96 > tris.len() { return .None }
+            put_u32(mut out,at*4,5)
+            wedge(tris,used*96,mut out,at*4+4)
+            used += 1
+            at += 21
+            continue
+        }
+        let n = branch(mut c,src,mut m,COUNT+std.num.min(last,7)*64,6)
+        if n == 63 { n += whole(std.f64.max(real(mut c,src,mut m,RAW+224).to_f64(),0.0)).to_u64() }
+        if at+1+n*4 > words { return .None }
+        put_u32(mut out,at*4,n.to_u32())
+        last = std.num.min(n,7)
+        let pt: u64 = 7
+        let pd: f32 = 0.0
+        let big: u64 = if n > 6 { 1 } else { 0 }
+        for i in 0..n {
+            let o = (at+1+i*4)*4
+            let from: u64 = 0xffffffff
+            let flip: u64 = 0
+            if ptr != 0xffffffff && ptr+1 < past.len() {
+                let hit = bit(mut c,src,mut m,FOLLOW+follow) == 0
+                if hit { from = ptr+1 }
+                follow = ((follow<<1)|(if hit { 1 } else { 0 }))&3
+            }
+            if from == 0xffffffff && past.len() > 0 && bit(mut c,src,mut m,REPEAT+big*8+std.num.min(i,7)) == 0 {
+                flip = bit(mut c,src,mut m,FLIP+follow)
+                let d = away(mut c,src,mut m,REACH+flip*24,REACHB)
+                if d >= past.len() { return .None }
+                from = past.len()-1-d
+            }
+            past.push(o.to_u32())
+            let v = [0.0f32; 4]
+            if from != 0xffffffff {
+                let z = past[from].to_u64()
+                for j in 0..4u64 { let w = get_f32(out,z+j*4); v[j] = if flip == 1 { -w } else { w } }
+                ptr = from
+                pt = side_of(v)
+                pd = v[3]
+                if pt < 6 && std.f32.abs(pd) < 1000000.0 { side[pt] = (std.f64.floor(pd.to_f64()*64.0+0.5)/64.0).to_f32() }
+            } else {
+                let ty = branch(mut c,src,mut m,SORT+std.num.min(i,7)*128+pt*16,3)
+                if ty < 6 {
+                    v[ty/2] = if ty&1 == 1 { 1.0 } else { -1.0 }
+                    let pair = ty&1 == 1 && pt == ty-1
+                    if bit(mut c,src,mut m,GRID) == 0 {
+                        let b = if pair { whole((-pd*64.0).to_f64()) } else { whole(std.f64.floor(side[ty].to_f64()*64.0+0.5)) }
+                        b += value(mut c,src,mut m,STEPS+(ty*3+(if pair { 1 } else { 0 }))*NUMBER,big)
+                        v[3] = b.to_f32()/64.0
+                        side[ty] = v[3]
+                    } else { v[3] = real(mut c,src,mut m,RAW+96) }
+                    pd = v[3]
+                } else {
+                    let k = [0i64; 3]
+                    if bit(mut c,src,mut m,KNOWN+big) == 0 {
+                        let d = away(mut c,src,mut m,DIR,DIRB)
+                        if d >= normals.len() { return .None }
+                        let neg = bit(mut c,src,mut m,GRID+2+(if d == 0 { 1 } else { 0 })) == 1
+                        let w = normals[normals.len()-1-d]
+                        for j in 0..3u64 { k[j] = if neg { -w[j] } else { w[j] } }
+                    } else {
+                        let long = std.num.min(branch(mut c,src,mut m,RAW,2),2)
+                        let minus = bit(mut c,src,mut m,RAW+32+long) == 1
+                        let rest = 1.0f64
+                        for j in 0..3u64 {
+                            if j == long { continue }
+                            k[j] = value(mut c,src,mut m,STEPS+24*NUMBER,j)
+                            rest -= k[j].to_f64()*k[j].to_f64()/(1048576.0*1048576.0)
+                        }
+                        let w = whole(std.f64.floor(std.f64.sqrt(std.f64.max(rest,0.0))*1048576.0+0.5))
+                        k[long] = if minus { -w } else { w }
+                        normals.push(k)
+                    }
+                    let d = value(mut c,src,mut m,STEPS+25*NUMBER,big)
+                    let l = std.f64.max(std.f64.sqrt(k[0].to_f64()*k[0].to_f64()+k[1].to_f64()*k[1].to_f64()+k[2].to_f64()*k[2].to_f64()),1.0)
+                    for j in 0..3u64 { v[j] = (k[j].to_f64()/l).to_f32() }
+                    v[3] = d.to_f32()/64.0
+                    pd = 0.0
+                }
+                pt = ty
+            }
+            for j in 0..4u64 { put_f32(mut out,o+j*4,v[j]) }
+        }
+        at += 1+n*4
+    }
+    .Some(move out)
+}
+
+priv struct Clip {
+    y: Vec<i64>
+    q: Vec<i64>
+    n: Vec<i64>
+    heat: Vec<u64>
+    kin: Vec<u64>
+}
+
+// Each vertex moves with the two nearest to it in the first frame.
+priv fn relatives(mut c: Clip, verts: u64) {
+    for i in 1..verts {
+        let da: i64 = 1<<30
+        let db: i64 = 1<<30
+        let a: u64 = 0
+        let b: u64 = 0
+        for j in 0..i {
+            let d = away_from(c.y[j*3],c.y[i*3])+away_from(c.y[j*3+1],c.y[i*3+1])+away_from(c.y[j*3+2],c.y[i*3+2])
+            if d < da { db = da; b = a; da = d; a = j }
+            else if d < db { db = d; b = j }
+        }
+        if i < 2 { b = a }
+        c.kin[i*2] = a
+        c.kin[i*2+1] = b
+    }
+}
+
+@inline
+priv fn away_from(a: i64, b: i64) -> i64 { if a > b { a-b } else { b-a } }
+
+// Positions in 1/16 unit and five-bit angles, back to the time deltas the renderer sums.
+@overflow(wrap)
+priv fn motion(src: [u8], size: u64, count: u64) -> Option<Vec<u8>> {
+    let sizes = src[16..16+count*4]
+    let code = src[16+count*4..]
+    let b = start(code)
+    let m = Vec.filled((21*NUMBER+2)*4,16384u16)
+    let out = Vec.filled(size,0u8)
+    let base: u64 = 0
+    for s in 0..count {
+        let frames = std.bytes.load_u16_le(sizes,s*4).to_u64()
+        let verts = std.bytes.load_u16_le(sizes,s*4+2).to_u64()
+        let n = frames*verts
+        if n*8 > size-base { return .None }
+        let c = Clip { y: Vec.filled(verts*3,0i64), q: Vec.filled(verts*3,0i64), n: Vec.filled(verts*2,0i64), heat: Vec.filled(verts,0u64), kin: Vec.filled(verts*2,0u64) }
+        for f in 0..frames {
+            if b.at > code.len()+8 { return .None }
+            let still = f > 0 && bit(mut b,code,mut m,21*NUMBER) == 0
+            for v in 0..verts {
+                let rest: i64 = 0
+                for a in 0..3u64 {
+                    let old = c.y[v*3+a]
+                    let now = old
+                    if f == 0 {
+                        now = (if v > 0 { c.y[v*3-3+a] } else { 0 })+value(mut b,code,mut m,(12+a)*NUMBER,0)
+                    } else if !still {
+                        let lead: i64 = if v > 0 { (c.q[c.kin[v*2]*3+a]+c.q[c.kin[v*2+1]*3+a])>>1 } else { 0 }
+                        let d = value(mut b,code,mut m,(a*4+c.heat[v])*NUMBER,if v > 0 { c.heat[c.kin[v*2]] } else { 0 })
+                        rest += if d < 0 { -d } else { d }
+                        now = old+lead+d
+                    }
+                    c.q[v*3+a] = now-old
+                    c.y[v*3+a] = now
+                    let d = (if f > 0 { now-old } else { now })*4
+                    out[base+a*n+v*frames+f] = (d&255).to_u8()
+                    out[base+(3+a)*n+v*frames+f] = ((d>>8)&255).to_u8()
+                }
+                if !still { c.heat[v] = if rest > 8 { 3 } else if rest > 2 { 2 } else if rest > 0 { 1 } else { 0 } }
+                for a in 0..2u64 {
+                    let old = c.n[v*2+a]
+                    let now = old
+                    if !still {
+                        let k: u64 = if f == 0 { 2 } else if c.heat[v] > 1 { 1 } else { 0 }
+                        now = (old+value(mut b,code,mut m,(15+a*3+k)*NUMBER,c.heat[v]))&31
+                    }
+                    c.n[v*2+a] = now
+                    out[base+(6+a)*n+v*frames+f] = (((now-old)*8)&255).to_u8()
+                }
+            }
+            if f == 0 { relatives(mut c,verts) }
+        }
+        base += n*8
+    }
+    if base != size { return .None }
+    .Some(move out)
+}
+
+// Bones as a turn and a place against a parent bone. Changes only.
+priv const TURN: u64 = 0
+priv const SPOT: u64 = 4*NUMBER
+priv const OPEN: u64 = 8*NUMBER
+priv const PARENT: u64 = 10*NUMBER
+priv const REST: u64 = PARENT+256
+priv const HOLD: u64 = REST+8
+priv const LOSE: u64 = HOLD+24
+priv const PICK: u64 = LOSE+4
+priv const JOINTS: u64 = PICK+4
+
+priv fn half(v: f64) -> u16 {
+    let s: u64 = if v < 0.0 { 32768 } else { 0 }
+    let a = std.f64.abs(v)
+    if !(a >= 0.0000000298) { return s.to_u16() }
+    if a >= 65504.0 { return (s|0x7bff).to_u16() }
+    let e: u64 = 1
+    let scale = 16777216.0
+    // The largest exponent whose step still fits eleven bits.
+    while a*scale >= 2047.5 && e < 30 { scale = scale*0.5; e += 1 }
+    let m = std.f64.floor(a*scale+0.5).to_u64()
+    if m < 1024 { return (s|m).to_u16() }
+    if m >= 2048 { return (s|((e+1)<<10)).to_u16() }
+    (s|(e<<10)|(m-1024)).to_u16()
+}
+
+@overflow(wrap)
+priv fn bones(src: [u8], size: u64) -> Option<Vec<u8>> {
+    let head = std.bytes.load_u32_le(src,8).to_u64()
+    let frames = std.bytes.load_u16_le(src,12).to_u64()
+    let count = std.bytes.load_u16_le(src,14).to_u64()
+    if count == 0 || count > 255 || head > src.len()-16 || head+frames*count*24 != size { return .None }
+    let code = src[16+head..]
+    let c = start(code)
+    let m = Vec.filled(JOINTS*4,16384u16)
+    let out = Vec.filled(size,0u8)
+    for i in 0..head { out[i] = src[16+i] }
+    let parent: Vec<u64> = []
+    for b in 0..count {
+        let n = branch(mut c,code,mut m,PARENT,8)
+        parent.push(if n > b { 0 } else { n })
+    }
+    let v = Vec.filled(count*6,0i64)
+    let d = Vec.filled(count*6,0i64)
+    let lost = Vec.filled(count,0u64)
+    let calm = Vec.filled(count,0u64)
+    let world = Vec.filled(count*12,0.0f64)
+    for f in 0..frames {
+        if c.at > code.len()+8 { return .None }
+        let old: u64 = if f > 0 { 1 } else { 0 }
+        for b in 0..count {
+            let still = f > 0 && bit(mut c,code,mut m,REST+(calm[b]&7)) == 0
+            calm[b] = (calm[b]<<1)|(if still { 1 } else { 0 })
+            if still { for i in 0..6u64 { d[b*6+i] = 0 } }
+            else {
+                let swap = bit(mut c,code,mut m,LOSE+1-old) == 1
+                if swap {
+                    let high = bit(mut c,code,mut m,PICK+1)
+                    lost[b] = high*2+bit(mut c,code,mut m,PICK+2+high)
+                    for i in 0..6u64 { d[b*6+i] = 0 }
+                }
+                let k: u64 = 0
+                for g in 0..2u64 { for i in 0..4-g {
+                    if g == 0 && i == lost[b] { continue }
+                    let at = b*6+k
+                    let speed = if d[at] < 0 { -d[at] } else { d[at] }
+                    let heat: u64 = if f == 0 || speed == 0 { 0 } else if speed > 8 { 3 } else if speed > 1 { 2 } else { 1 }
+                    let fresh = f == 0 || (swap && g == 0)
+                    let was = if fresh { 0 } else { v[at] }
+                    let now = was
+                    if f == 0 || bit(mut c,code,mut m,HOLD+(g*4+heat)*3+i%3) == 1 {
+                        let lead = if f > 0 && !swap { d[at] } else { 0 }
+                        now = was+lead+value(mut c,code,mut m,if f == 0 { OPEN+g*NUMBER } else if g == 1 { SPOT+heat*NUMBER } else { TURN+heat*NUMBER },0)
+                    }
+                    d[at] = if fresh { 0 } else { now-was }
+                    v[at] = now
+                    k += 1
+                } }
+            }
+            let q = [0.0f64; 4]
+            let rest = 1.0f64
+            let k: u64 = 0
+            for i in 0..4u64 {
+                if i == lost[b] { continue }
+                q[i] = v[b*6+k].to_f64()/8192.0
+                rest -= q[i]*q[i]
+                k += 1
+            }
+            q[lost[b]] = std.f64.sqrt(std.f64.max(rest,0.0))
+            let (x,y,z,w) = (q[0],q[1],q[2],q[3])
+            let l = [1.0-2.0*(y*y+z*z),2.0*(x*y+z*w),2.0*(x*z-y*w),2.0*(x*y-z*w),1.0-2.0*(x*x+z*z),2.0*(y*z+x*w),2.0*(x*z+y*w),2.0*(y*z-x*w),1.0-2.0*(x*x+y*y),
+                v[b*6+3].to_f64()/512.0,v[b*6+4].to_f64()/512.0,v[b*6+5].to_f64()/512.0]
+            let o = b*12
+            if parent[b] > 0 {
+                let p = (parent[b]-1)*12
+                for i in 0..4u64 { for j in 0..3u64 {
+                    world[o+i*3+j] = l[i*3]*world[p+j]+l[i*3+1]*world[p+3+j]+l[i*3+2]*world[p+6+j]+(if i == 3 { world[p+9+j] } else { 0.0 })
+                } }
+            } else { for i in 0..12u64 { world[o+i] = l[i] } }
+            let to = head+(f*count+b)*24
+            for i in 0..3u64 { for j in 0..4u64 {
+                let h = half(world[o+j*3+i])
+                out[to+(i*4+j)*2] = (h&255).to_u8()
+                out[to+(i*4+j)*2+1] = (h>>8).to_u8()
+            } }
+        }
+    }
+    .Some(move out)
+}
+
+pub fn geometric(src: [u8]) -> bool {
+    src.len() > 16 && (std.bytes.load_u32_le(src,0) == 0x314d5455 || std.bytes.load_u32_le(src,0) == 0x31505455 || std.bytes.load_u32_le(src,0) == 0x31485455 || std.bytes.load_u32_le(src,0) == 0x31415455 || std.bytes.load_u32_le(src,0) == 0x314b5455)
+}

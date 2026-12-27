@@ -15,9 +15,35 @@ pub fn from_id(x: u64) -> Obj { Obj { raw: x } }
 @repr(C) @derive(Copy) pub struct Slant { pub a: f64, pub b: f64, pub c: f64, pub d: f64, pub x: f64, pub y: f64 }
 @repr(C) @derive(Copy) pub struct Out { pub raw: u64 }
 
+/// A length Metal takes inline: 4096 bytes at most. One more is undefined, and
+/// enough of them end the app. Only `few` makes one, so vertex_bytes and
+/// fragment_bytes are the only way to the raw calls, and they take any length.
+@repr(transparent) @derive(Copy) pub struct Few { priv raw: u64 }
+priv fn few(n: u64) -> Option<Few> { if n <= 4096 { .Some(Few { raw: n }) } else { .None } }
+
+/// The first n bytes of b for the vertices, however many. What is too long to go
+/// inline goes in a buffer, which the command buffer keeps.
+pub fn vertex_bytes(e: Obj, b: [u8], n: u64, i: u64) needs { Sys } {
+    let n = std.num.min(n,b.len())
+    if n == 0 { return }
+    if few(n) is .Some(n) { Sys.vertex_few(e,b,n,i); return }
+    if Sys.buffer(Sys.device_of(e),b,n,0) is .Some(room) { Sys.vertex_buffer(e,room,0,i); Sys.release(room) }
+}
+/// The same for the pixels.
+pub fn fragment_bytes(e: Obj, b: [u8], n: u64, i: u64) needs { Sys } {
+    let n = std.num.min(n,b.len())
+    if n == 0 { return }
+    if few(n) is .Some(n) { Sys.fragment_few(e,b,n,i); return }
+    if Sys.buffer(Sys.device_of(e),b,n,0) is .Some(room) { Sys.fragment_buffer(e,room,0,i); Sys.release(room) }
+}
+
 pub shareable extern service Sys {
     // Memory
     fn release(o: Obj) = "objc_release";
+    /// Work done in order, away from the caller's thread.
+    fn turns(name: std.ffi.CStr, attr: u64) -> Obj = "dispatch_queue_create";
+    fn aside(q: Obj, ctx: Obj, f: std.ffi.CFn<fn(Obj) -> ()>) = "dispatch_async_f";
+    @c_symbol("uplink_game_warm") fn warm_worker() -> std.ffi.CFn<fn(Obj) -> ()>;
     fn retain(o: Obj) -> Obj = "objc_retain";
     fn pool_push() -> u64 = "objc_autoreleasePoolPush";
     fn pool_pop(token: u64) = "objc_autoreleasePoolPop";
@@ -39,6 +65,9 @@ pub shareable extern service Sys {
     @objc_class("NSString") fn c_string() -> Obj;
     @objc_class("NSNumber") fn c_number() -> Obj;
     @objc_class("NSMutableDictionary") fn c_dict() -> Obj;
+    @objc_class("NSMutableString") fn c_letters() -> Obj;
+    @objc("stringWithString:") fn letters(c: Obj, s: Obj) -> Obj;
+    fn spell(s: Obj, range: u64, id: Obj, reverse: bool) -> bool = "CFStringTransform";
     @objc_class("NSMutableArray") fn c_array() -> Obj;
     @objc_class("NSBundle") fn c_bundle() -> Obj;
     @objc_class("NSLocale") fn c_locale() -> Obj;
@@ -106,9 +135,10 @@ pub shareable extern service Sys {
     @objc("renderCommandEncoderWithDescriptor:") fn encoder(c: Obj, p: Obj) -> Option<Obj>;
     @objc("setRenderPipelineState:") fn use_pipeline(e: Obj, p: Obj);
     @objc("setVertexBuffer:offset:atIndex:") fn vertex_buffer(e: Obj, b: Obj, offset: u64, i: u64);
-    @objc("setVertexBytes:length:atIndex:") fn vertex_bytes(e: Obj, @ptr b: [u8], n: u64, i: u64);
+    @objc("setVertexBytes:length:atIndex:") fn vertex_few(e: Obj, @ptr b: [u8], n: Few, i: u64);
     @objc("setFragmentBuffer:offset:atIndex:") fn fragment_buffer(e: Obj, b: Obj, offset: u64, i: u64);
-    @objc("setFragmentBytes:length:atIndex:") fn fragment_bytes(e: Obj, @ptr b: [u8], n: u64, i: u64);
+    @objc("setFragmentBytes:length:atIndex:") fn fragment_few(e: Obj, @ptr b: [u8], n: Few, i: u64);
+    @objc("device") fn device_of(e: Obj) -> Obj;
     @objc("setFragmentTexture:atIndex:") fn use_texture(e: Obj, t: Option<Obj>, i: u64);
     @objc("drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:") fn draw(e: Obj, kind: u64, from: u64, n: u64, copies: u64, base: u64);
     @objc("endEncoding") fn end_encoding(e: Obj);
@@ -335,4 +365,53 @@ pub shareable extern service Low {
     fn ask_listen() -> bool = "CGRequestListenEventAccess";
     fn event_int(e: Obj, field: u32) -> i64 = "CGEventGetIntegerValueField";
     fn event_flags(e: Obj) -> u64 = "CGEventGetFlags";
+}
+
+/// A child view can follow its own display even while the rest of the window is idle.
+@repr(C) @derive(Copy) pub struct FrameRates { pub minimum: f32, pub maximum: f32, pub preferred: f32 }
+pub const RAW_X: u32 = 170
+pub const RAW_Y: u32 = 171
+pub shareable extern service Play {
+    @objc_class("NSEvent") fn event_class() -> Obj;
+    @objc("isMouseCoalescingEnabled") fn coalescing(c: Obj) -> bool;
+    @objc("setMouseCoalescingEnabled:") fn set_coalescing(c: Obj, on: bool);
+    @objc("momentumPhase") fn momentum(e: Obj) -> u64;
+    @objc("isDirectionInvertedFromDevice") fn inverted(e: Obj) -> bool;
+    @objc("phase") fn phase(e: Obj) -> u64;
+    fn tap_enabled(port: Obj) -> bool = "CGEventTapIsEnabled";
+    @objc("buttonNumber") fn button(e: Obj) -> i64;
+    @objc("screen") fn screen(w: Obj) -> Option<Obj>;
+    @objc("maximumFramesPerSecond") fn fps(screen: Obj) -> i64;
+    @objc("setPreferredFrameRateRange:") fn rates(link: Obj, move range: FrameRates);
+    @objc("addSubview:") fn attach(v: Obj, child: Obj);
+    @objc("removeFromSuperview") fn detach(v: Obj);
+    @objc("setHidden:") fn conceal(v: Obj, hidden: bool);
+    @objc("setFrame:") fn place(v: Obj, move r: Rect);
+    @objc("CGEvent") fn cg(e: Obj) -> Option<Obj>;
+    @objc("deltaX") fn dx(e: Obj) -> f64;
+    @objc("deltaY") fn dy(e: Obj) -> f64;
+    fn field(e: Obj, key: u32) -> f64 = "CGEventGetDoubleValueField";
+    fn associate(yes: bool) -> i32 = "CGAssociateMouseAndMouseCursorPosition";
+    @objc("hide") fn hide(c: Obj);
+    @objc("unhide") fn unhide(c: Obj);
+    @objc_class("NSNotificationCenter") fn c_center() -> Obj;
+    @objc("defaultCenter") fn center(c: Obj) -> Obj;
+    @objc("addObserver:selector:name:object:") fn observe(c: Obj, v: Obj, sel: Obj, name: Obj, source: Option<Obj>);
+    @objc("removeObserver:") fn forget(c: Obj, v: Obj);
+    @objc("displayLinkWithTarget:selector:") fn link(v: Obj, target: Obj, sel: Obj) -> Obj;
+    @objc("addToRunLoop:forMode:") fn schedule(l: Obj, run: Obj, mode: Obj);
+    @objc("invalidate") fn invalidate(l: Obj);
+    fn loop_now() -> Obj = "CFRunLoopGetCurrent";
+    fn wake(loop_ref: Obj) = "CFRunLoopStop";
+    @objc_class("NSRunLoop") fn c_loop() -> Obj;
+    @objc("currentRunLoop") fn current(c: Obj) -> Obj;
+    @objc("runMode:beforeDate:") fn step(run: Obj, mode: Obj, date: Obj) -> bool;
+    @objc_class("NSDate") fn c_date() -> Obj;
+    @objc("distantFuture") fn future(c: Obj) -> Obj;
+    @objc_class("NSThread") fn c_thread() -> Obj;
+    @objc("initWithTarget:selector:object:") fn thread(t: Obj, v: Obj, sel: Obj, arg: Obj) -> Obj;
+    @objc("setQualityOfService:") fn qos(t: Obj, level: i64);
+    @objc("setName:") fn name(t: Obj, s: Obj);
+    @objc("start") fn start(t: Obj);
+    @objc("performSelector:onThread:withObject:waitUntilDone:") fn post(v: Obj, sel: Obj, t: Obj, arg: Option<Obj>, wait: bool);
 }

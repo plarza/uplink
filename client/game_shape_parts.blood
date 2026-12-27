@@ -1,0 +1,55 @@
+namespace gamerender
+
+/// Work is [file, one empty array a slice]. Each call fills its own array.
+@c_fn("uplink_shape_part")
+pub fn shape_part(work: mac.Obj, index: u64) {
+    provide { mac.Sys, Metal } {
+        let pool = mac.Sys.pool_push()
+        defer mac.Sys.pool_pop(pool)
+        let file = mac.Sys.at(work,0)
+        let head = Vec.filled(16,0u8)
+        let _ = mac.Sys.copy_out(mut head,Metal.bytes(file),mac.size(16))
+        // The table of lengths places this slice without reading the others.
+        let n = std.bytes.load_u32_le(head,8).to_u64()
+        let table = data_part(file,12,n*4)
+        let from = 12+n*4
+        for i in 0..index { from += std.bytes.load_u32_le(table,i*4).to_u64() }
+        let part = data_part(file,from,std.bytes.load_u32_le(table,index*4).to_u64())
+        if utx.geometry(part) is .Some(b) { mac.Sys.push(mac.Sys.at(work,index+1),Metal.data_of(Metal.data_class(),b,b.len())) }
+    }
+}
+
+fn data_part(file: mac.Obj, at: u64, len: u64) -> Vec<u8> needs { mac.Sys, Metal } {
+    let out = Vec.filled(len,0u8)
+    if len > 0 { let _ = mac.Sys.copy_out(mut out,Metal.bytes(Metal.slice_bytes(file,mac.Span { at, len })),mac.size(len)) }
+    move out
+}
+
+/// A packed mesh, hull set or animation. Slices decode on every core.
+pub fn shape_bytes(file: mac.Obj, packed: [u8]) -> Option<Vec<u8>> needs { mac.Sys, Metal } {
+    let parts = utx.slices(packed)
+    if parts.len() < 2 { return utx.geometry(packed) }
+    let pool = mac.Sys.pool_push()
+    defer mac.Sys.pool_pop(pool)
+    let work = mac.Sys.new(mac.Sys.c_array())
+    defer mac.Sys.release(work)
+    mac.Sys.push(work,file)
+    for _ in parts {
+        let one = mac.Sys.new(mac.Sys.c_array())
+        mac.Sys.push(work,one)
+        mac.Sys.release(one)
+    }
+    Metal.decode_all(parts.len(),0,work,Metal.shape_worker())
+    let all = mac.Sys.new(Metal.mutable_data())
+    defer mac.Sys.release(all)
+    let total: u64 = 0
+    for i in 0..parts.len() {
+        let one = mac.Sys.at(work,i+1)
+        if mac.Sys.count(one) != 1 || mac.Sys.length(mac.Sys.at(one,0)) != parts[i].3 { return .None }
+        Metal.append(all,mac.Sys.at(one,0))
+        total += parts[i].3
+    }
+    let out = Vec.filled(total,0u8)
+    let _ = mac.Sys.copy_out(mut out,Metal.bytes(all),mac.size(total))
+    .Some(move out)
+}

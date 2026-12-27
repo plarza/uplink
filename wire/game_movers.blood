@@ -1,0 +1,504 @@
+namespace wire
+
+/// A sparse snapshot is relative to the map's initial pose, never the previous UDP frame.
+@derive(bind.Pack, Copy)
+pub struct MoverState {
+    pub id: u16, pub phase: f32, pub rate: f32 = 0.0, pub broken: bool = false
+}
+
+@derive(Copy)
+pub struct Mover {
+    pub kind: u32, pub model: u32, pub flags: u32, pub target: u32
+    lo: Axis3, hi: Axis3, travel: Axis3, pivot: Axis3, turns: Axis3
+    pub speed: f32, pub wait: f32, pub health: f32, pub damage: f32
+    pub initial: f32, pub state: MoverState, pub step: f32
+    pub until: u64 = 0, pub previous: f32 = 0.0
+    pub activated: bool = false, pub linked: bool = false
+    // Everything it can ever touch lies within `reach` of `hub`.
+    hub: Axis3, reach: f32
+    // Where a crate has been pushed to.
+    shift: Axis3
+    // Its true shape, planes from one to another in `Shapes`. Without one it is a box.
+    first: u64 = 0, end: u64 = 0
+    // On a path: where its origin is and how far it is turned, now and before the last step.
+    at: Axis3, lean: f32 = 0.0, was: Axis3, leant: f32 = 0.0
+}
+
+/// A side of a brush that moves, and which brush.
+@derive(Copy)
+struct Facet { n: Axis3, d: f32, brush: u32 }
+
+/// Who drives a tug: anyone in its cab, between `lo` and `hi`. Its switch stops it at two places.
+@derive(Copy)
+pub struct Tug { pub leader: u64, pub switch: u64, lo: Axis3, hi: Axis3, pub near: f32, pub far: f32, pub laden: bool = false }
+
+/// The true shapes of what a script moves, and the paths some of it follows: x, y, z and a turn.
+pub struct Shapes { facets: Vec<Facet> = [], track: Vec<[f32;4]> = [], pub tugs: Vec<Tug> = [] }
+
+/// Where on its path something is, straight between two samples.
+priv fn Shapes.along(s: Shapes, m: Mover, phase: f32) -> (Axis3,f32) {
+    let run = (m.travel.x+m.travel.y*phase)/m.damage
+    let last = m.travel.z.to_u64()-1
+    let i = std.num.min(std.f32.max(0.0,run).to_u64(),last-1)
+    let f = std.f32.clamp(run-i.to_f32(),0.0,1.0)
+    let k = m.flags.to_u64()+i
+    let (a,b) = (s.track[k],s.track[k+1])
+    (xyz(a[0]+(b[0]-a[0])*f,a[1]+(b[1]-a[1])*f,a[2]+(b[2]-a[2])*f),a[3]+(b[3]-a[3])*f)
+}
+
+pub fn Shapes.settle(s: Shapes, mut m: Mover) {
+    if m.kind != 19 { return }
+    let (was,leant) = s.along(m,m.previous)
+    let (at,lean) = s.along(m,m.state.phase)
+    m.was = was; m.leant = leant; m.at = at; m.lean = lean; m.hub = at
+}
+
+pub fn Shapes.advance(s: Shapes, mut m: Mover) { m.advance(); s.settle(mut m) }
+
+/// Of all that hangs together on a path, the first.
+pub fn Mover.leads(m: Mover, all: [Mover]) -> bool {
+    for q in all { if q.kind == 19 && q.health == m.health { return q.state.id == m.state.id } }
+    false
+}
+
+/// Where something on a path is.
+pub fn Mover.spot(m: Mover) -> (f32,f32,f32) { (m.at.x,m.at.y,m.at.z) }
+
+/// How far along its path something is, in units.
+pub fn Mover.run(m: Mover) -> f32 { m.travel.x+m.travel.y*m.state.phase }
+
+/// The units a change of phase comes to.
+pub fn Mover.travel_by(m: Mover, phase: f32) -> f32 { m.travel.y*phase }
+
+/// Whether somebody stands in the cab.
+pub fn Tug.holds(g: Tug, m: Mover, b: Body) -> bool {
+    let p = m.local(xyz(b.x,b.y,b.z),m.state.phase).along(m.pivot,-1.0)
+    p.x > g.lo.x-18.0 && p.x < g.hi.x+18.0 && p.y > g.lo.y-18.0 && p.y < g.hi.y+18.0 && p.z > g.lo.z-48.0 && p.z < g.hi.z
+}
+
+/// Where the renderer puts something on a path: its place and its turn, from the same table.
+pub fn track_spot(data: [u8], id: u64, phase: f32) -> ((f32,f32,f32),f32) {
+    let at = 8+96*id
+    let count = std.bytes.load_u32_le(data,4).to_u64()
+    let none = ((0.0f32,0.0f32,0.0f32),0.0f32)
+    let head = data.len()-count*96
+    let first: u64 = 0
+    while first < count && std.bytes.load_u32_le(data,head+96*first) != 21 { first += 1 }
+    let last = scalar3(data,at+48).to_u64()
+    let run = (scalar3(data,at+40)+scalar3(data,at+44)*phase)/scalar3(data,at+88)
+    if last < 2 || !(run >= 0.0) { return none }
+    let i = std.num.min(run.to_u64(),last-2)
+    let f = std.f32.clamp(run-i.to_f32(),0.0,1.0)
+    let k = std.bytes.load_u32_le(data,at+8).to_u64()+i
+    let (a,b) = (head+track_row(data,head,first,k),head+track_row(data,head,first,k+1))
+    if b+16 > data.len() { return none }
+    let mix: [f32;4] = [0.0;4]
+    for j in 0..4u64 { mix[j] = scalar3(data,a+4*j)*(1.0-f)+scalar3(data,b+4*j)*f }
+    ((mix[0],mix[1],mix[2]),mix[3])
+}
+
+// Sample k from the first path row on. A row for a tug's cab stands between two paths.
+priv fn track_row(data: [u8], head: u64, first: u64, k: u64) -> u64 {
+    let row = first+k/5
+    let skip: u64 = 0
+    if data.len() > head+96*row { for i in first..row+1 { if std.bytes.load_u32_le(data,head+96*i) == 22 { skip += 1 } } }
+    (row+skip)*96+16+16*(k%5)
+}
+
+fn mover_vec(data: [u8], n: u64) -> Axis3 {
+    xyz(scalar3(data,n),scalar3(data,n+4),scalar3(data,n+8))
+}
+
+pub fn Terrain.load_movers(mut t: Terrain, data: [u8]) fails { Bad } {
+    if data.len() < 8 || std.bytes.load_u32_le(data,0) != 0x31564d55 { fail Bad { why: "invalid movers header" } }
+    let count = std.bytes.load_u32_le(data,4).to_u64()
+    if count > 65535 || data.len() != 8+count*96 { fail Bad { why: "invalid movers size" } }
+    let list: Vec<Mover> = []
+    let shapes = Shapes {}
+    for i in 0..count {
+        let at = 8+i*96
+        let kind = std.bytes.load_u32_le(data,at)
+        let target = std.bytes.load_u32_le(data,at+12)
+        if kind == 0 || kind > 22 || (target != 0xffffffff && target.to_u64() >= count) { fail Bad { why: "invalid mover link" } }
+        for j in 0..20u64 {
+            // Some breakables use astronomical health to stay intact.
+            // Health is never a coordinate or converted to a tick count.
+            if j == 17 && std.bytes.load_u32_le(data,at+84)&0x7f800000 != 0x7f800000 { continue }
+            if !(std.f32.abs(scalar3(data,at+16+j*4)) <= 16777216.0) { fail Bad { why: "invalid mover field" } }
+        }
+        if kind >= 20 {
+            // Sides of a brush, samples of a path, and a tug's cab come after all that moves.
+            let rows = std.num.min(5,std.bytes.load_u32_le(data,at+4).to_u64())
+            if target.to_u64() >= list.len() { fail Bad { why: "invalid mover shape" } }
+            if kind == 22 { shapes.tugs.push(Tug { leader: target.to_u64(), switch: std.bytes.load_u32_le(data,at+8).to_u64(), lo: mover_vec(data,at+16), hi: mover_vec(data,at+28), near: scalar3(data,at+40), far: scalar3(data,at+44) }) }
+            for r in 0..rows {
+                let q = at+16+16*r
+                if kind == 21 { shapes.track.push([scalar3(data,q),scalar3(data,q+4),scalar3(data,q+8),scalar3(data,q+12)]) }
+                if kind == 20 {
+                    let i = target.to_u64()
+                    if list[i].end == 0 { list[i].first = shapes.facets.len() }
+                    shapes.facets.push(Facet { n: mover_vec(data,q), d: scalar3(data,q+12), brush: std.bytes.load_u32_le(data,at+8) })
+                    list[i].end = shapes.facets.len()
+                }
+            }
+            continue
+        }
+        let lo = mover_vec(data,at+16)
+        let hi = mover_vec(data,at+28)
+        let travel = mover_vec(data,at+40)
+        let turns = mover_vec(data,at+64)
+        let speed = std.f32.abs(scalar3(data,at+76))
+        let initial = scalar3(data,at+92)
+        if lo.x > hi.x || lo.y > hi.y || lo.z > hi.z || initial < 0.0 || initial > 1.0 { fail Bad { why: "invalid mover bounds" } }
+        let span = if kind == 19 { xyz(0.0,travel.y,0.0) } else if kind == 4 || kind == 5 || kind == 15 || (kind == 17 && travel.dot(travel) == 0.0) { turns } else { travel }
+        let step = std.f32.min(1.0,speed/(128.0*std.f32.max(0.001,std.f32.sqrt(span.dot(span)))))
+        let state = MoverState { id: i.to_u16(), phase: initial }
+        let size = hi.along(lo,-1.0)
+        let spin = turns.dot(turns) != 0.0
+        let hinge = mover_vec(data,at+52)
+        let hub = if spin { hinge } else { lo.along(size,0.5) }
+        let half = std.f32.sqrt(size.dot(size))*0.5
+        let mid = lo.along(size,0.5).along(hub,-1.0)
+        let reach = half+std.f32.sqrt(mid.dot(mid))+std.f32.sqrt(travel.dot(travel))+1.0
+        if kind == 12 || kind == 13 { reach = 16777216.0 }
+        if kind == 19 { reach -= std.f32.sqrt(travel.dot(travel)); if travel.z < 2.0 || !(scalar3(data,at+88) > 0.0) { fail Bad { why: "invalid path" } } }
+        list.push(Mover { shift: xyz(0.0,0.0,0.0), at: hinge, was: hinge, hub, reach, kind, model: std.bytes.load_u32_le(data,at+4), flags: std.bytes.load_u32_le(data,at+8),
+            target, lo, hi, travel, pivot: mover_vec(data,at+52), turns, speed, wait: scalar3(data,at+80),
+            health: scalar3(data,at+84), damage: scalar3(data,at+88), initial, state, step, previous: initial })
+    }
+    for m in mut list {
+        if m.kind != 19 { continue }
+        let far = (m.travel.x+std.f32.max(0.0,m.travel.y))/m.damage
+        if !(m.travel.x+std.f32.min(0.0,m.travel.y) >= -0.5) || !(far <= m.travel.z) || m.flags.to_u64()+m.travel.z.to_u64() > shapes.track.len() { fail Bad { why: "invalid path" } }
+        shapes.settle(mut m)
+    }
+    t.shapes = move shapes
+    for i in 0..list.len() {
+        let target = list[i].target.to_u64()
+        if target < list.len() { list[target].linked = true }
+    }
+    t.movers = move list
+    t.crumbling()
+}
+
+/// Tells the brushes of each thing that can be shot to pieces whose they are.
+/// Its pivot names the first of them, in the order of the collision file, how
+/// many, and what it is made of.
+priv fn Terrain.crumbling(mut t: Terrain) {
+    if !t.movers.view_of().any({ m => m.kind == 16 }) { return }
+    let leaf: Vec<u64> = Vec.filled(t.faces.len()+1,std.u64.MAX)
+    for i in 0..t.nodes.len() { if t.nodes[i].end != 0 { leaf[t.nodes[i].first] = i } }
+    let order: Vec<u64> = []
+    for i in leaf { if i != std.u64.MAX { order.push(i) } }
+    for k in 0..t.movers.len() {
+        let m = t.movers[k]
+        if m.kind != 16 { continue }
+        let first = std.f32.max(0.0,m.pivot.x).to_u64()
+        for n in first..std.num.min(order.len(),first+std.f32.max(0.0,m.pivot.y).to_u64()) { t.nodes[order[n]].owner = k.to_u32()+1 }
+    }
+}
+
+/// The first switch along a look, before whatever stops it.
+pub fn Terrain.switch_at(t: Terrain, a: GameShot) -> Option<u64> {
+    if !t.movers.view_of().any({ m => m.kind == 18 }) { return .None }
+    let wall = t.ray(a.x,a.y,a.z,a.vx,a.vy,a.vz)
+    for m in t.movers {
+        if m.kind != 18 { continue }
+        let (near,far) = (0.0f32,std.f32.min(1.0,wall+0.03125))
+        for (p,v,lo,hi) in [(a.x,a.vx,m.lo.x,m.hi.x),(a.y,a.vy,m.lo.y,m.hi.y),(a.z,a.vz,m.lo.z,m.hi.z)] {
+            if v == 0.0 { if p < lo || p > hi { far = -1.0 }; continue }
+            let (f,g) = ((lo-p)/v,(hi-p)/v)
+            near = std.f32.max(near,std.f32.min(f,g)); far = std.f32.min(far,std.f32.max(f,g))
+        }
+        if near <= far { return .Some(m.state.id.to_u64()) }
+    }
+    .None
+}
+
+/// Where something that crumbles is, and what of: wood, glass, metal, flesh, brick, rock.
+pub fn Mover.rubble(m: Mover) -> Option<(f32,f32,f32,u8)> {
+    if m.kind != 16 { return .None }
+    .Some(((m.lo.x+m.hi.x)*0.5,(m.lo.y+m.hi.y)*0.5,(m.lo.z+m.hi.z)*0.5,m.pivot.z.to_u8()))
+}
+
+/// G_AdjustedDamageVec: how far a blast is from the nearest of it.
+pub fn Mover.away(m: Mover, x: f32, y: f32, z: f32) -> f32 {
+    let d = xyz(std.f32.max(0.0,std.f32.max(m.lo.x-x,x-m.hi.x)),std.f32.max(0.0,std.f32.max(m.lo.y-y,y-m.hi.y)),std.f32.max(0.0,std.f32.max(m.lo.z-z,z-m.hi.z)))
+    std.f32.sqrt(d.dot(d))
+}
+
+pub fn Terrain.restore_movers(mut t: Terrain, states: [MoverState]) {
+    for m in mut t.movers { m.state = MoverState { id: m.state.id, phase: m.initial }; m.previous = m.initial; t.shapes.settle(mut m) }
+    for s in states {
+        let i = s.id.to_u64()
+        if i < t.movers.len() { t.movers[i].state = s; t.movers[i].previous = s.phase; t.shapes.settle(mut t.movers[i]) }
+    }
+    t.settle_crates()
+}
+
+/// The middle of a closed door, and what it hangs on.
+pub fn Mover.leaf(m: Mover) -> (f32,f32,f32,f32,f32) { ((m.lo.x+m.hi.x)*0.5,(m.lo.y+m.hi.y)*0.5,(m.lo.z+m.hi.z)*0.5,m.pivot.x,m.pivot.y) }
+pub fn Mover.swings(m: Mover) -> bool { m.kind == 9 || m.kind == 10 }
+/// Nothing to bump into: triggers, belts, a passing train, a crate's spare axes,
+/// and what crumbles, whose brushes stand in the map itself.
+fn Mover.hollow(m: Mover) -> bool { m.kind == 8 || m.kind == 11 || m.kind == 12 || m.kind == 14 || m.kind == 16 || m.kind == 18 }
+/// Gathers the three rows of each crate into one place.
+pub fn Terrain.settle_crates(mut t: Terrain) {
+    for i in 0..t.movers.len() {
+        if t.movers[i].kind != 13 { continue }
+        let k = t.movers[i].target.to_u64()
+        if k+1 >= t.movers.len() { continue }
+        t.movers[i].shift = xyz(t.movers[i].state.phase*4096.0,t.movers[k].state.phase*4096.0,t.movers[k+1].state.phase*4096.0)
+    }
+}
+/// Where a bobbing or swinging brush is on a tick, -1 to 1 either side of rest.
+pub fn Mover.swing(m: Mover, tick: u64) -> f32 {
+    let turn = tick.to_f64()*0.0078125*m.speed.to_f64()-m.wait.to_f64()
+    std.f64.sin((turn-std.f64.floor(turn))*6.283185307179586).to_f32()
+}
+
+/// Which way a mover leaves its rest: a door that starts open rests at one.
+pub fn Mover.way(m: Mover) -> f32 { if (m.kind == 1 || m.kind == 4) && m.initial == 1.0 { -1.0 } else { 1.0 } }
+
+pub fn Mover.advance(mut m: Mover) {
+    m.previous = m.state.phase
+    if m.kind == 15 {
+        // An ET door opens away from whoever does it: to 1 or to -1, and back to 0.
+        let next = m.state.phase+m.state.rate
+        if m.state.phase*next < 0.0 || next == 0.0 { next = 0.0; m.state.rate = 0.0 }
+        if std.f32.abs(next) >= 1.0 { m.state.rate = 0.0 }
+        m.state.phase = std.f32.clamp(next,-1.0,1.0)
+        return
+    }
+    if m.kind >= 11 && m.kind != 17 && m.kind != 19 {
+        // A crate slides on as last seen; the next snapshot corrects it.
+        m.state.phase = std.f32.clamp(m.state.phase+m.state.rate,-1.0,1.0)
+        return
+    }
+    // A sine, straight between two ticks. The server states it afresh in every snapshot.
+    if m.swings() { m.state.phase = std.f32.clamp(m.state.phase+m.state.rate,-1.0,1.0); return }
+    let next = m.state.phase+m.state.rate
+    if m.kind == 5 {
+        m.state.phase = if next >= 1.0 { next-1.0 } else if next < 0.0 { next+1.0 } else { next }
+    } else {
+        m.state.phase = std.f32.clamp(next,0.0,1.0)
+        if next <= 0.0 || next >= 1.0 { m.state.rate = 0.0 }
+    }
+}
+
+/// Turned as it is at a phase, or with `back` out of that again.
+fn Mover.rotate(m: Mover, v: Axis3, phase: f32, back: bool = false) -> Axis3 {
+    let length = std.f32.sqrt(m.turns.dot(m.turns))
+    let by = if m.kind == 19 { if phase == m.previous { m.leant } else { m.lean } } else { length*phase }
+    if length == 0.0 || by == 0.0 { return v }
+    let axis = m.turns.scale(1.0/length)
+    let angle = (if back { 0.0-by } else { by }).to_f64()*0.017453292519943295
+    let c = std.f64.cos(angle).to_f32()
+    v.scale(c).along(axis.cross(v),std.f64.sin(angle).to_f32()).along(axis,axis.dot(v)*(1.0-c))
+}
+
+fn Mover.local(m: Mover, p: Axis3, phase: f32) -> Axis3 {
+    if m.kind == 13 { return p.along(m.shift,-1.0) }
+    if m.kind == 19 { return m.rotate(p.along(if phase == m.previous { m.was } else { m.at },-1.0),phase,true).along(m.pivot,1.0) }
+    m.rotate(p.along(m.travel,-phase).along(m.pivot,-1.0),phase,true).along(m.pivot,1.0)
+}
+
+/// The other way about: from where it rests to where it is at a phase.
+fn Mover.world(m: Mover, p: Axis3, phase: f32) -> Axis3 {
+    let v = m.rotate(p.along(m.pivot,-1.0),phase)
+    if m.kind == 19 { return v.along(if phase == m.previous { m.was } else { m.at },1.0) }
+    v.along(m.pivot,1.0).along(m.travel,phase)
+}
+
+pub fn Mover.near(m: Mover, b: Body, margin: f32) -> bool {
+    if m.beyond(b.x,b.y,b.z,margin*1.75+128.0) { return false }
+    let p = m.local(xyz(b.x,b.y,b.z),m.state.phase)
+    p.x >= m.lo.x-margin && p.x <= m.hi.x+margin && p.y >= m.lo.y-margin && p.y <= m.hi.y+margin &&
+        p.z >= m.lo.z-72.0 && p.z <= m.hi.z+margin
+}
+
+/// A cheap no for most movers and most people.
+fn Mover.beyond(m: Mover, x: f32, y: f32, z: f32, margin: f32) -> bool {
+    let (dx,dy,dz) = (x-m.hub.x,y-m.hub.y,z-m.hub.z)
+    let far = m.reach+margin
+    dx*dx+dy*dy+dz*dz > far*far
+}
+
+/// A box never turns, but the cab about it does: on a bend its walls come at the
+/// corners. Out of them by the shortest way, and never further than a stride.
+fn Mover.clear(m: Mover, s: Shapes, mut b: Body) {
+    let tall = b.height(2)-0.0625
+    for r in 0..33u64 {
+        for k in 0..(if r == 0 { 1u64 } else { 16 }) {
+            let turn = k.to_f64()*0.39269908169872414
+            let (x,y) = (b.x+r.to_f32()*0.5*std.f64.cos(turn).to_f32(),b.y+r.to_f32()*0.5*std.f64.sin(turn).to_f32())
+            let hit = Contact3 { f: 1.0, n: xyz(0.0,0.0,0.0), inside: false }
+            m.clip(s,xyz(x,y,b.z+0.03125),xyz(0.0,0.0,0.0),18.0,tall,mut hit)
+            if !hit.inside { b.x = x; b.y = y; return }
+        }
+    }
+}
+
+fn Mover.ride(m: Mover, s: Shapes, mut b: Body) -> bool {
+        if m.kind == 8 || (m.kind >= 11 && m.kind != 19) || m.state.broken || m.previous == m.state.phase || m.beyond(b.x,b.y,b.z,32.0) { return false }
+        if m.kind == 19 {
+            // Anywhere on it, if it bears them.
+            let old = m
+            old.state.phase = m.previous; old.at = m.was; old.lean = m.leant
+            let hit = Contact3 { f: 1.0, n: xyz(0.0,0.0,0.0), inside: false }
+            old.clip(s,xyz(b.x,b.y,b.z+0.25),xyz(0.0,0.0,-0.75),18.0,48.0,mut hit)
+            if hit.inside || hit.f >= 1.0 || hit.n.z < 0.7 || b.vz > 0.0 { return false }
+            let to = m.world(m.local(xyz(b.x,b.y,b.z),m.previous),m.state.phase)
+            // Down onto it to the hair, or they would rise off it step by step.
+            b.x = to.x; b.y = to.y; b.z = to.z+0.25390625-0.75*hit.f
+            m.clear(s,mut b)
+            return true
+        }
+        let p = m.local(xyz(b.x,b.y,b.z),m.previous)
+        if p.x < m.lo.x-15.0 || p.x > m.hi.x+15.0 || p.y < m.lo.y-15.0 || p.y > m.hi.y+15.0 { return false }
+        if std.f32.abs(p.z-m.hi.z) > 0.5 || b.vz > 0.0 { return false }
+        // Rounding may leave a rider's feet a millionth of a unit inside the
+        // deck, which is standing on nothing. Keep them clear of it.
+        p.z = std.f32.max(p.z,m.hi.z+0.00390625)
+        let to = m.world(p,m.state.phase)
+        b.x = to.x; b.y = to.y; b.z = to.z
+        true
+}
+
+pub fn Terrain.carry(t: Terrain, mut b: Body, game: u8) {
+    for m in t.movers {
+        let to = b
+        if m.kind == 11 {
+            if b.ground && b.x > m.lo.x-15.0 && b.x < m.hi.x+15.0 && b.y > m.lo.y-15.0 && b.y < m.hi.y+15.0 && std.f32.abs(b.z-m.hi.z) < 1.0 {
+                to.x += m.travel.x*0.0078125; to.y += m.travel.y*0.0078125
+                if t.fits(to,game) { b = to }
+                return
+            }
+            continue
+        }
+        if !m.ride(t.shapes,mut to) { continue }
+        // A deck that slides under a beam leaves its rider behind.
+        if !m.swings() || t.fits(to,game) { b = to }
+        return
+    }
+}
+
+/// Room for someone to stand here, clear of the map and of every mover.
+pub fn Terrain.fits(t: Terrain, b: Body, game: u8) -> bool {
+    let radius: f32 = if game == 0 { 15.0 } else if game == 2 { 18.0 } else { 16.0 }
+    !t.sweep(xyz(b.x,b.y,b.z+0.03125),xyz(0.0,0.0,0.0),radius,b.height(game)-0.0625).inside
+}
+
+pub fn Terrain.preview_ride(t: Terrain, mut b: Body) {
+    for source in t.movers {
+        if source.state.rate == 0.0 { continue }
+        let m = source
+        t.shapes.advance(mut m)
+        if m.ride(t.shapes,mut b) { return }
+    }
+}
+
+fn Mover.clip(m: Mover, s: Shapes, p: Axis3, delta: Axis3, radius: f32, height: f32, mut hit: Contact3, what: u8 = STOPS_BODY) {
+    if m.hollow() || m.state.broken || (m.flags&0x80000000 != 0 && what&(STOPS_BODY|STOPS_LOW) == 0) { return }
+    if m.beyond(p.x,p.y,p.z,radius*1.5+height+std.f32.sqrt(delta.dot(delta))) { return }
+    // Reject distant static axes before constructing the rotated hull.
+    if m.turns.dot(m.turns) == 0.0 {
+        let start = if m.kind == 13 { p.along(m.shift,-1.0) } else { p.along(m.travel,-m.state.phase) }
+        let end = start.along(delta,hit.f)
+        if std.f32.min(start.x,end.x) > m.hi.x+radius || std.f32.max(start.x,end.x) < m.lo.x-radius ||
+           std.f32.min(start.y,end.y) > m.hi.y+radius || std.f32.max(start.y,end.y) < m.lo.y-radius ||
+           std.f32.min(start.z,end.z) > m.hi.z || std.f32.max(start.z,end.z) < m.lo.z-height { return }
+    }
+    let center = m.local(p.along(xyz(0.0,0.0,1.0),height*0.5),m.state.phase)
+    let velocity = m.rotate(delta,m.state.phase,true)
+    if m.end > m.first {
+        // Out along the sides of each brush, as `sweep` does with the map's own.
+        let (ex,ey,ez) = (m.rotate(xyz(1.0,0.0,0.0),m.state.phase),m.rotate(xyz(0.0,1.0,0.0),m.state.phase),m.rotate(xyz(0.0,0.0,1.0),m.state.phase))
+        let i = m.first
+        while i < m.end {
+            let brush = s.facets[i].brush
+            let (enter,leave): (f32,f32) = (-1.0,1.0)
+            let normal = xyz(0.0,0.0,0.0)
+            while i < m.end && s.facets[i].brush == brush {
+                let q = s.facets[i]
+                i += 1
+                if enter >= leave { continue }
+                let n = ex.scale(q.n.x).along(ey,q.n.y).along(ez,q.n.z)
+                let gap = center.dot(q.n)-q.d-radius*(std.f32.abs(n.x)+std.f32.abs(n.y))-height*0.5*std.f32.abs(n.z)
+                let rate = velocity.dot(q.n)
+                if gap >= 0.0 {
+                    if rate >= 0.0 || gap > -rate*hit.f { leave = -1.0; continue }
+                    let f = -gap/rate
+                    if f > enter { enter = f; normal = n }
+                } else if rate > 0.0 { leave = std.f32.min(leave,-gap/rate) }
+            }
+            if enter >= leave { continue }
+            if enter < 0.0 { hit.inside = true; continue }
+            if enter < hit.f { hit.brush_exit = leave; hit.f = enter; hit.n = normal; hit.leaf = std.u64.MAX }
+        }
+        return
+    }
+    let start: f32 = -1.0
+    let stop = hit.f
+    let normal = xyz(0.0,0.0,0.0)
+    for i in 0u8..3u8 {
+        let axis = m.rotate(xyz(if i == 0 { 1.0 } else { 0.0 },if i == 1 { 1.0 } else { 0.0 },if i == 2 { 1.0 } else { 0.0 }),m.state.phase)
+        let extent = radius*(std.f32.abs(axis.x)+std.f32.abs(axis.y))+height*0.5*std.f32.abs(axis.z)
+        let a = m.lo.axis(i)-extent-center.axis(i)
+        let z = m.hi.axis(i)+extent-center.axis(i)
+        let speed = velocity.axis(i)
+        if speed == 0.0 { if a >= 0.0 || z <= 0.0 { return }; continue }
+        let near = if speed > 0.0 { a/speed } else { z/speed }
+        let far = if speed > 0.0 { z/speed } else { a/speed }
+        if near > start { start = near; normal = axis.scale(if speed > 0.0 { -1.0 } else { 1.0 }) }
+        stop = std.f32.min(stop,far)
+        if start >= stop || stop <= 0.0 { return }
+    }
+    if start < 0.0 { hit.inside = true; return }
+    hit.brush_exit = if stop < hit.f { stop } else { 1.0 }
+    hit.f = start; hit.n = normal; hit.leaf = std.u64.MAX
+}
+
+pub fn Terrain.mover_hit(t: Terrain, shot: GameShot, fraction: f32) -> Option<u64> {
+    let hit = Contact3 { f: fraction+0.000001, n: xyz(0.0,0.0,0.0), inside: false }
+    let index: Option<u64> = .None
+    let struck = t.sweep(xyz(shot.x,shot.y,shot.z),xyz(shot.vx,shot.vy,shot.vz),0.0,0.0,STOPS_SHOT)
+    if struck.f <= hit.f && struck.leaf < t.nodes.len() && t.nodes[struck.leaf].owner != 0 && struck.f < 1.0 { return .Some((t.nodes[struck.leaf].owner-1).to_u64()) }
+    for m in t.movers {
+        let old = hit.f
+        m.clip(t.shapes,xyz(shot.x,shot.y,shot.z),xyz(shot.vx,shot.vy,shot.vz),0.0,0.0,mut hit,STOPS_SHOT)
+        if hit.f < old { index = .Some(m.state.id.to_u64()) }
+    }
+    index
+}
+
+/// Carries someone beside a mover as far as it moved this tick, if they fit there.
+pub fn Terrain.shove(t: Terrain, m: Mover, mut b: Body, game: u8) -> bool {
+    let p = m.local(xyz(b.x,b.y,b.z),m.previous)
+    let to = m.world(p,m.state.phase)
+    let moved = b
+    moved.x = to.x; moved.y = to.y; moved.z = to.z
+    if !t.fits(moved,game) { return false }
+    b = moved
+    true
+}
+
+/// Query the resulting hull, excluding the supporting platform itself.
+pub fn Terrain.blocked(t: Terrain, m: Mover, b: Body, game: u8) -> bool {
+    if m.beyond(b.x,b.y,b.z,128.0) { return false }
+    let radius: f32 = if game == 0 { 15.0 } else if game == 2 { 18.0 } else { 16.0 }
+    let rider = b
+    if m.ride(t.shapes,mut rider) {
+        let point = xyz(rider.x,rider.y,rider.z+0.03125)
+        return t.sweep(point,xyz(0.0,0.0,0.0),radius,b.height(game)-0.0625).inside
+    }
+    let hit = Contact3 { f: 1.0, n: xyz(0.0,0.0,0.0), inside: false }
+    m.clip(t.shapes,xyz(b.x,b.y,b.z),xyz(0.0,0.0,0.0),radius,b.height(game),mut hit)
+    if !hit.inside { return false }
+    // Existing overlap must not trap a mover in its starting pose.
+    let old = m
+    old.state.phase = m.previous; old.at = m.was; old.lean = m.leant
+    hit.inside = false
+    old.clip(t.shapes,xyz(b.x,b.y,b.z),xyz(0.0,0.0,0.0),radius,b.height(game),mut hit)
+    !hit.inside
+}

@@ -1,0 +1,390 @@
+namespace uplink
+// Resolve motion before painting any cells. A stationary pointer must not
+// reclaim focus from the keyboard or highlight a second entry.
+fn menu_hover(k: kit.Kit, mut c: Conn, first: u64, last: u64, cols: u64, origin: gfx.Box, dx: f32, dy: f32) {
+    if !c.menu_moved || dx <= 0.0 || dy <= 0.0 { return }
+    let x = k.m.input.x-origin.x
+    let y = k.m.input.y-origin.y
+    if x < 0.0 || y < 0.0 { return }
+    let col = (x/dx).to_u64()
+    let row = (y/dy).to_u64()
+    let i = first+row*cols+col
+    if col < cols && i < last && k.over(gfx.box(origin.x+col.to_f32()*dx,origin.y+row.to_f32()*dy,origin.w,origin.h)) { c.menu_cursor = i }
+}
+
+
+priv const TITLES: [str; 4] = ["Quake III Arena", "Counter-Strike 1.6", "Wolfenstein: Enemy Territory", "Team Fortress Classic"]
+priv const GAME_ICON: [str;4] = ["fun_q3","fun_cs","fun_et","fun_tfc"]
+priv const SHORT_TITLE: [str;4] = ["Quake III","CS 1.6","Wolf ET","TFC"]
+priv fn map_name(id: u16) -> str {
+    for m in GAME_MAPS { if m.0 == id { return m.1.clone() } }
+    ""
+}
+
+/// People in a map's lobby. Every menu counts and refuses by this one rule:
+/// 64 seats, and whoever already holds one may always go back in.
+const SEATS: u64 = 64
+fn lobby_count(c: Conn, map: u16) -> u64 {
+    let n = 0u64
+    for entry in c.playing { if entry.1 == map { n += 1 } }
+    n
+}
+fn lobby_full(c: Conn, map: u16) -> bool { map != c.arena && lobby_count(c,map) >= SEATS }
+
+/// The map someone is looking at in a menu is made ready before they choose it.
+fn consider(a: App, map: u16) needs { mac.Sys } {
+    if !a.prepared || map == wire.NO_MAP || a.conns[a.at].arena != wire.NO_MAP { return }
+    if a.map_device is .Some(device) { gamerender.warm(device,"${pack_root(a.dir)}/Games/$map") }
+}
+/// The channel list: the lobby last pointed at, else the fullest one with room,
+/// stands ready before it is clicked. With nobody playing nothing is kept.
+fn ready_lobby(mut a: App) needs { mac.Sys } {
+    let .Some(device) = a.map_device else { return }
+    let c = a.conns[a.at]
+    let want = wire.NO_MAP
+    let most = 0u64
+    for p in c.playing {
+        let n = lobby_count(c,p.1)
+        if p.1 == a.pointed && n < SEATS { want = p.1; break }
+        if n < SEATS && n > most { want = p.1; most = n }
+    }
+    if want == wire.NO_MAP { gamerender.cool(device); a.pointed = wire.NO_MAP } else { consider(a,want) }
+}
+/// Before anything is pointed at: where most people are, else the first map.
+fn likely_map(c: Conn, g: u64) -> u16 {
+    let (best,most) = (wire.NO_MAP,0u64)
+    for m in GAME_MAPS {
+        if (m.0/256).to_u64() != g { continue }
+        let n = lobby_count(c,m.0)
+        if best == wire.NO_MAP || (n > most && n < SEATS) { best = m.0; most = n }
+    }
+    best
+}
+
+/// Why this app cannot play on a server, before anything is downloaded for it.
+fn games_closed(ready: bool, pack: u64) -> str {
+    if !ready { return "No game files on this server" }
+    if pack != 0 && pack != wire.pack_id(PACK.2) { return "Other game version: update app and server" }
+    ""
+}
+/// Shows it where the games are chosen.
+fn refuse_games(mut a: App) -> bool {
+    let at = a.at
+    if a.conns[at].closed.is_empty() { return false }
+    a.conns[at].denied = a.conns[at].closed.clone()
+    a.conns[at].choosing = true
+    a.conns[at].game_list = true
+    a.conns[at].game_menu = 0
+    a.conns[at].join_after = wire.NO_MAP
+    true
+}
+
+fn enter_lobby(mut a: App, map: u16) needs { mac.Sys } {
+    let at = a.at
+    if !a.live() || map_name(map).is_empty() || refuse_games(mut a) { return }
+    // Recheck after installation too. The last seat can disappear during a download.
+    if lobby_full(a.conns[at],map) {
+        a.conns[at].denied = "${map_name(map)} is full"
+        if a.conns[at].arena == wire.NO_MAP && a.conns[at].game_menu == 0 {
+            a.conns[at].join_after = wire.NO_MAP
+            a.conns[at].game_list = true
+        }
+        return
+    }
+    let g = (map/256).to_u64()
+    a.conns[at].title_index = g
+    a.conns[at].game_list = false
+    a.conns[at].denied = ""
+    a.conns[at].join_after = wire.NO_MAP
+    if map == a.conns[at].arena { menu_back(mut a.conns[at]); return }
+    if !a.prepared { request_pack(mut a,g,map); return }
+    a.pointed = map
+    consider(a,map)
+    // A deferred tree join finishes before the server membership reply.
+    // Stay in the tree during that gap instead of flashing a title menu.
+    if a.conns[at].arena == wire.NO_MAP && a.conns[at].game_menu == 0 { a.conns[at].choosing = false }
+    let skin = a.skins[g]
+    if skin == 1 { a.up(.Play { map }) } else { a.up(.PlayAs { map, skin }) }
+}
+
+enum FunRow {
+    Root
+    Title { game: u64 }
+    Transfer
+    Problem
+    Lobby { map: u16, count: u64 }
+    Player { id: u16 }
+}
+
+// The voice tree and the lobby branch have one scroll position. Player rows
+// select the person's details. Only the map row may ask to join.
+fn fun_rows(c: Conn) -> Vec<FunRow> {
+    let rows: Vec<FunRow> = [.Root]
+    if c.choosing {
+        if c.game_list && !c.denied.is_empty() { rows.push(.Problem) }
+        if c.game_list { for game in 0..4u64 { rows.push(.Title { game }) } }
+        else { rows.push(.Transfer) }
+    }
+    let roster = c.playing.clone()
+    roster.sort_by { x, y =>
+        if x.1 < y.1 { .Less } else if x.1 > y.1 { .Greater }
+        else if x.0 < y.0 { .Less } else if x.0 > y.0 { .Greater } else { .Equal }
+    }
+    let i: u64 = 0
+    while i < roster.len() {
+        let map = roster[i].1
+        let start = i
+        while i < roster.len() && roster[i].1 == map { i += 1 }
+        if map_name(map).is_empty() { continue }
+        rows.push(.Lobby { map, count: i-start })
+        for j in start..i { rows.push(.Player { id: roster[j].0 }) }
+    }
+    rows
+}
+
+fn fun_row(mut k: kit.Kit, mut a: App, row: FunRow, r: gfx.Box) needs { mac.Sys } {
+    let at = a.at
+    let y = r.y+12.0
+    let end = r.right()-6.0
+    let x = r.x+46.0
+    let hot = k.over(r)
+    let online = a.live()
+    let dim: f32 = if online { 1.0 } else { 0.5 }
+    let face = gfx.box(r.x+2.0,r.y,r.w-4.0,23.0)
+    match row {
+        .Root => {
+            let open = a.conns[at].choosing
+            let plus = gfx.box(r.x+5.0,y-6.0,12.0,12.0)
+            k.row_face(face,false,hot && online)
+            k.c.panel(plus,kit.WHITE,gfx.ink(0xe4edf7),1.0,gfx.ink(0x879aaf),1.0)
+            k.c.fill(gfx.box(plus.x+3.0,y-0.5,6.0,1.0),kit.TEXT)
+            if !open { k.c.fill(gfx.box(plus.x+5.5,y-3.0,1.0,6.0),kit.TEXT) }
+            k.icon_in("new_room",gfx.box(r.x+20.0,y-10.0,20.0,20.0),dim)
+            let label_end = k.mid("Fun",x+1.0,y,kit.BOLD,kit.TEXT)
+            if open && !a.prepared && !a.on_disk {
+                let note = if a.conns[at].game_list { "All games · ${PACK.1/1000000} MB" } else { "${a.progress/1000000} / ${PACK.1/1000000} MB" }
+                let s = k.l.fit(note,kit.SMALL,end-label_end-8.0)
+                let _ = k.mid(s,end-k.l.width(s,kit.SMALL),y,kit.SMALL,SOFT)
+            }
+            k.tip(kit.id("Fun plus"),r,if open { "Close game selection" } else { "Choose a game" })
+            if online && k.click(kit.id("Fun root"),r) {
+                a.conns[at].choosing = !open
+                a.conns[at].game_list = true
+                a.conns[at].game_menu = 0
+                a.conns[at].denied = ""
+                a.conns[at].join_after = wire.NO_MAP
+                k.m.focus = if open { kit.id("tree") } else { kit.id("Fun opening") }
+                k.wake(k.now+1)
+            }
+        }
+        .Title { game } => {
+            let on = k.m.focus == kit.id("Fun titles") && a.conns[at].title_index == game
+            k.row_face(face,on,hot && k.m.focus != kit.id("Fun titles"))
+            k.icon_in(GAME_ICON[game],gfx.box(x,y-10.0,20.0,20.0),dim)
+            let s = k.l.fit(TITLES[game],kit.BASE,end-x-25.0)
+            let _ = k.mid(s,x+25.0,y,kit.BASE,kit.TEXT)
+            let note = if a.prepared || a.on_disk { TITLES[game].clone() } else { "${TITLES[game]} · Download all games (${PACK.1/1000000} MB)" }
+            k.tip(kit.id("title $game"),r,note)
+            if online && k.click(kit.id("title $game"),r) {
+                k.m.focus = kit.id("Fun transfer")
+                a.conns[at].denied = ""
+                request_pack(mut a,game,wire.NO_MAP)
+                k.wake(k.now+1)
+            }
+        }
+        .Problem => {
+            k.icon_in("warning",gfx.box(x,y-10.0,20.0,20.0),dim)
+            let error = a.conns[at].denied.clone()
+            let s = k.l.fit(error,kit.SMALL,end-x-24.0)
+            let _ = k.mid(s,x+24.0,y,kit.SMALL,gfx.ink(0x863600))
+            k.tip(kit.id("Fun error"),r,error)
+        }
+        .Transfer => {
+            let done = std.num.min(a.progress,PACK.1)
+            let failed = !a.pack_error.is_empty()
+            let pct = if done == PACK.1 { 100u64 } else { std.num.min(99u64,(done*100+PACK.1/2)/PACK.1) }
+            let game = a.conns[at].title_index
+            let state = if failed { "Retry ↵" } else if a.on_disk { "Opening" } else if done == PACK.1 { "Verifying" } else { "$pct%" }
+            let dest = SHORT_TITLE[game]
+            let label = "$dest · $state"
+            let close = gfx.box(end-20.0,y-10.0,20.0,20.0)
+            let bar = gfx.box(x,y-8.0,close.x-x-8.0,16.0)
+            if k.l.width(label,kit.SMALL) > bar.w-4.0 {
+                let compact: [str;4] = ["Q3","CS","ET","TFC"]
+                label = "${compact[game]} · $state"
+            }
+            k.c.panel(bar,kit.WHITE,gfx.ink(0xdde5ed),2.0,gfx.ink(0x879aaf),1.0)
+            let part = gfx.box(bar.x+1.0,bar.y+1.0,(bar.w-2.0)*done.to_f32()/PACK.1.to_f32(),bar.h-2.0)
+            if !failed && part.w > 0.0 { k.c.panel(part,gfx.ink(0xd8fbd1),gfx.ink(0x62cf65),1.0,gfx.NONE,0.0) }
+            let _ = k.mid(label,bar.x+(bar.w-k.l.width(label,kit.SMALL))*0.5,y,kit.SMALL,kit.TEXT)
+            k.icon_in("close",close.shrink(2.0),if k.over(close) { 1.0 } else { 0.6 })
+            k.tip(kit.id("Fun stop"),close,"Stop (Esc)")
+            k.tip(kit.id("Fun transfer"),bar,if failed { a.pack_error.clone() } else { "${TITLES[game]} · ${done/1000000} / ${PACK.1/1000000} MB" })
+            if failed && k.click(kit.id("Fun retry"),bar) {
+                let (game,map) = (a.conns[at].title_index,a.conns[at].join_after)
+                request_pack(mut a,game,map)
+                k.m.focus = kit.id("Fun transfer")
+                k.wake(k.now+1)
+            }
+            if k.click(kit.id("Fun stop"),close) { k.m.focus = kit.id("Fun titles"); menu_back(mut a.conns[at]); k.wake(k.now+1) }
+        }
+        .Lobby { map,count } => {
+            if a.trial_row is .Some((desired,_)) { if desired == map { a.trial_row = .Some((map,r)) } }
+            // Live maps are peer channels, independent of the shortcut disclosure.
+            let x = r.x+20.0
+            let label = "${SHORT_TITLE[(map/256).to_u64()]} · ${map_name(map)}"
+            if hot { a.pointed = map }
+            let badge = if hot && count < 64 { "Join" } else { "$count/64" }
+            let right = end-k.l.width(badge,kit.SMALL)
+            k.row_face(face,k.m.focus == kit.id("Fun transfer") && a.conns[at].join_after == map,hot && count < 64)
+            k.icon_in(GAME_ICON[(map/256).to_u64()],gfx.box(x,y-10.0,20.0,20.0),dim)
+            let s = k.l.fit(label,kit.BASE,right-x-32.0)
+            let _ = k.mid(s,x+25.0,y,kit.BASE,kit.TEXT)
+            let _ = k.mid(badge,right,y,kit.SMALL,if hot && count < 64 { gfx.ink(0x0645c8) } else { SOFT })
+            let key = kit.id("lobby $map")
+            k.tip(key,r,if count >= 64 { "$label is full" } else { "Join $label" })
+            if online && count < 64 && k.click(key,r) {
+                k.m.focus = kit.id("Fun reveal transfer")
+                enter_lobby(mut a,map)
+                k.wake(k.now+1)
+            }
+        }
+        .Player { id } => {
+            let c = a.conns[at]
+            let .Some(n) = c.at(id) else { return }
+            let selected = k.m.focus == kit.id("Fun person") && c.pick == (Pick.Client { id })
+            if !person_row(mut k,a,n,r,dim,selected,false,"game") && k.pressed(r) {
+                a.conns[at].pick = .Client { id }
+                k.m.focus = kit.id("Fun person")
+            }
+        }
+    }
+}
+
+// Screen IDs separate the keyboard selection of each page from the host's
+// menu event. The display link can open Scores or Pause directly.
+priv const SCORES: u8 = 1
+priv const ROSTER: u8 = 2
+priv const PAUSE: u8 = 3
+priv const ARMORY: u8 = 4
+priv const MAPS: u8 = 5
+
+fn menu_step(at: u64, count: u64, stride: u64, forward: bool) -> u64 {
+    if count == 0 { return 0 }
+    if forward { std.num.min(at+stride,count-1) } else if at >= stride { at-stride } else { 0 }
+}
+
+fn navigate(mut k: kit.Kit, mut c: Conn, count: u64, cols: u64, capacity: u64) -> u64 {
+    let at = std.num.min(c.menu_cursor,std.num.max(count,1u64)-1)
+    if k.take_key(kit.LEFT) { at = menu_step(at,count,1,false) }
+    if k.take_key(kit.RIGHT) { at = menu_step(at,count,1,true) }
+    if k.take_key(kit.UP) { at = menu_step(at,count,cols,false) }
+    if k.take_key(kit.DOWN) { at = menu_step(at,count,cols,true) }
+    if k.take_key(115) { at = 0 }
+    if k.take_key(119) && count > 0 { at = count-1 }
+    if k.take_key(116) { at = menu_step(at,count,capacity,false) }
+    if k.take_key(121) { at = menu_step(at,count,capacity,true) }
+    c.menu_wheel += k.m.input.wheel
+    if c.menu_wheel >= 32.0 || c.menu_wheel <= -32.0 {
+        at = menu_step(at,count,cols,c.menu_wheel > 0.0)
+        c.menu_wheel = 0.0
+    }
+    if c.game_menu == SCORES && at != c.menu_cursor { c.menu_follow = false }
+    c.menu_cursor = at
+    at
+}
+
+fn menu_back(mut c: Conn) {
+    c.menu_screen = 0
+    c.join_after = wire.NO_MAP
+    c.denied = ""
+    if c.arena != wire.NO_MAP {
+        c.choosing = false
+        c.game_menu = 0
+    } else if c.game_list { c.choosing = false }
+    else if c.game_menu != 0 { c.game_menu = 0 }
+    else { c.game_list = true }
+}
+
+fn menu_rank(c: Conn) -> u64 {
+    let list = c.snapshot.players
+    let .Some(i) = list.find_index({ p => p.id == c.you }) else { return 0 }
+    let me = list[i]
+    let rank: u64 = 0
+    for p in list {
+        // Quake III keeps more above the count of deaths.
+        let (a,b) = (p.deaths&65535,me.deaths&65535)
+        if p.kills > me.kills || (p.kills == me.kills && (a < b || (a == b && p.id < me.id))) { rank += 1 }
+    }
+    rank
+}
+
+fn game_screen(mut k: kit.Kit, mut a: App, b: gfx.Box) needs { mac.Sys } {
+    let at = a.at
+    let live = a.conns[at].arena != wire.NO_MAP
+    let g = if live { (a.conns[at].arena/256).to_u64() } else { a.conns[at].title_index }
+    let page = a.conns[at].game_menu
+    let screen = 16+g*16+page.to_u64()
+    let pointer = (k.m.input.x,k.m.input.y)
+    a.conns[at].menu_moved = (a.conns[at].menu_x,a.conns[at].menu_y) != pointer || k.m.input.press
+    a.conns[at].menu_x = pointer.0; a.conns[at].menu_y = pointer.1
+    if a.conns[at].menu_screen != screen {
+        a.conns[at].menu_follow = true
+        k.m.focus = 0
+        a.conns[at].menu_screen = screen
+        a.conns[at].menu_cursor = if page == ROSTER { std.num.max(1u64,a.skins[g].to_u64())-1 } else { 0 }
+        if g == 1 {
+            let skin = std.num.max(1u64,a.skins[1].to_u64())-1
+            if page == ROSTER { a.conns[at].menu_cursor = skin%2 }
+            if page == 6+skin%2 { a.conns[at].menu_cursor = skin/2 }
+            a.cs_art.hover = 0
+        }
+        if g == 2 { a.conns[at].menu_cursor = if page == ROSTER { a.conns[at].menu_cursor%5 } else { a.conns[at].menu_cursor } }
+        a.conns[at].menu_wheel = 0.0
+        consider(a,likely_map(a.conns[at],g))
+    }
+    if page == SCORES && a.conns[at].menu_follow {
+        let rank = menu_rank(a.conns[at])
+        a.conns[at].menu_cursor = rank
+    }
+    if live && k.m.focus == 0 && page != SCORES && k.take_key(kit.TAB) {
+        a.conns[at].game_menu = SCORES
+        k.wake(k.now+1)
+        return
+    }
+    if k.take_key(kit.ESCAPE) || k.m.input.right || (page == SCORES && k.take_key(kit.TAB)) {
+        menu_back(mut a.conns[at])
+        if !live && a.conns[at].game_list { k.m.focus = kit.id("Fun opening") }
+        k.wake(k.now+1)
+        return
+    }
+    defer { if !live && a.conns[at].game_list { k.m.focus = kit.id("Fun opening") } }
+    if g == 0 { menu_q3(mut k,mut a,b); return }
+    if g == 1 { menu_cs(mut k,mut a,b); return }
+    if g == 2 { menu_et(mut k,mut a,b); return }
+    if g == 3 { menu_tfc(mut k,mut a,b); return }
+}
+
+// Only used when a title reports incomplete menu resources. Never silently
+// substitute a different menu, or trap the user inside a live session.
+fn menu_fallback(mut k: kit.Kit, mut a: App, b: gfx.Box, g: u64) needs { mac.Sys } {
+    let at = a.at
+    if a.conns[at].arena == wire.NO_MAP {
+        // What the server said matters more.
+        if a.conns[at].denied.is_empty() { a.conns[at].denied = "Missing menu files for ${TITLES[g]}" }
+        a.conns[at].game_list = true
+        a.conns[at].game_menu = 0
+        a.conns[at].menu_screen = 0
+        k.wake(k.now+1)
+        return
+    }
+    let x = b.x+b.w*0.5
+    let y = b.y+b.h*0.5
+    k.c.fill(b,gfx.ink(0).fade(0.72))
+    let label = "Menu files unavailable. Escape resumes play."
+    let _ = k.mid(label,x-k.l.width(label,kit.BASE)*0.5,y-16.0,kit.BASE,kit.WHITE)
+    let leave = gfx.box(x-64.0,y,128.0,32.0)
+    let _ = k.mid("Leave match",x-k.l.width("Leave match",kit.BOLD)*0.5,y+16.0,kit.BOLD,kit.WHITE)
+    if k.over(leave) { k.cursor = .Hand }
+    if k.click(kit.id("missing menu leave"),leave) { a.up(.Play { map: wire.NO_MAP }) }
+}

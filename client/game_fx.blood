@@ -1,0 +1,375 @@
+namespace gamerender
+
+// Four float4s per instance. World-space ribbons and sprites share a batch
+// with the first-person effects. The server is the only source of events.
+@derive(Copy)
+struct Burst {
+    shot: wire.GameShot = wire.GameShot {}
+    kind: u8, color: u32, size: f32
+    born: u64, life: u64
+}
+
+struct History {
+    cs_world: Option<wire.Terrain> = .None
+    et: EtEffects = EtEffects {}
+    tfc: TfcFx = TfcFx {}
+    game: u8 = 0, local: u16 = 0, tick: u32 = 0, ready: bool = false
+    players: Vec<wire.GamePlayer> = [], shots: Vec<wire.GameShot> = []
+    used: Vec<bool> = [], events: Vec<Burst> = []
+    blinded: bool = false, opacity: f32 = 1.0
+    clouds: Vec<CsCloud> = [], marks: Vec<Burst> = [], oldest: u64 = 0, rain: bool = false, rained: u64 = 0, muzzles: Vec<CsMuzzle> = [], shadows: Vec<Burst> = [], level: u16 = 8, dropped: u64 = 0, pace: f32 = 0.0
+}
+
+pub struct Effects {
+    cs_art: Option<mac.Obj> = .None
+    pipeline: mac.Obj, depth: mac.Obj, solid: Option<mac.Obj> = .None, cutout: Option<mac.Obj> = .None, history: History
+    bytes: std.bytes.Bytes
+}
+
+pub fn effects(device: mac.Obj, dir: str) -> Effects needs { mac.Sys, Metal } fails { wire.Bad } {
+    let game = (std.num.parse_u64(mac.read_text(Metal.leaf(mac.text(dir)))) ?? 0)/256
+    let cs = game == 1
+    let fortress = game == 3
+    let art: Option<mac.Obj> = if cs { cs_fx_texture(device,dir) } else if fortress { tfc_fx_texture(device,dir) } else { .None }
+    let source = if fortress { TFC_FX_SHADER.clone() } else if art.is_some() { "#define CS_ART 1\n$FX_SHADER" } else { FX_SHADER.clone() }
+    let err = mac.Out { raw: 0 }
+    let .Some(lib) = game_library(device,source,mut err) else { fail wire.Bad { why: "combat effects shader compilation failed" } }
+    defer mac.Sys.release(lib)
+    let .Some(v) = mac.Sys.function(lib, mac.text(if fortress { "tfc_combat" } else if art.is_some() { "cs_combat" } else { "combat" })) else { fail wire.Bad { why: "missing combat vertex shader" } }
+    defer mac.Sys.release(v)
+    let .Some(f) = mac.Sys.function(lib, mac.text(if fortress { "tfc_radiance" } else if art.is_some() { "cs_radiance" } else { "radiance" })) else { fail wire.Bad { why: "missing combat fragment shader" } }
+    defer mac.Sys.release(f)
+    let d = mac.Sys.new(mac.Sys.c_pipeline())
+    defer mac.Sys.release(d)
+    mac.Sys.set_vertex(d,v)
+    mac.Sys.set_fragment(d,f)
+    let a = mac.Sys.slot(mac.Sys.attachments(d),0)
+    mac.Sys.set_format(a,80)
+    mac.Sys.set_blend(a,true)
+    mac.Sys.set_src_rgb(a,1); mac.Sys.set_dst_rgb(a,5)
+    mac.Sys.set_src_alpha(a,1); mac.Sys.set_dst_alpha(a,5)
+    Metal.depth_format(d,252)
+    let z = mac.Sys.new(Metal.depth_class())
+    defer mac.Sys.release(z)
+    Metal.compare(z,4)
+    Metal.write_depth(z,false)
+    let .Some(depth) = Metal.state(device,z) else { fail wire.Bad { why: "missing combat depth state" } }
+    Metal.write_depth(z,true)
+    let solid = Metal.state(device,z)
+    let .Some(pipeline) = mac.Sys.pipeline(device,d,mut err) else {
+        mac.Sys.release(depth)
+        fail wire.Bad { why: "cannot build combat pipeline" }
+    }
+    // Fortress draws its solid pictures without blending, through a shader of their own.
+    let cutout: Option<mac.Obj> = .None
+    if fortress { if mac.Sys.function(lib,mac.text("tfc_cutout")) is .Some(holes) {
+        mac.Sys.set_fragment(d,holes)
+        mac.Sys.set_blend(a,false)
+        cutout = mac.Sys.pipeline(device,d,mut err)
+        mac.Sys.release(holes)
+    } }
+    let et = EtEffects {}
+    if (std.num.parse_u64(mac.read_text(Metal.leaf(mac.text(dir)))) ?? 0)/256 == 2 { et.open(device,dir) }
+    let world: Option<wire.Terrain> = if et.ready() { et_fx_world(mut et,dir) } else if art.is_some() { cs_fx_world(dir) } else { .None }
+    Effects { pipeline, depth, solid, cutout, cs_art: art, history: History { et, rain: mac.read_text(Metal.leaf(mac.text(dir))) == "268", cs_world: move world }, bytes: std.bytes.Bytes.with_capacity(4096) }
+}
+
+pub fn close_effects(move fx: Effects) needs { mac.Sys } {
+    if fx.cs_art is .Some(t) { mac.Sys.release(t) }
+    fx.history.et.close()
+    mac.Sys.release(fx.pipeline)
+    mac.Sys.release(fx.depth)
+    if fx.solid is .Some(z) { mac.Sys.release(z) }
+    if fx.cutout is .Some(c) { mac.Sys.release(c) }
+}
+
+priv fn tint(g: u8, w: u8) -> u32 {
+    if g == 0 {
+        match w {
+            6 => 0x88baff, 7 => 0x32ffcd, 8 => 0x866bff, 9 => 0x87ff40,
+            _ => 0xff8828,
+        }
+    } else if g == 1 { if w == 27 { 0xfffcf2 } else { 0xffcd7a } }
+    else if g == 2 { 0xffa64b }
+    else if w == 16 || w == 20 || w == 23 { 0x52dfff }
+    else if w == 25 { 0x97cf53 }
+    else { 0xff7026 }
+}
+
+priv fn History.fire(mut h: History, p: wire.GamePlayer, now: u64) needs { Metal } {
+    let g = h.game
+    let w = p.weapon
+    if g == 3 { h.tfc_fire(p,now); return }
+    if g == 1 && h.cs_world.is_some() { h.cs_brass(p,now) }
+    if w <= 1 || (g == 1 && (w == 9 || w >= 27 || ((w == 2 || w == 4) && p.flags&4096 != 0))) ||
+        (g == 2 && (w == 9 || (w >= 17 && w <= 23))) ||
+        (g == 3 && (w == 15 || w >= 17)) { return }
+    if g == 2 && h.et.ready() {
+        if !wire.et_magazine(w) { return }
+        // The shooter's own case leaves the gun on the screen, so it waits for the camera.
+        if p.id == h.local && w != wire.ET_MOUNTED { h.et.eject = w; return }
+        let (ahead,above): (f32,f32) = if w == 2 || w == 14 { (24.0,36.0) } else if w == 6 { (12.0,24.0) } else if w == wire.ET_MOUNTED { (25.0,28.0) } else { (16.0,24.0) }
+        h.et.toss(w,p.x,p.y,p.z+24.0,p.yaw,p.pitch,(ahead,-4.0,above),now)
+        return
+    }
+    let body = wire.Body { x: p.x, y: p.y, z: p.z, duck: p.flags&2 != 0 }
+    let (cx,sy) = (Metal.cos(p.yaw*DEG),Metal.sin(p.yaw*DEG))
+    let (cp,sp) = (Metal.cos(p.pitch*DEG),Metal.sin(p.pitch*DEG))
+    if g == 2 { wire.et_restore(mut body,p.armor) }
+    let z = body.eye(g)
+    let a = wire.GameShot { weapon: w, id: p.id, x: p.x+cx*cp*24.0+sy*4.0, y: p.y+sy*cp*24.0-cx*4.0, z: z+sp*24.0-4.0 }
+    let color = if g == 0 && p.flags&8 != 0 { 0x507aff } else { tint(g,w) }
+    let first = p.id == h.local
+    if g == 1 && first {
+        let pos = cs_muzzle(w,w == 13 && p.ammo%2 == 0)
+        a.vx = pos.0; a.vy = pos.1
+    }
+    if g == 1 && !first {
+        for m in h.muzzles { if m.id == p.id { a.x = m.x; a.y = m.y; a.z = m.z; break } }
+    }
+    h.events.push(Burst { shot: a, color, kind: if first { 6 } else { 4 }, size: if first { 0.125 } else { 16.0 }, born: now, life: 64000000 })
+    if g == 0 && (w == 6 || w == 7) {
+        let rail = w == 7
+        let reach: f32 = if rail { 16384.0 } else { 768.0 }
+        a.vx = p.x+cx*cp*reach; a.vy = p.y+sy*cp*reach; a.vz = z+sp*reach
+        h.events.push(Burst { shot: a, color, kind: if rail { 2 } else { 3 }, size: if rail { 8.0 } else { 4.0 }, born: now, life: if rail { 512000000 } else { 64000000 } })
+    }
+}
+
+// An id is the shooter, not a missile serial. Match each sample at most
+// once, including a bounce within the distance travelled in one update.
+priv fn History.projectiles(mut h: History, frame: wire.GameFrame, now: u64) {
+    let dt = (frame.tick-h.tick).to_f32()/128.0
+    h.used.clear()
+    for _ in frame.shots { h.used.push(false) }
+    for a in h.shots {
+        let w = a.weapon
+        if (h.game == 1 && w >= 28) || (h.game == 2 && w == 28 && a.id == 0) || (h.game == 3 && (w == 17 || (w >= 28 && w != 34))) { continue }
+        let best = frame.shots.len()
+        let speed2 = a.vx*a.vx+a.vy*a.vy+a.vz*a.vz
+        let limit = 64.0+4.0*dt*dt*speed2+640000.0*dt*dt*dt*dt
+        for i in 0..frame.shots.len() {
+            let b = frame.shots[i]
+            if h.used[i] || b.id != a.id || b.weapon != w { continue }
+            let x = b.x-a.x-a.vx*dt
+            let y = b.y-a.y-a.vy*dt
+            let z = b.z-a.z-a.vz*dt
+            let d = x*x+y*y+z*z
+            if d < limit {
+                best = i; limit = d
+                if d < 0.0001 { break }
+            }
+        }
+        let color = tint(h.game,w)
+        let small = (h.game == 0 && w == 8) || (h.game == 3 && (w == 4 || w == 5 || w == 14 || w == 16))
+        if h.game == 3 {
+            if best == frame.shots.len() { h.tfc_burst(a,now) }
+            else {
+                h.used[best] = true
+                let b = frame.shots[best]
+                if a.x != b.x || a.y != b.y || a.z != b.z { h.tfc_trail(a,b,now) }
+            }
+            continue
+        }
+        if h.game == 1 {
+            if best == frame.shots.len() { h.cs_blast(a,now) } else { h.used[best] = true }
+            continue
+        }
+        if h.game == 3 {
+            if best == frame.shots.len() { h.tfc_burst(a,now) }
+            else {
+                h.used[best] = true
+                let b = frame.shots[best]
+                if a.x != b.x || a.y != b.y || a.z != b.z { h.tfc_trail(a,b,now) }
+            }
+            continue
+        }
+        if h.game == 2 {
+            if best == frame.shots.len() { if frame.shots.len() < 1024 { h.et.explode(a,h.cs_world,now) } }
+            else {
+                h.used[best] = true
+                h.et.drop(a,frame.shots[best],dt,h.cs_world,frame.tick)
+                if w == 5 { h.et.trail(a,frame.shots[best],now) }
+            }
+            continue
+        }
+        if h.game == 3 {
+            if best == frame.shots.len() { h.tfc_burst(a,now) }
+            else {
+                h.used[best] = true
+                let b = frame.shots[best]
+                if a.x != b.x || a.y != b.y || a.z != b.z { h.tfc_trail(a,b,now) }
+            }
+            continue
+        }
+        if best == frame.shots.len() {
+            if frame.shots.len() < 1024 {
+                h.events.push(Burst { shot: a, kind: 5, color, size: if small { 24.0 } else { 96.0 }, born: now, life: if small { 128000000 } else { 512000000 } })
+            }
+        } else {
+            h.used[best] = true
+            let b = frame.shots[best]
+            if a.x == b.x && a.y == b.y && a.z == b.z { continue }
+            let line = a
+            line.vx = b.x; line.vy = b.y; line.vz = b.z
+            h.events.push(Burst { shot: line, kind: 1, color, size: if small { 2.0 } else { 4.0 }, born: now, life: 128000000 })
+            if (h.game == 0 && w == 5) || (h.game == 2 && w == 5) || (h.game == 3 && (w == 6 || w == 13)) {
+                h.events.push(Burst { shot: a, kind: 0, color: 0x766963, size: 16.0, born: now, life: 512000000 })
+            }
+        }
+    }
+}
+
+fn History.sample(mut h: History, game: u8, local: u16, frame: wire.GameFrame, now: u64) needs { Metal } {
+    if h.game != game || h.local != local || frame.tick < h.tick || frame.tick-h.tick > 32 {
+        h.ready = false; h.events.clear(); h.tfc.puffs.clear(); h.marks.clear()
+    }
+    if h.ready && frame.tick == h.tick { return }
+    h.game = game; h.local = local
+    // The doors stand where the server has them, for whatever flies past.
+    if game == 2 { if std.mem.replace(mut h.cs_world,.None) is .Some(t) {
+        // Whatever has fallen apart since the last frame.
+        for m in frame.movers {
+            let k = m.id.to_u64()
+            if !h.ready || !m.broken || k >= t.movers.len() || t.movers[k].state.broken { continue }
+            if t.movers[k].rubble() is .Some((x,y,z,made)) {
+                // Away from whoever is shooting nearest.
+                let (way,near) = ((0.0f32,0.0f32,0.0f32),67108864.0f32)
+                for p in frame.players {
+                    let (dx,dy,dz) = (x-p.x,y-p.y,z-p.z-40.0)
+                    let d = dx*dx+dy*dy+dz*dz
+                    if p.health == 0 || p.flags&4 == 0 || d >= near || d < 1.0 { continue }
+                    near = d; let k = std.f32.sqrt(d); way = (dx/k,dy/k,dz/k)
+                }
+                h.et.crumble(x,y,z,made,way,now)
+            }
+        }
+        t.restore_movers(frame.movers); h.cs_world = .Some(move t)
+    } }
+    let blind = false
+    for p in frame.players {
+        if p.id == local {
+            blind = game != 2 && p.health > 0 && p.flags&64 != 0
+            if game == 1 && blind {
+                let level = ((p.flags>>3)&3) | ((p.owned&1).to_u16()<<2)
+                h.cs_fade(level,now)
+            }
+        }
+        if !h.ready { continue }
+        for old in h.players {
+            if old.id != p.id { continue }
+            if game == 1 && p.id != local && old.health > p.health && p.flags&32 == 0 {
+                h.cs_impact(p,now)
+            }
+            if game == 3 {
+                if p.id == local { h.tfc_counters(old,p,now) }
+                h.tfc_impact(old,p,now)
+            }
+            if game != 3 && p.id == local && old.health > 0 && (old.health > p.health || (game != 2 && old.armor > p.armor)) &&
+                (game != 0 || !wire.q3_decay(old,p)) {
+                let loss = old.health.to_f32()-p.health.to_f32()+if game == 2 { 0.0 } else { old.armor.to_f32()-p.armor.to_f32() }
+                h.events.push(Burst { kind: 7, color: 0xdc1809, size: std.f32.clamp(loss/64.0,0.25,1.0), born: now, life: 256000000 })
+            }
+            if p.health > 0 && (p.id == local || p.flags&32 == 0) && p.flags&4 != 0 &&
+                (old.flags&4 == 0 || old.weapon != p.weapon || old.ammo > p.ammo) {
+                h.fire(p,now)
+                if game == 2 && wire.et_magazine(p.weapon) { h.et_bullet(frame,p,now) }
+            }
+            break
+        }
+    }
+    if h.ready {
+        h.projectiles(frame,now)
+        if game == 3 { h.tfc_hazards(frame,now); h.tfc_guns(frame,now) }
+        if h.blinded && !blind && game != 1 { h.events.push(Burst { kind: 8, color: 0xffffff, size: h.opacity, born: now, life: 256000000 }) }
+    }
+    h.blinded = blind
+    h.players.clear(); h.shots.clear()
+    for p in frame.players { h.players.push(p) }
+    for a in frame.shots { if game != 2 || a.weapon < 29 { h.shots.push(a) } }
+    if game == 1 { h.cs_clouds(now); h.cs_holes(frame,now) }
+    h.ready = true; h.tick = frame.tick
+}
+
+pub fn observe(mut fx: Effects, game: u8, local: u16, frame: wire.GameFrame) needs { Metal } {
+    fx.history.sample(game,local,frame,std.perf.now_ns())
+}
+
+fn flush_fx(mut b: std.bytes.Bytes, e: mac.Obj) needs { mac.Sys } {
+    if b.len() == 0 { return }
+    mac.vertex_bytes(e,b,b.len(),0)
+    mac.Sys.draw(e,4,0,4,b.len()/64,0)
+    b.clear()
+}
+
+priv fn instance_fx(mut b: std.bytes.Bytes, e: mac.Obj, event: Burst, age: f32) needs { mac.Sys } {
+    let a = event.shot
+    let c = event.color
+    vector(mut b,a.x,a.y,a.z,event.size)
+    vector(mut b,a.vx,a.vy,a.vz,event.kind.to_f32())
+    vector(mut b,(c>>16&255).to_f32()/255.0,(c>>8&255).to_f32()/255.0,(c&255).to_f32()/255.0,event.size)
+    vector(mut b,age,a.weapon.to_f32(),(event.born%8).to_f32(),0.0)
+    if b.len() == 4096 { flush_fx(mut b,e) }
+}
+
+pub fn draw_effects(mut fx: Effects, e: mac.Obj, eye: Pose, aspect: f32) needs { mac.Sys, Metal } {
+    if fx.history.events.is_empty() && fx.history.shots.is_empty() && fx.history.marks.is_empty() && fx.history.shadows.is_empty() && !fx.history.rain && !fx.history.blinded &&
+        fx.history.tfc.puffs.is_empty() && fx.history.tfc.marks.is_empty() && fx.history.et.puffs.is_empty() && fx.history.et.cases.is_empty() && fx.history.et.eject == 0 && fx.history.et.sky.drops.is_none() && fx.history.et.lamps.is_empty() && !fx.history.et.ready() { return }
+    if fx.history.game == 3 && fx.cs_art.is_none() { return }
+    let now = std.perf.now_ns()
+    mac.Sys.use_pipeline(e,fx.pipeline)
+    if fx.cs_art is .Some(t) { mac.Sys.use_texture(e,.Some(t),0) }
+    Metal.use_depth(e,fx.depth)
+    camera(mut fx.bytes,e,eye,aspect)
+    fx.bytes.clear()
+    if fx.history.game == 3 { tfc_draw(mut fx,e,eye,now) }
+    if fx.history.game == 2 {
+        let et = std.mem.replace(mut fx.history.et,EtEffects {})
+        if et.eject != 0 {
+            let w = et.eject
+            et.eject = 0
+            if w.to_u64() < et.ports.len() && eye.projection < 1.25 { et.toss(w,eye.x,eye.y,eye.z,eye.yaw,eye.pitch,et.ports[w.to_u64()],now) }
+        }
+        et.ear = [eye.x,eye.y,eye.z]
+        et.settle(fx.history.cs_world,now)
+        et.haze(fx.history.shots,fx.history.cs_world,Metal.sky_time())
+        et.fumes(fx.history.shots,fx.history.players,now)
+        et.torch(fx.history.players,fx.history.local,eye,fx.history.cs_world)
+        et.hints(fx.history.cs_world,eye,fx.history.players,fx.history.shots,fx.history.local,now)
+        let shade = et.shade
+        draw_et_cases(mut et,mut fx.bytes,e,shade)
+        draw_et_effects(mut et,mut fx.bytes,e,now,eye,fx.history.cs_world)
+        draw_et_sky(mut et,mut fx.bytes,e,eye)
+        fx.history.et = move et
+        mac.Sys.use_pipeline(e,fx.pipeline)
+    }
+    for a in fx.history.shots {
+        if ((fx.history.game == 2 && !fx.history.et.ready()) || (fx.history.game == 1 && fx.cs_art.is_none())) && a.weapon == 28 && a.id == 0 {
+            instance_fx(mut fx.bytes,e,Burst { shot: a, kind: 9, size: 160.0, color: 0x999998, born: now, life: 1 },0.0)
+        }
+    }
+    if fx.history.game == 1 && fx.cs_art.is_some() {
+        fx.history.cs_rain(eye,now)
+        for mark in fx.history.marks { instance_fx(mut fx.bytes,e,mark,0.0) }
+        for shade in fx.history.shadows { instance_fx(mut fx.bytes,e,shade,0.0) }
+        for c in fx.history.clouds { cs_cloud(mut fx.bytes,e,c,now) }
+    }
+    let kept = 0u64
+    for i in 0..fx.history.events.len() {
+        let event = fx.history.events[i]
+        let elapsed = now-std.num.min(now,event.born)
+        if elapsed >= event.life { continue }
+        fx.history.events[kept] = event
+        kept += 1
+        if event.born > now { continue }
+        if event.kind < 7 { instance_fx(mut fx.bytes,e,event,elapsed.to_f32()/event.life.to_f32()) }
+    }
+    fx.history.events.truncate(kept)
+    for event in fx.history.events {
+        if event.kind >= 7 && event.born <= now { instance_fx(mut fx.bytes,e,event,(now-std.num.min(now,event.born)).to_f32()/event.life.to_f32()) }
+    }
+    if fx.history.blinded {
+        instance_fx(mut fx.bytes,e,Burst { kind: 8, size: if fx.history.game == 1 { fx.history.cs_white(now) } else { fx.history.opacity }, color: 0xffffff, born: now, life: 1 },0.0)
+    }
+    flush_fx(mut fx.bytes,e)
+}

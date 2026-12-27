@@ -1,0 +1,398 @@
+namespace wire
+
+// The original player skeleton, posed the way the original renderer does it:
+// four of the nine aim blends for the upper body, the gait for the legs, and
+// a fifth of a second between sequences. The client draws this pose and the
+// server traces shots through it. games/csrig.py describes the file.
+
+@derive(Copy) struct RigBone { parent: u64, lower: bool, value: [f32; 6], scale: [f32; 6], rest: RigJoint = RigJoint {}, solid: bool = false }
+@derive(Copy) struct RigBox { bone: u64, group: u32, low: [f32; 3], high: [f32; 3] }
+@derive(Copy) struct RigClip { at: u64, frames: u64, blends: u64, fps: f32, reach: f32 }
+@derive(Copy) struct RigTurn { x: f32 = 0.0, y: f32 = 0.0, z: f32 = 0.0, w: f32 = 1.0 }
+@derive(Copy) struct RigJoint { x: f32 = 0.0, y: f32 = 0.0, z: f32 = 0.0, turn: RigTurn = RigTurn {} }
+
+pub struct CsRig {
+    data: Vec<u8> = [], bones: Vec<RigBone> = [], boxes: Vec<RigBox> = [], clips: Vec<RigClip> = []
+    pub anchors: [u64; 4] = [0; 4]
+    // Sequences unpacked by warm: seven floats a joint, by blend, frame, bone.
+    ready: Vec<Vec<f32>> = []
+}
+
+priv const HOLDS: u64 = 21
+priv const DEATHS: u64 = 11
+
+/// One instant of one player. turn and lift are the engine's 0..255 blends.
+@derive(Copy) pub struct CsPose {
+    pub seq: u64 = 0, pub frame: f32 = 0.0
+    pub turn: f32 = 127.0, pub lift: f32 = 127.0
+    pub gait: u64 = 0, pub step: f32 = 0.0
+    pub from: u64 = 0, pub from_frame: f32 = 0.0, pub fade: f32 = 0.0
+    pub yaw: f32 = 0.0
+}
+
+priv fn rig_float(data: [u8], i: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(data,i)) }
+
+pub fn CsRig.new(move data: Vec<u8>) -> CsRig fails { Bad } {
+    if data.len() < 32 || std.bytes.load_u32_le(data,0) != 0x31525343 { fail Bad { why: "invalid player rig" } }
+    let bones = std.bytes.load_u32_le(data,4).to_u64()
+    let boxes = std.bytes.load_u32_le(data,8).to_u64()
+    let clips = std.bytes.load_u32_le(data,12).to_u64()
+    if bones == 0 || bones > 56 || boxes > 32 || clips != HOLDS+80 || 32+56*bones+32*boxes+24*clips > data.len() {
+        fail Bad { why: "invalid player rig size" }
+    }
+    let r = CsRig {}
+    for i in 0..4u64 {
+        r.anchors[i] = std.bytes.load_u32_le(data,16+4*i).to_u64()
+        if r.anchors[i] >= bones { fail Bad { why: "invalid player hand" } }
+    }
+    let at = 32u64
+    for i in 0..bones {
+        let parent = std.bytes.load_u32_le(data,at).to_u64()
+        if parent >= i && parent != 0xffffffff { fail Bad { why: "invalid player bone" } }
+        let b = RigBone { parent, lower: std.bytes.load_u32_le(data,at+4) != 0, value: [0.0; 6], scale: [0.0; 6] }
+        for j in 0..6u64 { b.value[j] = rig_float(data,at+8+4*j); b.scale[j] = rig_float(data,at+32+4*j) }
+        b.rest = RigJoint { x: b.value[0], y: b.value[1], z: b.value[2], turn: rig_turn(b.value[3],b.value[4],b.value[5]) }
+        r.bones.push(b)
+        at += 56
+    }
+    for _ in 0..boxes {
+        let b = RigBox { bone: std.bytes.load_u32_le(data,at).to_u64(), group: std.bytes.load_u32_le(data,at+4), low: [0.0; 3], high: [0.0; 3] }
+        for j in 0..3u64 { b.low[j] = rig_float(data,at+8+4*j); b.high[j] = rig_float(data,at+20+4*j) }
+        if b.bone >= bones { fail Bad { why: "invalid player hit box" } }
+        r.boxes.push(b)
+        at += 32
+        let k = b.bone
+        while k < bones && !r.bones[k].solid { r.bones[k].solid = true; k = r.bones[k].parent }
+    }
+    for _ in 0..clips {
+        let c = RigClip { at: std.bytes.load_u32_le(data,at).to_u64(), frames: std.bytes.load_u32_le(data,at+4).to_u64(),
+            blends: std.bytes.load_u32_le(data,at+8).to_u64(), fps: rig_float(data,at+16), reach: rig_float(data,at+20) }
+        if c.frames == 0 || !(c.fps > 0.0 && c.fps <= 256.0) || (c.blends != 1 && c.blends != 2 && c.blends != 9) ||
+            c.at+c.blends*bones*12 > data.len() { fail Bad { why: "invalid player sequence" } }
+        r.clips.push(c)
+        at += 24
+    }
+    r.data = move data
+    // Walk every channel once here, so posing never has to check a bound.
+    for c in r.clips {
+        for i in 0..c.blends*bones {
+            for j in 0..6u64 {
+                let row = c.at+i*12
+                let run = std.bytes.load_u16_le(r.data,row+2*j).to_u64()
+                if run == 0 { continue }
+                let p = row+run
+                let seen = 0u64
+                while seen < c.frames {
+                    if p+2 > r.data.len() { fail Bad { why: "invalid player channel" } }
+                    let (valid,total) = (r.data[p].to_u64(),r.data[p+1].to_u64())
+                    if valid == 0 || valid > total || p+2+2*valid > r.data.len() { fail Bad { why: "invalid player run" } }
+                    seen += total
+                    p += 2+2*valid
+                }
+            }
+        }
+    }
+    move r
+}
+
+priv fn CsRig.channel(r: CsRig, at: u64, frame: u64) -> f32 {
+    let p = at
+    let k = frame
+    while r.data[p+1].to_u64() <= k {
+        k -= r.data[p+1].to_u64()
+        p += 2+2*r.data[p].to_u64()
+    }
+    let last = r.data[p].to_u64()-1
+    let raw = std.bytes.load_u16_le(r.data,p+2+2*std.num.min(k,last)).to_u32()
+    if raw >= 32768 { raw.to_f32()-65536.0 } else { raw.to_f32() }
+}
+
+// Sine and cosine to six digits. A pose takes a thousand of these.
+priv fn rig_wave(a: f32) -> (f32,f32) {
+    let k = std.f32.round(a*0.31830988)
+    let x = (a-k*3.140625)-k*0.0009676536
+    let q = x*x
+    let s = x*(1.0+q*(-0.16666667+q*(0.008333329+q*(-0.00019840874+q*0.0000027525562))))
+    let c = 1.0+q*(-0.5+q*(0.04166666+q*(-0.0013888397+q*(0.000024760495-q*0.00000026051615))))
+    if k.to_i64()%2 != 0 { (-s,-c) } else { (s,c) }
+}
+
+priv fn rig_turn(x: f32, y: f32, z: f32) -> RigTurn {
+    let (sr,cr) = rig_wave(x*0.5)
+    let (sp,cp) = rig_wave(y*0.5)
+    let (sy,cy) = rig_wave(z*0.5)
+    RigTurn { x: sr*cp*cy-cr*sp*sy, y: cr*sp*cy+sr*cp*sy, z: cr*cp*sy-sr*sp*cy, w: cr*cp*cy+sr*sp*sy }
+}
+
+// Normalized interpolation. Neighbouring frames and blends are a few degrees
+// apart, where it is within a hundredth of a degree of the slerp.
+priv fn RigTurn.mix(a: RigTurn, b: RigTurn, t: f32) -> RigTurn {
+    let near = a.x*b.x+a.y*b.y+a.z*b.z+a.w*b.w >= 0.0
+    let u = if near { t } else { -t }
+    let k = 1.0-t
+    let q = RigTurn { x: k*a.x+u*b.x, y: k*a.y+u*b.y, z: k*a.z+u*b.z, w: k*a.w+u*b.w }
+    let s = 1.0/std.f32.sqrt(std.f32.max(0.000001,q.x*q.x+q.y*q.y+q.z*q.z+q.w*q.w))
+    RigTurn { x: q.x*s, y: q.y*s, z: q.z*s, w: q.w*s }
+}
+
+priv fn RigJoint.mix(a: RigJoint, b: RigJoint, t: f32) -> RigJoint {
+    if t <= 0.0 { return a }
+    if t >= 1.0 { return b }
+    RigJoint { x: a.x+t*(b.x-a.x), y: a.y+t*(b.y-a.y), z: a.z+t*(b.z-a.z), turn: a.turn.mix(b.turn,t) }
+}
+
+/// Unpack a sequence for good. Drawing does this once for each it shows; the
+/// server, which poses only what a shot might hit, never does.
+pub fn CsRig.warm(mut r: CsRig, seq: u64) {
+    while r.ready.len() < r.clips.len() { r.ready.push([]) }
+    if !r.ready[seq].is_empty() { return }
+    let c = r.clips[seq]
+    let out: Vec<f32> = Vec.with_capacity(c.blends*c.frames*r.bones.len()*7)
+    for blend in 0..c.blends {
+        for frame in 0..c.frames {
+            for bone in 0..r.bones.len() {
+                let j = r.joint(bone,seq,blend,frame.to_f32())
+                out.push(j.x); out.push(j.y); out.push(j.z)
+                out.push(j.turn.x); out.push(j.turn.y); out.push(j.turn.z); out.push(j.turn.w)
+            }
+        }
+    }
+    r.ready[seq] = move out
+}
+
+priv fn rig_ready(v: [f32], i: u64) -> RigJoint {
+    RigJoint { x: v[i], y: v[i+1], z: v[i+2], turn: RigTurn { x: v[i+3], y: v[i+4], z: v[i+5], w: v[i+6] } }
+}
+
+priv fn CsRig.joint(r: CsRig, bone: u64, seq: u64, blend: u64, frame: f32) -> RigJoint {
+    let clip = r.clips[seq]
+    if seq < r.ready.len() && !r.ready[seq].is_empty() {
+        let f = std.f32.clamp(frame,0.0,(clip.frames-1).to_f32())
+        let k = f.to_u64()
+        let t = f-k.to_f32()
+        let row = r.bones.len()*7
+        let at = (blend*clip.frames+k)*row+bone*7
+        let a = rig_ready(r.ready[seq],at)
+        return if t <= 0.0 { a } else { a.mix(rig_ready(r.ready[seq],at+row),t) }
+    }
+    let b = r.bones[bone]
+    let row = clip.at+(blend*r.bones.len()+bone)*12
+    let top = clip.frames-1
+    let f = std.f32.clamp(frame,0.0,top.to_f32())
+    let k = f.to_u64()
+    let t = f-k.to_f32()
+    let (p,q) = (b.value,b.value)
+    let (still,held) = (true,true)
+    for j in 0..6u64 {
+        let run = std.bytes.load_u16_le(r.data,row+2*j).to_u64()
+        if run == 0 { continue }
+        still = false
+        let now = r.channel(row+run,k)
+        p[j] += now*b.scale[j]
+        if t > 0.0 {
+            let then = r.channel(row+run,std.num.min(k+1,top))
+            q[j] += then*b.scale[j]
+            if then != now { held = false }
+        }
+    }
+    // Most fingers never move, and most aims hold one frame.
+    if still { return b.rest }
+    let first = RigJoint { x: p[0], y: p[1], z: p[2], turn: rig_turn(p[3],p[4],p[5]) }
+    if held { return first }
+    first.mix(RigJoint { x: q[0], y: q[1], z: q[2], turn: rig_turn(q[3],q[4],q[5]) },t)
+}
+
+// Blend rows are pitch, columns yaw. Corners with no weight are not sampled.
+priv fn CsRig.blended(r: CsRig, bone: u64, seq: u64, frame: f32, turn: f32, lift: f32) -> RigJoint {
+    let c = r.clips[seq]
+    // Fortress aims blend two pitches and leave the yaw to the hips.
+    if c.blends == 2 { return r.joint(bone,seq,0,frame).mix(r.joint(bone,seq,1,frame),lift/255.0) }
+    if c.blends != 9 { return r.joint(bone,seq,0,frame) }
+    let col: u64 = if turn <= 127.0 { 0 } else { 1 }
+    let row: u64 = if lift <= 127.0 { 0 } else { 1 }
+    let s = (if col == 0 { turn } else { turn-127.0 })*2.0/255.0
+    let t = (if row == 0 { lift } else { lift-127.0 })*2.0/255.0
+    let k = row*3+col
+    let top = r.joint(bone,seq,k,frame)
+    if s > 0.0 { top = top.mix(r.joint(bone,seq,k+1,frame),s) }
+    if t <= 0.0 { return top }
+    let low = r.joint(bone,seq,k+3,frame)
+    if s > 0.0 { low = low.mix(r.joint(bone,seq,k+4,frame),s) }
+    top.mix(low,t)
+}
+
+/// How many ticks a sequence takes to its last frame.
+pub fn CsRig.lasts(r: CsRig, seq: u64) -> u64 {
+    if seq >= r.clips.len() { return 0 }
+    ((r.clips[seq].frames-1).to_f32()*128.0/r.clips[seq].fps).to_u64()+1
+}
+
+pub fn cs_dead(seq: u64) -> bool { seq >= DEATHS && seq < HOLDS }
+
+/// Model space matrices, three rows of four per bone. Feet are at -36.
+/// A shot needs only the bones that carry hit boxes.
+pub fn CsRig.pose(r: CsRig, a: CsPose, solid: bool, mut out: Vec<f32>) {
+    out.clear()
+    // Swimming and dying move the whole body, not just what is above the hips.
+    let legs = !cs_dead(a.seq) && a.seq != 7 && a.seq != 8
+    for i in 0..r.bones.len() {
+        let b = r.bones[i]
+        if solid && !b.solid { for _ in 0..12u64 { out.push(0.0) }; continue }
+        let j = if legs && b.lower { r.joint(i,a.gait,0,a.step) } else {
+            let now = r.blended(i,a.seq,a.frame,a.turn,a.lift)
+            if a.fade > 0.0 { now.mix(r.blended(i,a.from,a.from_frame,a.turn,a.lift),a.fade) } else { now }
+        }
+        let q = j.turn
+        let m: [f32; 12] = [
+            1.0-2.0*(q.y*q.y+q.z*q.z), 2.0*(q.x*q.y-q.z*q.w), 2.0*(q.x*q.z+q.y*q.w), j.x,
+            2.0*(q.x*q.y+q.z*q.w), 1.0-2.0*(q.x*q.x+q.z*q.z), 2.0*(q.y*q.z-q.x*q.w), j.y,
+            2.0*(q.x*q.z-q.y*q.w), 2.0*(q.y*q.z+q.x*q.w), 1.0-2.0*(q.x*q.x+q.y*q.y), j.z,
+        ]
+        if b.parent == 0xffffffff {
+            for v in m { out.push(v) }
+            continue
+        }
+        let at = b.parent*12
+        for y in 0..3u64 {
+            let (p0,p1,p2,p3) = (out[at+4*y],out[at+4*y+1],out[at+4*y+2],out[at+4*y+3])
+            for x in 0..4u64 {
+                out.push(p0*m[x]+p1*m[4+x]+p2*m[8+x]+(if x == 3 { p3 } else { 0.0 }))
+            }
+        }
+    }
+}
+
+/// First hit volume along x + t*v in model space, as (t, hit group). Group 8
+/// is the shield, which deathmatch never deploys.
+pub fn CsRig.trace(r: CsRig, bones: [f32], x: [f32; 3], v: [f32; 3], limit: f32) -> (f32,u32) {
+    let best = limit
+    let group = 0u32
+    for b in r.boxes {
+        if b.group == 8 { continue }
+        let at = b.bone*12
+        let d: [f32; 3] = [x[0]-bones[at+3],x[1]-bones[at+7],x[2]-bones[at+11]]
+        let near = 0.0f32
+        let far = best
+        let ok = true
+        for k in 0..3u64 {
+            let (m0,m1,m2) = (bones[at+k],bones[at+4+k],bones[at+8+k])
+            let p = d[0]*m0+d[1]*m1+d[2]*m2
+            let w = v[0]*m0+v[1]*m1+v[2]*m2
+            if std.f32.abs(w) < 0.000001 {
+                if p < b.low[k] || p > b.high[k] { ok = false; break }
+                continue
+            }
+            let (e,f) = ((b.low[k]-p)/w,(b.high[k]-p)/w)
+            near = std.f32.max(near,std.f32.min(e,f))
+            far = std.f32.min(far,std.f32.max(e,f))
+            if near > far { ok = false; break }
+        }
+        if ok && near < best { best = near; group = b.group }
+    }
+    (best,group)
+}
+
+/// Position of a sequence in the rig: how each weapon is held.
+priv fn cs_hold(w: u8) -> u64 {
+    let k: u64 = match w {
+        1 => 8, 2 | 6 | 10 | 11 | 12 | 14 | 15 => 0, 16 | 17 | 20 | 23 => 1, 4 | 5 | 21 | 25 => 2,
+        3 | 19 => 3, 7 | 22 | 24 => 4, 8 => 5, 18 | 26 => 6, 13 => 7, _ => 9,
+    }
+    HOLDS+8*k
+}
+
+/// What a tick or a snapshot says about a player.
+@derive(Copy) pub struct CsSeen {
+    pub weapon: u8 = 1, pub ammo: u16 = 0, pub alive: bool = true
+    pub fired: bool = false, pub reload: bool = false, pub pain: bool = false, pub head: bool = false
+    pub ground: bool = true, pub duck: bool = false, pub wet: bool = false
+    pub vx: f32 = 0.0, pub vy: f32 = 0.0, pub yaw: f32 = 0.0, pub pitch: f32 = 0.0
+}
+
+@derive(Copy) pub struct CsActor {
+    last: CsSeen = CsSeen {}
+    seq: u64 = 0, time: f32 = 0.0, act: u8 = 0
+    from: u64 = 0, from_frame: f32 = 0.0
+    yaw: f32 = 0.0, gait: u64 = 0, step: f32 = 0.0, turn: f32 = 127.0
+    live: bool = false
+}
+
+priv fn degrees(a: f32) -> f32 { a-360.0*std.f32.round(a/360.0) }
+
+priv fn CsActor.play(mut a: CsActor, rig: CsRig, seq: u64, act: u8) {
+    if a.live { a.from = a.seq; a.from_frame = a.frame(rig) }
+    else { a.from = seq; a.from_frame = 0.0 }
+    a.seq = seq; a.act = act; a.time = 0.0
+}
+
+// Actions run once, aims loop.
+priv fn CsActor.frame(a: CsActor, rig: CsRig) -> f32 {
+    let c = rig.clips[a.seq]
+    let f = a.time*c.fps
+    let n = (c.frames-1).to_f32()
+    if a.act != 0 || n <= 0.0 { return std.f32.min(f,n) }
+    f-n*(f/n).to_u64().to_f32()
+}
+
+/// Advance by dt seconds and return the pose to draw or to shoot at.
+pub fn CsActor.advance(mut a: CsActor, rig: CsRig, p: CsSeen, dt: f32) -> CsPose {
+    let old = a.last
+    a.last = p
+    a.time += dt
+    if !p.alive {
+        if !cs_dead(a.seq) {
+            // The server chose the fall. Until it says, the plainest one.
+            a.play(rig,if cs_dead(p.ammo.to_u64()) { p.ammo.to_u64() } else { DEATHS+1 },4)
+        }
+        return a.now(rig,p)
+    }
+    if cs_dead(a.seq) || !a.live { a = CsActor { last: p, yaw: p.yaw, time: 0.0 } }
+    if p.wet && !p.ground {
+        let stroke: u64 = if p.vx*p.vx+p.vy*p.vy >= 25.0 { 7 } else { 8 }
+        if a.seq != stroke || !a.live { a.play(rig,stroke,0) }
+        a.live = true
+        a.yaw = p.yaw
+        a.turn = 127.0
+        return a.now(rig,p)
+    }
+    if a.seq == 7 || a.seq == 8 { a.act = 0; old.weapon = 0 }
+    let hold = cs_hold(p.weapon)+if p.duck { 4 } else { 0 }
+    let fresh = !a.live || old.weapon != p.weapon
+    let done = a.act == 0 || a.time*rig.clips[a.seq].fps >= (rig.clips[a.seq].frames-1).to_f32()
+    if p.fired && !fresh {
+        a.play(rig,hold+if p.weapon == 13 && p.ammo%2 != 0 { 3 } else { 1 },1)
+    } else if p.reload && !old.reload && !fresh { a.play(rig,hold+2,2) }
+    else if p.pain && !old.pain && done { a.play(rig,if p.head { 9 } else { 10 },3) }
+    else if fresh || done || (a.act == 2 && !p.reload) || (old.duck != p.duck && a.act != 3) {
+        if a.seq != hold { a.play(rig,hold,0) }
+    }
+    a.live = true
+    let speed2 = p.vx*p.vx+p.vy*p.vy
+    // The legs point where the player moves. Standing still, they catch up.
+    let moved = speed2 >= 25.0
+    if moved { a.yaw = (std.f64.atan2(p.vy.to_f64(),p.vx.to_f64())*57.29577951308232).to_f32() }
+    else { a.yaw += degrees(p.yaw-a.yaw)*(if dt < 0.25 { dt*4.0 } else { dt }) }
+    let twist = degrees(p.yaw-a.yaw)
+    let sense: f32 = 1.0
+    if twist > 120.0 { a.yaw -= 180.0; twist -= 180.0; sense = -1.0 }
+    else if twist < -120.0 { a.yaw += 180.0; twist += 180.0; sense = -1.0 }
+    if std.f32.abs(twist) > 180.0 { twist = degrees(twist) }
+    a.turn = 255.0-std.f32.clamp(twist/90.0*128.0+127.0,0.0,255.0)
+    let gait: u64 = if !p.ground { 5 } else if p.duck { if moved { 4 } else { 1 } }
+        else if speed2 > 18225.0 { 3 } else if moved { 2 } else { 0 }
+    if gait != a.gait { a.gait = gait; if gait == 5 { a.step = 0.0 } }
+    let c = rig.clips[gait]
+    let n = c.frames.to_f32()
+    a.step += if c.reach > 0.0 { sense*(if moved { std.f32.sqrt(speed2) } else { 0.0 })*dt/c.reach*n } else { c.fps*dt }
+    a.step -= n*std.f32.round(a.step/n-0.5)
+    a.now(rig,p)
+}
+
+priv fn CsActor.now(a: CsActor, rig: CsRig, p: CsSeen) -> CsPose {
+    let turn = a.turn
+    // The original's own correction for its walk cycle.
+    if a.gait == 2 { turn = std.f32.max(0.0,turn-26.0) }
+    CsPose { seq: a.seq, frame: a.frame(rig), turn, lift: 255.0*std.f32.clamp(45.0-p.pitch,0.0,90.0)/90.0,
+        gait: a.gait, step: a.step, from: a.from, from_frame: a.from_frame,
+        fade: if a.from == a.seq { 0.0 } else { std.f32.max(0.0,1.0-a.time*5.0) }, yaw: a.yaw }
+}

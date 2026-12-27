@@ -1,0 +1,103 @@
+namespace wire
+
+test "CS jump stamina recovers across the air and ground phases" {
+    let b = Body { x: 0.0, y: 0.0, z: 0.0 }
+    let original = b.cs_jump()
+    assert b.cs_fatigue == 168
+    let exhausted = b.cs_jump()
+    assert exhausted < original && exhausted > 192.0
+    let v = xyz(250.0,0.0,0.0)
+    assert b.cs_ground(v,1.0/128.0).x < v.x
+    let t = Terrain.new([])?
+    for _ in 0..256 { t.run_body(mut b,1,0.0,0.0,0.0,false,false,1.0/128.0,250.0) }
+    assert b.cs_fatigue == 0 && b.cs_jump() == original
+}
+
+test "CS ladder movement climbs, grips and jumps away without reattaching" {
+    let t = Terrain.new([])?
+    t.cs_zone(Body { x:16.0,y:-32.0,z:0.0 },Body { x:24.0,y:32.0,z:256.0 },false)?
+    let b = Body { x:0.0,y:0.0,z:0.0 }
+    for _ in 0..64 { t.cs_move(mut b,0.0,0.0,1,256.0) }
+    assert b.z == 100.0 && b.x == 0.0
+    t.cs_move(mut b,0.0,0.0,0,256.0)
+    assert b.z == 100.0 && b.vz == 0.0
+    for _ in 0..8 { t.cs_move(mut b,0.0,0.0,16,256.0) }
+    assert b.x < -8.0 && b.vz > 0.0
+}
+
+test "CS swimming uses the same server bounds and decoded prediction data" {
+    let t = Terrain.new([])?
+    let encoded = std.bytes.Bytes.new()
+    encoded.push_u32_le(1)
+    for value in [-256.0f32,-256.0,-256.0,256.0,256.0,256.0] { encoded.push_u32_le(value.to_bits()) }
+    t.cs_decode(encoded)?
+    let u = Terrain.new([])?
+    u.cs_zone(Body { x:-256.0,y:-256.0,z:-256.0 },Body { x:256.0,y:256.0,z:256.0 },true)?
+    let b = Body { x:0.0,y:0.0,z:0.0 }
+    let a = b
+    for keys in [0u16,1,16,32] {
+        for _ in 0..64 {
+            t.cs_move(mut b,0.0,32.0,keys,256.0)
+            u.cs_move(mut a,0.0,32.0,keys,256.0)
+            assert a.x == b.x && a.z == b.z && a.vz == b.vz
+        }
+        if keys == 16 || keys == 1 { assert b.vz > 0.0 } else { assert b.vz < 0.0 }
+    }
+}
+
+test "CS trace leaves one solid cell for the open and never crosses into another" {
+    let d = std.bytes.Bytes.new()
+    d.push_u32_le(6)
+    for v in [-1.0f32,0.0,0.0,-32.0, 1.0,0.0,0.0,40.0,
+               0.0,-1.0,0.0,64.0, 0.0,1.0,0.0,64.0,
+               0.0,0.0,-1.0,64.0, 0.0,0.0,1.0,64.0] { d.push_u32_le(v.to_bits()) }
+    let t = Terrain.new(d)?
+    // A wall eight thick: free outside, out at its far face from inside.
+    assert t.cs_leave(0.0,0.0,0.0,64.0,0.0,0.0) == 0.0
+    let out = t.cs_leave(36.0,0.0,0.0,64.0,0.0,0.0)
+    assert out > 0.06 && out < 0.07
+    assert t.cs_leave(36.0,0.0,0.0,2.0,0.0,0.0) < 0.0
+}
+
+test "CS clipped water plane and horizontal current" {
+    let data = std.bytes.Bytes.new()
+    data.push_u32_le(258)
+    for v in [-128.0f32,-128.0,-128.0,128.0,128.0,128.0,0.6,0.0,0.8,64.0] { data.push_u32_le(v.to_bits()) }
+    let t = Terrain.new([])?
+    t.cs_decode(data)?
+    let b = Body { x:0.0,y:0.0,z:0.0 }
+    assert t.cs_wet(b,64.0)
+    t.cs_move(mut b,0.0,0.0,0,250.0)
+    assert b.x > 1.0 && b.vx == 0.0
+    b.x = 64.0
+    assert !t.cs_wet(b,64.0)
+}
+
+test "CS full magazine vertical punch covers dual pistols" {
+    let p = GamePlayer { owned:cs_status(120,22.375,-1.25) }
+    assert cs_pitch(p) == 22.375 && cs_yaw(p) == -1.25 && cs_reserve(p) == 120
+}
+
+test "CS player rigs reject short, foreign and oversized files" {
+    assert (try CsRig.new([])).ok().is_none()
+    let data = Vec.filled(64,0u8)
+    assert (try CsRig.new(data.clone())).ok().is_none()
+    data[0] = 67; data[1] = 83; data[2] = 82; data[3] = 49
+    data[4] = 200
+    assert (try CsRig.new(move data)).ok().is_none()
+}
+
+test "CS swimming up and down has keys of its own that do nothing on land" {
+    let t = Terrain.new([])?
+    t.cs_zone(Body { x: -512.0, y: -512.0, z: -512.0 },Body { x: 512.0, y: 512.0, z: 512.0 },true)?
+    let b = Body { x: 0.0, y: 0.0, z: 0.0 }
+    for _ in 0..64 { t.cs_move(mut b,0.0,0.0,4096,250.0) }
+    assert b.z > 32.0
+    let top = b.z
+    for _ in 0..128 { t.cs_move(mut b,0.0,0.0,8192,250.0) }
+    assert b.z < top-32.0
+    let dry = Terrain.new([])?
+    let (c,d) = (Body { x: 0.0, y: 0.0, z: 0.0 },Body { x: 0.0, y: 0.0, z: 0.0 })
+    for _ in 0..8 { dry.cs_move(mut c,0.0,0.0,4096,250.0); dry.cs_move(mut d,0.0,0.0,0,250.0) }
+    assert c.z == d.z
+}

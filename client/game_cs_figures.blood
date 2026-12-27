@@ -1,0 +1,215 @@
+namespace gamerender
+
+// Counter-Strike players: skeletons posed on the CPU, one small matrix
+// palette per player, and the weapon drawn from the same hand.
+@derive(Copy) struct CsFigure { fallen: bool = false, dead: bool = false, id: u16, actor: wire.CsActor = wire.CsActor {}, ammo: u16 = 0, seen: bool = true, pose: Pose, head: bool = false }
+
+/// Where the flash attachment of each p_ model sits, relative to the hand.
+priv const MUZZLES: [(f32,f32,f32); 28] = [
+    (0.0, 0.0, 0.0), (16.4, 0.1, 1.1), (30.0, -1.9, -2.0), (35.6, -2.2, -3.7), (33.2, -2.1, -3.1), (11.7, 0.0, 1.7), (21.5, -1.5, -0.3),
+    (28.4, -2.2, -2.0), (0.0, 0.0, 0.0), (10.0, 0.0, 1.7), (10.2, 0.0, 2.1), (10.0, -0.2, 2.3), (11.2, 1.1, 2.6), (11.3, -0.0, 1.8),
+    (16.7, 0.2, 1.1), (17.0, 0.2, 0.7), (15.8, 0.2, 0.8), (29.5, 1.5, 7.5), (31.9, -2.0, -2.3), (26.1, -1.5, -0.7), (32.9, -2.4, -2.6),
+    (24.3, -1.2, 0.4), (23.9, -1.3, -0.2), (32.2, -1.7, -1.5), (34.0, -1.9, -2.5), (30.3, 1.8, 9.5), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0),
+]
+@derive(Copy) struct CsMuzzle { id: u16, x: f32, y: f32, z: f32 }
+
+struct CsFigures {
+    muzzles: Vec<CsMuzzle> = [], shadows: Vec<Burst> = []
+    // Bodies whose owners have come back, oldest first.
+    bodies: Vec<(CsFigure,f64)> = []
+    rigs: Vec<(u64,wire.CsRig)> = [], people: Vec<CsFigure> = [], bones: Vec<f32> = [], time: f64 = 0.0
+}
+
+fn CsFigures.load(mut f: CsFigures, id: u64, path: str) needs { mac.Sys, Metal } fails { wire.Bad } {
+    let .Some(file) = Metal.data(Metal.data_class(),mac.text("$path/rig.bin")) else { return }
+    let n = mac.Sys.length(file)
+    let bytes = Vec.filled(n,0u8)
+    if n > 0 { let _ = mac.Sys.copy_out(mut bytes,Metal.bytes(file),mac.size(n)) }
+    f.rigs.push((id,wire.CsRig.new(move bytes)?))
+}
+
+priv fn CsFigures.rig(f: CsFigures, id: u64) -> Option<u64> {
+    for i in 0..f.rigs.len() { if f.rigs[i].0 == id { return .Some(i) } }
+    if f.rigs.is_empty() { .None } else { .Some(0) }
+}
+
+// Fifty-six bones, then the hands and forearms a weapon can hang from.
+priv fn CsFigures.palette(mut f: CsFigures, e: mac.Obj, rig: u64, pose: wire.CsPose, mut scratch: std.bytes.Bytes) needs { mac.Sys } {
+    f.rigs[rig].1.warm(pose.seq)
+    f.rigs[rig].1.warm(pose.gait)
+    if pose.fade > 0.0 { f.rigs[rig].1.warm(pose.from) }
+    f.rigs[rig].1.pose(pose,false,mut f.bones)
+    while f.bones.len() < 672 { f.bones.push(0.0) }
+    for i in 0..4u64 {
+        let at = f.rigs[rig].1.anchors[i]*12
+        for j in 0..12u64 { let v = f.bones[at+j]; f.bones.push(v) }
+    }
+    scratch.clear()
+    for i in 0..180u64 { vector(mut scratch,f.bones[4*i],f.bones[4*i+1],f.bones[4*i+2],f.bones[4*i+3]) }
+    mac.vertex_bytes(e,scratch,2880,3)
+}
+
+priv fn figure(mut r: Renderer, e: mac.Obj, m: Model, p: Pose, yaw: f32) needs { mac.Sys, Metal } {
+    r.scratch.clear()
+    vector(mut r.scratch,p.x,p.y,p.z+(if p.flags&2 != 0 { 18.0 } else { 36.0 }),yaw*DEG)
+    vector(mut r.scratch,0.0,0.0,0.0,40.0)
+    mac.vertex_bytes(e,r.scratch,32,2)
+    draw_mesh(e,r.batches,m)
+}
+
+// Water past the hips, by the same volumes that move the player.
+priv fn figure_wet(fx: Option<Effects>, p: Pose) -> bool {
+    let .Some(e) = fx else { return false }
+    let .Some(t) = e.history.cs_world else { return false }
+    let duck = p.flags&2 != 0
+    t.cs_wet(wire.Body { x: p.x, y: p.y, z: p.z, duck },if duck { 18.0 } else { 36.0 })
+}
+
+priv fn figure_visible(eye: Pose, p: Pose) -> bool {
+    if std.f32.abs(eye.pitch) > 30.0 { return true }
+    let angle = eye.yaw.to_f64()*0.017453292519943295
+    let (c,s) = (std.f64.cos(angle).to_f32(),std.f64.sin(angle).to_f32())
+    let (dx,dy) = (p.x-eye.x,p.y-eye.y)
+    let depth = dx*c+dy*s
+    depth > -72.0 && std.f32.abs(dy*c-dx*s) < std.f32.max(0.0,depth)*2.0+96.0
+}
+
+/// StudioDrawShadow with cl_shadows 1: a dark disc on the floor within 150 units
+/// of the hips, 20 across the half and less the higher they are.
+fn cs_shadow(t: wire.Terrain, x: f32, y: f32, z: f32) -> Option<Burst> {
+    let .Some(hit) = t.cs_surface(wire.GameShot { x, y, z, vz: -150.0 }) else { return .None }
+    if hit.vz <= 0.7 { return .None }
+    let size = 20.0*(1.0-std.f32.clamp((z-hit.z)/150.0,0.0,1.0))
+    hit.z += 0.875
+    hit.weapon = 8
+    .Some(Burst { shot: hit, kind: 12, color: 0, size, born: 0, life: 1 })
+}
+
+/// Everyone but the local player, alive or fallen. Returns false without rigs.
+fn cs_figures(mut r: Renderer, e: mac.Obj, scene: game_host.Scene, now: f64) -> bool needs { mac.Sys, Metal } {
+    let fortress = scene.game == 3
+    if (scene.game != 1 && !fortress) || r.figures.rigs.is_empty() { return false }
+    let f = std.mem.replace(mut r.figures,CsFigures {})
+    let dt = std.f64.clamp(now-f.time,0.0,0.25).to_f32()
+    f.time = now
+    for a in mut f.people { a.seen = false }
+    f.muzzles.clear(); f.shadows.clear()
+    let fx = std.mem.replace(mut r.fx,.None)
+    for p in scene.snapshot.players {
+        if p.id == scene.player.id { continue }
+        let at = f.people.len()
+        for i in 0..f.people.len() { if f.people[i].id == p.id { at = i; break } }
+        // A spy who plays dead lies like any other body.
+        let alive = p.health != 0 && !(fortress && p.skin == 11)
+        // Nobody watched this one fall, so there is no body to show.
+        if at == f.people.len() {
+            if !alive { continue }
+            f.people.push(CsFigure { id: p.id, ammo: p.ammo, pose: Pose { x: p.x, y: p.y, z: p.z, yaw: p.yaw, pitch: p.pitch } })
+        }
+        let old = f.people[at].pose
+        let pose = Pose { x: p.x, y: p.y, z: p.z, yaw: p.yaw, pitch: p.pitch, flags: p.flags, role: if fortress && p.skin == 11 { p.role } else if p.skin != 0 { p.skin } else { p.role } }
+        if alive {
+            for q in scene.players { if q.kind == 0 && q.id == p.id { pose.x = q.x; pose.y = q.y; pose.z = q.z; pose.yaw = q.yaw; pose.pitch = q.pitch; break } }
+        } else {
+            // A thrown body turns its feet the way it flies and glides between
+            // the server's positions.
+            let k = std.f32.min(1.0,dt*20.0)
+            pose.x = old.x+(p.x-old.x)*k; pose.y = old.y+(p.y-old.y)*k; pose.z = old.z+(p.z-old.z)*k
+            pose.yaw = old.yaw; pose.pitch = old.pitch; pose.flags = old.flags
+            if !fortress && !f.people[at].fallen && p.vx*p.vx+p.vy*p.vy > 2500.0 {
+                pose.yaw = (std.f64.atan2((-p.vy).to_f64(),(-p.vx).to_f64())*57.29577951308232).to_f32()
+            }
+        }
+        // A spy who stops playing dead takes the body with them.
+        if alive && f.people[at].fallen && f.people[at].dead {
+            if f.bodies.len() >= 32 { let _ = f.bodies.try_remove(0) }
+            let left = f.people[at]
+            f.bodies.push((left,now))
+        }
+        f.people[at].fallen = !alive
+        f.people[at].dead = p.health == 0
+        let .Some(rig) = f.rig(pose.role.to_u64()) else { continue }
+        let seen = wire.CsSeen { weapon: if fortress { wire.tfc_hold(p.weapon) } else { p.weapon }, alive,
+            ammo: if fortress && !alive { if pose.flags&2 != 0 { 20 } else { (11+(pose.yaw.to_i64()%3+3)%3).to_u16() } } else { p.ammo },
+            fired: alive && (p.ammo < f.people[at].ammo || (p.flags&4 != 0 && old.flags&4 == 0)),
+            reload: p.flags&2048 != 0, pain: !fortress && p.flags&32768 != 0, head: !fortress && p.owned&wire.CS_HEAD != 0,
+            ground: p.flags&1 != 0, duck: pose.flags&2 != 0,
+            wet: !fortress && figure_wet(fx,pose), vx: p.vx, vy: p.vy, yaw: pose.yaw, pitch: pose.pitch }
+        let now_pose = f.people[at].actor.advance(f.rigs[rig].1,seen,dt)
+        f.people[at].pose = pose
+        f.people[at].ammo = p.ammo
+        f.people[at].seen = true
+        // Counter-Strike's shots start at the muzzles found below, so there only the wide test counts.
+        if p.flags&32 != 0 || !figure_visible(scene.eye,pose) || fortress && r.unseen(pose.x,pose.y,pose.z+36.0,96.0) { continue }
+        let .Some(body) = r.actors.lookup(pose.role.to_u64()) else { continue }
+        f.palette(e,rig,now_pose,mut r.scratch)
+        use_light(mut r.scratch,e,light_at(r.lights,pose.x,pose.y,pose.z+36.0))
+        let facing = if wire.cs_dead(now_pose.seq) { pose.yaw } else { now_pose.yaw }
+        figure(mut r,e,body,pose,facing)
+        if !fortress && f.bones.len() > 23 { if fx is .Some(e) { if e.history.cs_world is .Some(t) {
+            let (c,s) = (Metal.cos(facing*DEG),Metal.sin(facing*DEG))
+            // The second bone is the pelvis.
+            if cs_shadow(t,pose.x+c*f.bones[15]-s*f.bones[19],pose.y+s*f.bones[15]+c*f.bones[19],pose.z+f.bones[23]+if pose.flags&2 != 0 { 18.0 } else { 36.0 }) is .Some(mark) { f.shadows.push(mark) }
+        } } }
+        if alive && !fortress && p.weapon >= 1 && p.weapon <= 28 {
+            // The hand's matrix is the first of the four anchors.
+            let (x,y,z) = MUZZLES[p.weapon.to_u64()-1]
+            let m = 672
+            let (hx,hy,hz) = (f.bones[m]*x+f.bones[m+1]*y+f.bones[m+2]*z+f.bones[m+3],
+                f.bones[m+4]*x+f.bones[m+5]*y+f.bones[m+6]*z+f.bones[m+7],
+                f.bones[m+8]*x+f.bones[m+9]*y+f.bones[m+10]*z+f.bones[m+11])
+            let (c,s) = (Metal.cos(now_pose.yaw*DEG),Metal.sin(now_pose.yaw*DEG))
+            f.muzzles.push(CsMuzzle { id: p.id, x: pose.x+c*hx-s*hy, y: pose.y+s*hx+c*hy, z: pose.z+hz+if pose.flags&2 != 0 { 18.0 } else { 36.0 } })
+        }
+        if alive && r.actors.lookup(1024+p.weapon.to_u64()) is .Some(gun) { figure(mut r,e,gun,pose,now_pose.yaw) }
+    }
+    r.fx = move fx
+    f.people.retain { a => a.seen }
+    // cl_corpsestay. Fortress takes its dead away sooner.
+    let stay = if fortress { 32.0 } else { 600.0f64 }
+    f.bodies.retain { b => now-b.1 < stay }
+    for i in 0..f.bodies.len() {
+        let b = f.bodies[i].0
+        let .Some(rig) = f.rig(b.pose.role.to_u64()) else { continue }
+        let rest = b.actor.advance(f.rigs[rig].1,wire.CsSeen { alive: false, yaw: b.pose.yaw },dt)
+        f.bodies[i].0.actor = b.actor
+        if !figure_visible(scene.eye,b.pose) { continue }
+        let .Some(body) = r.actors.lookup(b.pose.role.to_u64()) else { continue }
+        f.palette(e,rig,rest,mut r.scratch)
+        use_light(mut r.scratch,e,light_at(r.lights,b.pose.x,b.pose.y,b.pose.z+36.0))
+        figure(mut r,e,body,b.pose,b.pose.yaw)
+    }
+    r.figures = move f
+    true
+}
+
+/// The character picker: the chosen skin, standing with its team's rifle.
+fn cs_preview(mut r: Renderer, e: mac.Obj, m: Model, role: u64, yaw: f32, seconds: f32) -> bool needs { mac.Sys, Metal } {
+    let f = std.mem.replace(mut r.figures,CsFigures {})
+    let .Some(rig) = f.rig(role) else { r.figures = move f; return false }
+    let gun: u8 = if role%2 == 0 { 4 } else { 3 }
+    let a = wire.CsActor {}
+    let seen = wire.CsSeen { weapon: gun, yaw }
+    let _ = a.advance(f.rigs[rig].1,seen,0.0)
+    let pose = a.advance(f.rigs[rig].1,seen,seconds)
+    pose.fade = 0.0
+    f.palette(e,rig,pose,mut r.scratch)
+    let at = Pose { x: 0.0, y: 0.0, z: -3.0, yaw, pitch: 0.0 }
+    figure(mut r,e,m,at,yaw)
+    if r.actors.lookup(1024+gun.to_u64()) is .Some(held) { figure(mut r,e,held,at,yaw) }
+    r.figures = move f
+    true
+}
+
+test "a player's shadow lies on the floor below and is less the higher they are" {
+    let t = wire.Terrain.new([])?
+    assert cs_shadow(t,0.0,0.0,36.0).is_none()
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(6)
+    for v in [-1.0f32,0.0,0.0,1024.0, 1.0,0.0,0.0,1024.0, 0.0,-1.0,0.0,1024.0, 0.0,1.0,0.0,1024.0, 0.0,0.0,-1.0,64.0, 0.0,0.0,1.0,0.0] { b.push_u32_le(v.to_bits()) }
+    let floor = wire.Terrain.new(b)?
+    let .Some(low) = cs_shadow(floor,0.0,0.0,30.0) else { assert false; return }
+    let .Some(high) = cs_shadow(floor,0.0,0.0,75.0) else { assert false; return }
+    assert std.f32.abs(low.size-16.0) < 0.1 && std.f32.abs(high.size-10.0) < 0.1 && std.f32.abs(low.shot.z-1.0) < 0.01
+    assert cs_shadow(floor,0.0,0.0,200.0).is_none()
+}

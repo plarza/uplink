@@ -1,0 +1,59 @@
+namespace uplinkd
+
+/// Player skins in wire skin order. Every arena reads the same eight files.
+fn Sim.cs_rigs(mut s: Sim, dir: str) needs { std.sys.Fs } fails { wire.Bad } {
+    for i in 1..9u64 {
+        let data = std.sys.Fs.read("$dir/cs-rig$i.bin") catch { _ => fail wire.Bad { why: "missing CS player rig $i" } }
+        s.rigs.push(wire.CsRig.new(move data)?)
+    }
+}
+
+/// Advance every player's animation once a tick, before the pose is recorded.
+fn Sim.cs_animate(mut s: Sim) {
+    if s.rigs.is_empty() { return }
+    let now = s.now
+    for f in mut s.people {
+        let seen = wire.CsSeen { weapon: f.p.weapon, ammo: f.rounds[f.p.weapon.to_u64()], alive: f.p.health != 0,
+            fired: f.fired == now && now != 0, reload: f.reload > now, pain: f.cs.pain > now,
+            ground: f.b.ground, duck: f.b.duck, wet: s.terrain.cs_wet(f.b,if f.b.duck { 18.0 } else { 36.0 }), vx: f.b.vx, vy: f.b.vy, yaw: f.cmd.yaw, pitch: f.cmd.pitch }
+        f.cs.pose = f.cs.actor.advance(s.rigs[cs_model(f.p.skin)],seen,1.0/128.0)
+    }
+}
+
+fn cs_model(skin: u8) -> u64 { if skin >= 1 && skin <= 8 { skin.to_u64()-1 } else { 0 } }
+
+/// The posed hit volumes of one player. A ducked player's origin is 18 above
+/// the feet instead of 36, as is the model's.
+fn Sim.cs_studio(s: Sim, a: wire.GameShot, pose: AimPose, skin: u8, limit: f32) -> (f32,u32) {
+    let b = pose.b
+    let angle = pose.cs.yaw.to_f64()*0.017453292519943295
+    let c = std.f64.cos(angle).to_f32()
+    let d = std.f64.sin(angle).to_f32()
+    let x = a.x-b.x
+    let y = a.y-b.y
+    let z = a.z-b.z-if b.duck { 18.0 } else { 36.0 }
+    let bones: Vec<f32> = []
+    s.rigs[cs_model(skin)].pose(pose.cs,true,mut bones)
+    s.rigs[cs_model(skin)].trace(bones,[c*x+d*y,c*y-d*x,z],[c*a.vx+d*a.vy,c*a.vy-d*a.vx,a.vz],limit)
+}
+
+/// Hit group of a line that met this player: 1 head, 2 chest, 3 stomach, 4
+/// and 5 arms, 6 and 7 legs. Without the original skeletons, by height.
+fn Sim.cs_part(s: Sim, shot: wire.GameShot, i: u64, view: u64, frac: f32) -> u32 {
+    let pose = s.people[i].pose_at(view)
+    if !s.rigs.is_empty() { return s.cs_studio(shot,pose,s.people[i].p.skin,1.0).1 }
+    let height = shot.z+frac*shot.vz-pose.b.z
+    let tall: f32 = if pose.b.duck { 22.0 } else { 56.0 }
+    if height > tall { 1 } else if height < tall*0.5 { 6 } else if height < tall*0.7 { 3 } else { 2 }
+}
+
+fn cs_group(part: u32) -> f32 {
+    match part { 1 => 4.0, 3 => 1.25, 6 | 7 => 0.75, _ => 1.0 }
+}
+
+fn Sim.cs_wound(mut s: Sim, i: u64, owner: u64, dealt: u16, part: u32, shot: wire.GameShot, weapon: u8) {
+    if dealt == 0 { return }
+    s.people[i].cs_hit(part == 1,dealt,shot,s.now)
+    s.people[i].cs.part = part
+    s.apply_damage(i,owner,dealt,weapon,part == 6 || part == 7)
+}

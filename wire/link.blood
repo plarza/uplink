@@ -28,6 +28,8 @@ pub const F_NACK: u8 = 18
 pub const F_REPORT: u8 = 19
 pub const F_DECODED: u8 = 20
 pub const F_REFRESH: u8 = 21
+pub const F_INPUT: u8 = 22
+pub const F_SNAPSHOT: u8 = 23
 
 priv struct Out { seq: u32, last: bool, sent: u64, tries: u32, acked: bool, data: std.bytes.Bytes }
 

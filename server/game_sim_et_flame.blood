@@ -1,0 +1,95 @@
+namespace uplinkd
+
+/// One tongue of fire on its way. Only the server knows it.
+@derive(Copy)
+struct EtFlame { a: wire.GameShot, size: f32 = 1.0, age: u64 = 0 }
+
+/// The original's server frames, twenty a second, counted in ours.
+fn et_frame(now: u64) -> u64 { now*5/32 }
+
+/// Weapon_FlamethrowerFire: a tongue every other round, and fire at the feet
+/// of whoever aims it there.
+fn Sim.et_spout(mut s: Sim, i: u64) {
+    let b = s.people[i].b
+    let c = s.people[i].cmd
+    let (yaw,pitch) = (c.yaw.to_f64()*0.017453292519943295,c.pitch.to_f64()*0.017453292519943295)
+    let (cy,sy) = (std.f64.cos(yaw).to_f32(),std.f64.sin(yaw).to_f32())
+    let (cp,sp) = (std.f64.cos(pitch).to_f32(),std.f64.sin(pitch).to_f32())
+    let eye = b.eye(2)
+    let f = s.terrain.ray(b.x,b.y,eye,77.0*cp*cy,77.0*cp*sy,77.0*sp)
+    if f < 1.0 && eye+77.0*sp*f < b.z+24.0 && 77.0*cp*f < 21.0 { let owner = s.people[i].score; s.et_sear(i,owner) }
+    s.people[i].et.spout = !s.people[i].et.spout
+    if !s.people[i].et.spout || s.flames.len() >= 1024 { return }
+    s.flames.push(EtFlame { a: wire.GameShot { id: s.people[i].p.id, weapon: 7,
+        x: b.x-8.0*cp*cy+10.0*sy+6.0*sp*cy, y: b.y-8.0*cp*sy-10.0*cy+6.0*sp*sy, z: eye-8.0*sp-6.0*cp,
+        vx: 1200.0*cp*cy, vy: 1200.0*cp*sy, vz: 1200.0*sp } })
+}
+
+/// G_BurnMeGood: five points a frame at most, and two seconds on fire.
+fn Sim.et_sear(mut s: Sim, i: u64, owner: u64) {
+    if s.now < s.people[i].et.shield { return }
+    s.people[i].burn = s.now+256; s.people[i].burner = owner
+    if s.people[i].et.seared == et_frame(s.now) { return }
+    s.people[i].et.seared = et_frame(s.now)
+    s.apply_damage(i,owner,5,7,false)
+}
+
+/// Those on fire lose five points every 400 ms.
+fn Sim.et_smoulder(mut s: Sim, i: u64) {
+    if s.now < s.people[i].et.scorch+51 { return }
+    s.people[i].et.scorch = s.now
+    if s.people[i].burn <= s.now { return }
+    if s.terrain.et_depth(s.people[i].b) >= 3 { s.people[i].burn = 0; return }
+    let burner = s.people[i].burner
+    s.apply_damage(i,burner,5,7,false)
+}
+
+priv fn Sim.et_lick(mut s: Sim, k: u64, i: u64, direct: bool) {
+    let (a,size) = (s.flames[k].a,s.flames[k].size)
+    let mine = s.people[i].p.id == a.id
+    if s.people[i].p.health == 0 || s.terrain.et_depth(s.people[i].b) >= 3 { return }
+    let b = s.people[i].b
+    let (x,y,z) = (b.x-a.x,b.y-a.y,b.eye(2)-a.z)
+    let far = std.f32.sqrt(x*x+y*y+z*z)
+    if (mine && far >= size*0.5) || (!direct && far >= size) || s.terrain.ray(a.x,a.y,a.z,x,y,z) < 1.0 { return }
+    for f in s.people { if f.p.id == a.id { let owner = f.score; s.et_sear(i,owner); return } }
+}
+
+/// G_RunFlamechunk, once a server frame.
+fn Sim.et_burn(mut s: Sim) {
+    if s.flames.is_empty() || et_frame(s.now) == et_frame(s.now-1) { return }
+    let kept = 0u64
+    for k in 0..s.flames.len() {
+        let c = s.flames[k]
+        c.age += 1
+        let speed = std.f32.sqrt(c.a.vx*c.a.vx+c.a.vy*c.a.vy+c.a.vz*c.a.vz)
+        if c.age > 1 && speed > 0.0 {
+            let slow = std.f32.max(60.0,speed-120.0)/speed
+            c.a.vx *= slow; c.a.vy *= slow; c.a.vz *= slow
+        }
+        let owner = std.u64.MAX
+        for f in s.people { if f.p.id == c.a.id { owner = f.score } }
+        let (frac,hit) = s.trace(c.a,owner,0.05)
+        c.a.x += c.a.vx*0.05*frac; c.a.y += c.a.vy*0.05*frac; c.a.z += c.a.vz*0.05*frac
+        if frac < 1.0 {
+            // It turns back off whatever it met and is mostly spent.
+            let n = if hit < s.people.len() { let b = s.people[hit].b; wire.xyz(c.a.x-b.x,c.a.y-b.y,0.0) }
+                else { s.terrain.et_face(c.a,0.05) }
+            let size = std.f32.sqrt(n.dot(n))
+            if size > 0.0 {
+                // A hair off the face, or it would meet it again.
+                c.a.x += 0.125*n.x/size; c.a.y += 0.125*n.y/size; c.a.z += 0.125*n.z/size
+                let d = (c.a.vx*n.x+c.a.vy*n.y+c.a.vz*n.z)/size
+                c.a.vx -= 2.0*d*n.x/size; c.a.vy -= 2.0*d*n.y/size; c.a.vz -= 2.0*d*n.z/size
+            }
+            c.a.vx *= 0.125; c.a.vy *= 0.125; c.a.vz *= 0.125
+        }
+        s.flames[k] = c
+        if hit < s.people.len() { s.et_lick(k,hit,true) }
+        // Whoever is near is touched every tenth of a second.
+        if c.age%2 == 1 { for i in 0..s.people.len() { if i != hit { s.et_lick(k,i,false) } } }
+        c.size = std.f32.min(100.0,c.size+10.0)
+        if c.age < 40 { s.flames[kept] = c; kept += 1 }
+    }
+    s.flames.truncate(kept)
+}

@@ -1,0 +1,31 @@
+namespace uplink
+
+/// The dead carry who killed them and with what, see Sim.snapshot.
+fn et_deaths(mut notices: Vec<gamerender.CsNotice>, c: Conn, old: wire.GameFrame) needs { mac.Sys } {
+    let tick = c.snapshot.tick
+    notices.retain { n => tick.wrapping_sub(n.tick) < 2048 }
+    for a in c.snapshot.shots {
+        if a.weapon != wire.ET_NOTICE || a.id != c.you { continue }
+        let code = 200+a.x.to_u8()
+        // A line that is still being said goes on; the radio says its own once.
+        if old.shots.view_of().any({ b => b.weapon == a.weapon && b.id == a.id && b.x == a.x }) && code >= 213 { continue }
+        notices.retain { n => n.weapon < 200 || n.weapon >= 213 || code >= 213 }
+        if notices.len() >= 32 { let _ = notices.try_remove(0) }
+        notices.push(gamerender.CsNotice { tick, victim: "", killer: "", weapon: code })
+    }
+    for a in c.snapshot.shots {
+        if a.weapon != wire.ET_VOICE || old.shots.view_of().any({ b => b.weapon == a.weapon && b.id == a.id && b.x == a.x }) { continue }
+        let axis = c.snapshot.players.view_of().any({ p => p.id == a.id && p.skin&15 > 5 })
+        if notices.len() >= 32 { let _ = notices.try_remove(0) }
+        notices.push(gamerender.CsNotice { tick, victim: game_name(c,a.id), killer: gamerender.et_saying(a.x.to_u8(),axis).1, weapon: 200 })
+    }
+    for p in c.snapshot.players {
+        if p.health != 0 { continue }
+        let .Some(i) = old.players.find_index({ q => q.id == p.id }) else { continue }
+        if old.players[i].health == 0 { continue }
+        let id = p.owned.to_u16()
+        if notices.len() >= 32 { let _ = notices.try_remove(0) }
+        notices.push(gamerender.CsNotice { tick, victim: game_name(c,p.id), killer: if id == 0 || id == p.id { "" } else { game_name(c,id) },
+            weapon: (p.owned>>32).to_u8(), mine: id == c.you && id != p.id })
+    }
+}

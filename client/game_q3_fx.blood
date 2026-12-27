@@ -1,0 +1,468 @@
+namespace gamerender
+
+// Local entities after cg_localents, cg_effects and cg_weapons. The server's
+// snapshots are the only source of events; nothing here changes the match.
+@derive(Copy, Eq) enum ArenaKind { Plum, Bubble, Model, Burst, Puff, Trail, Drip, Debris, Core, Splash, Arrive }
+@derive(Copy) struct ArenaLocal {
+    kind: ArenaKind, x: f32 = 0.0, y: f32 = 0.0, z: f32 = 0.0, vx: f32 = 0.0, vy: f32 = 0.0, vz: f32 = 0.0
+    start: f64 = 0.0, end: f64 = 0.0, radius: f32 = 0.0, shader: u64 = 0, model: u64 = 0, spin: f32 = 0.0
+    r: f32 = 1.0, g: f32 = 1.0, b: f32 = 1.0, a: f32 = 1.0, light: f32 = 0.0, lr: f32 = 1.0, lg: f32 = 0.75, lb: f32 = 0.0
+    bounce: f32 = 0.0, still: bool = false, blood: bool = false, dripped: f64 = 0.0
+}
+struct ArenaMark { shader: u64, start: f64, r: f32, g: f32, b: f32, fade: bool, points: Vec<[f32; 5]> }
+@derive(Copy) struct ArenaTrail { id: u16 = 0, weapon: u8 = 0, x: f32 = 0.0, y: f32 = 0.0, z: f32 = 0.0, next: f64 = 0.0, seen: bool = false }
+
+// World triangles by 128-unit column, for marks and to recognise open sky.
+struct ArenaWorld {
+    terrain: Option<wire.Terrain> = .None
+    tris: Vec<[f32; 9]> = [], start: Vec<u32> = [], refs: Vec<u32> = []
+    // Each triangle's low and high corner, to pass over the ones a mark cannot touch.
+    boxes: Vec<[f32; 6]> = []
+    x: f32 = 0.0, y: f32 = 0.0, w: u64 = 0, h: u64 = 0
+}
+priv const CELL: f32 = 128.0
+
+fn ArenaWorld.build(mut w: ArenaWorld, mesh: [u8], skip: [bool]) {
+    let (lx,ly,hx,hy) = (1.0e9f32,1.0e9f32,-1.0e9f32,-1.0e9f32)
+    for i in 0..mesh.len()/96 {
+        let at = i*96
+        let id = std.bytes.load_u32_le(mesh,at+28).to_u64()
+        if id < skip.len() && skip[id] { continue }
+        let t: [f32; 9] = [0.0; 9]
+        for k in 0..3u64 { for c in 0..3u64 { t[k*3+c] = brush_float(mesh,at+k*32+c*4) } }
+        let box: [f32; 6] = [0.0; 6]
+        for c in 0..3u64 {
+            box[c] = std.f32.min(t[c],std.f32.min(t[3+c],t[6+c]))
+            box[3+c] = std.f32.max(t[c],std.f32.max(t[3+c],t[6+c]))
+        }
+        lx = std.f32.min(lx,box[0]); hx = std.f32.max(hx,box[3])
+        ly = std.f32.min(ly,box[1]); hy = std.f32.max(hy,box[4])
+        w.tris.push(t); w.boxes.push(box)
+    }
+    if w.tris.is_empty() || hx-lx > 65536.0 || hy-ly > 65536.0 { w.tris.clear(); return }
+    w.x = lx; w.y = ly
+    w.w = ((hx-lx)/CELL).to_u64()+1; w.h = ((hy-ly)/CELL).to_u64()+1
+    w.start = Vec.filled(w.w*w.h+1,0u32)
+    for pass in 0..2u64 {
+        for i in 0..w.tris.len() {
+            let (a,b,c,d) = w.span(w.tris[i])
+            for y in b..d+1 { for x in a..c+1 {
+                let k = y*w.w+x
+                if pass == 0 { w.start[k+1] += 1 }
+                else { w.start[k] -= 1; w.refs[w.start[k].to_u64()] = i.to_u32() }
+            } }
+        }
+        if pass == 0 {
+            for k in 0..w.w*w.h { w.start[k+1] += w.start[k] }
+            w.refs = Vec.filled(w.start[w.w*w.h].to_u64(),0u32)
+            // Fill backwards from each cell's end.
+            for k in 0..w.w*w.h { w.start[k] = w.start[k+1] }
+        }
+    }
+}
+
+priv fn ArenaWorld.span(w: ArenaWorld, t: [f32; 9]) -> (u64,u64,u64,u64) {
+    let (lx,hx) = (std.f32.min(t[0],std.f32.min(t[3],t[6])),std.f32.max(t[0],std.f32.max(t[3],t[6])))
+    let (ly,hy) = (std.f32.min(t[1],std.f32.min(t[4],t[7])),std.f32.max(t[1],std.f32.max(t[4],t[7])))
+    (((lx-w.x)/CELL).to_u64(),((ly-w.y)/CELL).to_u64(),((hx-w.x)/CELL).to_u64(),((hy-w.y)/CELL).to_u64())
+}
+
+// R_MarkFragments: clip every facing triangle to the mark's square.
+fn ArenaWorld.project(w: ArenaWorld, p: [f32; 3], n: [f32; 3], radius: f32, spin: f32, near: f32, far: f32, facing: f32) -> Vec<[f32; 5]> needs { Metal } {
+    let out: Vec<[f32; 5]> = []
+    if w.tris.is_empty() { return out }
+    let up: [f32; 3] = if std.f32.abs(n[2]) > 0.9 { [1.0,0.0,0.0] } else { [0.0,0.0,1.0] }
+    let s = [up[1]*n[2]-up[2]*n[1],up[2]*n[0]-up[0]*n[2],up[0]*n[1]-up[1]*n[0]]
+    let l = std.f32.sqrt(s[0]*s[0]+s[1]*s[1]+s[2]*s[2])
+    for i in 0..3u64 { s[i] /= l }
+    let t = [n[1]*s[2]-n[2]*s[1],n[2]*s[0]-n[0]*s[2],n[0]*s[1]-n[1]*s[0]]
+    let (c,d) = (Metal.cos(spin*DEG),Metal.sin(spin*DEG))
+    let (u,v) = ([0.0f32; 3],[0.0f32; 3])
+    for i in 0..3u64 { u[i] = c*s[i]+d*t[i]; v[i] = c*t[i]-d*s[i] }
+    let reach = radius*1.5
+    if p[0]+reach < w.x || p[1]+reach < w.y { return out }
+    let x0 = (std.f32.max(0.0,p[0]-reach-w.x)/CELL).to_u64()
+    let y0 = (std.f32.max(0.0,p[1]-reach-w.y)/CELL).to_u64()
+    let x1 = std.num.min(w.w-1,((p[0]+reach-w.x)/CELL).to_u64())
+    let y1 = std.num.min(w.h-1,((p[1]+reach-w.y)/CELL).to_u64())
+    // The box about everything the six cuts leave.
+    let (low,high) = ([0.0f32; 3],[0.0f32; 3])
+    for i in 0..3u64 {
+        let side = radius*1.4143*std.f32.sqrt(std.f32.max(0.0,1.0-n[i]*n[i]))+std.f32.max(near,far)*std.f32.abs(n[i])+0.125
+        low[i] = p[i]-side; high[i] = p[i]+side
+    }
+    let used: Vec<u32> = []
+    for y in y0..y1+1 { for x in x0..x1+1 {
+        let k = y*w.w+x
+        for r in w.start[k].to_u64()..w.start[k+1].to_u64() {
+            let id = w.refs[r]
+            let box = w.boxes[id.to_u64()]
+            if box[0] > high[0] || box[3] < low[0] || box[1] > high[1] || box[4] < low[1] || box[2] > high[2] || box[5] < low[2] { continue }
+            let q = w.tris[id.to_u64()]
+            let (a,b) = ([q[3]-q[0],q[4]-q[1],q[5]-q[2]],[q[6]-q[0],q[7]-q[1],q[8]-q[2]])
+            let m = [b[1]*a[2]-b[2]*a[1],b[2]*a[0]-b[0]*a[2],b[0]*a[1]-b[1]*a[0]]
+            let len = std.f32.sqrt(m[0]*m[0]+m[1]*m[1]+m[2]*m[2])
+            if len < 0.001 { continue }
+            let face = (m[0]*n[0]+m[1]*n[1]+m[2]*n[2])/len
+            // The converters keep either winding, so accept both sides.
+            if std.f32.abs(face) < facing || used.contains(id) { continue }
+            used.push(id)
+            let poly: Vec<[f32; 5]> = []
+            for j in 0..3u64 {
+                let e = [q[j*3]-p[0],q[j*3+1]-p[1],q[j*3+2]-p[2]]
+                poly.push([q[j*3],q[j*3+1],q[j*3+2],0.5+0.5*(e[0]*u[0]+e[1]*u[1]+e[2]*u[2])/radius,0.5+0.5*(e[0]*v[0]+e[1]*v[1]+e[2]*v[2])/radius])
+            }
+            for edge in 0..6u64 {
+                let next: Vec<[f32; 5]> = []
+                for j in 0..poly.len() {
+                    let (a,b) = (poly[j],poly[(j+1)%poly.len()])
+                    let (da,db) = (arena_edge(a,edge,p,n,near,far),arena_edge(b,edge,p,n,near,far))
+                    if da >= 0.0 { next.push(a) }
+                    if (da >= 0.0) != (db >= 0.0) {
+                        let f = da/(da-db)
+                        let c = a
+                        for i in 0..5u64 { c[i] = a[i]+(b[i]-a[i])*f }
+                        next.push(c)
+                    }
+                }
+                poly = move next
+                if poly.len() < 3 { break }
+            }
+            if poly.len() < 3 { continue }
+            for j in 1..poly.len()-1 { out.push(poly[0]); out.push(poly[j]); out.push(poly[j+1]) }
+            if out.len() > 384 { return out }
+        }
+    } }
+    move out
+}
+
+fn arena_edge(a: [f32; 5], edge: u64, p: [f32; 3], n: [f32; 3], near: f32, far: f32) -> f32 {
+    match edge {
+        0 => a[3], 1 => 1.0-a[3], 2 => a[4], 3 => 1.0-a[4],
+        4 => near-((a[0]-p[0])*n[0]+(a[1]-p[1])*n[1]+(a[2]-p[2])*n[2]),
+        _ => far+((a[0]-p[0])*n[0]+(a[1]-p[1])*n[1]+(a[2]-p[2])*n[2]),
+    }
+}
+
+fn Arena.chance(mut q: Arena) -> f32 {
+    q.seed = (q.seed*1103515245+12345)&0x7fffffff
+    (q.seed>>8).to_f32()/8388608.0
+}
+fn Arena.swing(mut q: Arena) -> f32 { q.chance()*2.0-1.0 }
+
+// CG_PlayerShadow: a soft disc that fades with height, up to 128 units.
+fn Arena.shadow(mut q: Arena, x: f32, y: f32, z: f32, yaw: f32) needs { Metal } {
+    if q.unseen(bone(x,y,z-64.0),108.0) { return }
+    let hit = 1.0f32
+    let n: [f32; 3] = [0.0,0.0,1.0]
+    if q.world.terrain is .Some(t) { let (f,m) = t.q3_ray([x,y,z],[0.0,0.0,-128.0]); hit = f; n = m }
+    if hit >= 1.0 { return }
+    if q.unseen(bone(x,y,z-128.0*hit),48.0) { return }
+    let alpha = 1.0-hit
+    let points = q.world.project([x,y,z-128.0*hit],n,24.0,yaw,32.0,20.0,0.5)
+    q.decal(q.sprite(7),points,arena_tint(alpha,alpha,alpha,1.0),0.0)
+}
+
+fn Arena.decal(mut q: Arena, shader: u64, points: [[f32; 5]], tint: u32, start: f64) {
+    if points.is_empty() { return }
+    for p in points { q.point(p[0],p[1],p[2],p[3],p[4],tint,0.0) }
+    q.batch(shader,start,points.len())
+}
+
+fn Arena.mark(mut q: Arena, sprite: u64, p: [f32; 3], n: [f32; 3], radius: f32, r: f32, g: f32, b: f32, fade: bool) needs { Metal } {
+    let spin = q.chance()*360.0
+    let points = q.world.project(p,n,radius,spin,32.0,20.0,0.5)
+    if points.is_empty() { return }
+    if q.marks.len() >= 256 { let _ = q.marks.try_remove(0) }
+    q.marks.push(ArenaMark { shader: q.sprite(sprite), start: q.time, r, g, b, fade, points: move points })
+}
+
+fn Arena.solid_at(q: Arena, p: [f32; 3], n: [f32; 3]) -> bool needs { Metal } { !q.world.project(p,n,4.0,0.0,4.0,4.0,0.3).is_empty() }
+
+// CG_MissileHitWall. Dir points out of the surface.
+fn Arena.impact(mut q: Arena, weapon: u8, p: [f32; 3], n: [f32; 3], flesh: bool) needs { Metal } {
+    if !flesh && !q.solid_at(p,n) { return }
+    let (model,shader,mark,radius,life,light,sprite): (u64,u64,u64,f32,f64,f32,bool) = match weapon {
+        4 => (310,26,18,64.0,0.6,300.0,true),
+        5 => (310,25,18,64.0,1.0,300.0,true),
+        6 => (0,0,19,12.0,0.0,0.0,false),
+        7 => (311,22,20,24.0,0.6,0.0,false),
+        8 => (311,21,20,16.0,0.6,0.0,false),
+        9 => (310,27,18,32.0,0.6,0.0,true),
+        3 => (312,24,17,4.0,0.6,0.0,false),
+        _ => (312,24,17,8.0,0.6,0.0,false),
+    }
+    let rail = q3_rail_colour()
+    if model != 0 {
+        let start = q.time-(q.chance()*0.063).to_f64()
+        let l = ArenaLocal { kind: if sprite { ArenaKind.Burst } else { ArenaKind.Model }, x: p[0], y: p[1], z: p[2], vx: n[0], vy: n[1], vz: n[2],
+            start, end: start+life, model, shader: q.sprite(shader)+1, spin: q.chance()*360.0, light, lg: if weapon == 5 { 0.75 } else { 1.0 }, lb: if weapon == 5 { 0.0 } else { 0.0 } }
+        if sprite { l.x += n[0]*16.0; l.y += n[1]*16.0; l.z += n[2]*16.0 }
+        if weapon == 7 { l.r = rail[0]; l.g = rail[1]; l.b = rail[2] }
+        q.fx.push(l)
+    }
+    if flesh { return }
+    // The wall keeps the second colour, five by default.
+    if weapon == 7 { let c = q3_rail_mark(); q.mark(mark,p,n,radius,c[0],c[1],c[2],true) }
+    else { q.mark(mark,p,n,radius,1.0,1.0,1.0,mark == 20) }
+}
+
+// color1 "4" in a fresh retail config.
+fn q3_rail_colour() -> [f32; 3] { [1.0,0.0,0.0] }
+fn q3_rail_mark() -> [f32; 3] { [1.0,0.0,1.0] }
+
+fn Arena.bleed(mut q: Arena, p: [f32; 3]) {
+    let start = q.time
+    q.fx.push(ArenaLocal { kind: ArenaKind.Splash, x: p[0], y: p[1], z: p[2], start, end: start+0.5, radius: 24.0, spin: q.chance()*360.0, shader: q.sprite(28) })
+}
+
+fn Arena.puff(mut q: Arena, kind: ArenaKind, sprite: u64, p: [f32; 3], up: f32, radius: f32, alpha: f32, life: f64, start: f64) {
+    if q.fx.len() >= 1024 { return }
+    q.fx.push(ArenaLocal { kind, x: p[0], y: p[1], z: p[2], vz: up, start, end: start+life, radius, a: alpha, shader: q.sprite(sprite), spin: q.chance()*360.0 })
+}
+
+// CG_GibPlayer throws ten pieces, or only the head if the body is gone.
+fn Arena.gib(mut q: Arena, p: wire.GamePlayer) {
+    let first = if q.chance() < 0.5 { 338u64 } else { 339 }
+    // The original's random numbers repeat in their low bits, so all the pieces
+    // of one body land with the same sound: the first or the third, never the second.
+    let splat: f32 = if q.chance() < 0.5 { 0.0 } else { 2.0 }
+    for id in [first,330,331,332,333,334,335,336,337,337] {
+        let l = ArenaLocal { kind: ArenaKind.Debris, x: p.x, y: p.y, z: p.z+24.0, model: id, start: q.time, bounce: 0.6, blood: true, dripped: q.time, radius: splat }
+        l.end = q.time+5.0+(q.chance()*3.0).to_f64()
+        l.vx = q.swing()*250.0; l.vy = q.swing()*250.0; l.vz = 250.0+q.swing()*250.0
+        q.fx.push(l)
+    }
+}
+
+fn Arena.brass(mut q: Arena, p: wire.GamePlayer, w: u8) needs { Metal } {
+    if w != 2 && w != 3 { return }
+    let a = turned(p.x,p.y,p.z+if p.flags&2 != 0 { 36.0 } else { 50.0 },0.0,p.yaw,0.0)
+    for i in 0..(if w == 3 { 2u64 } else { 1 }) {
+        let side = if w == 3 { if i == 0 { 1.0f32 } else { -1.0 } } else { 1.0 }
+        let off = if w == 3 { [8.0f32,0.0,24.0] } else { [8.0f32,-4.0,24.0] }
+        let v = if w == 3 { [60.0+60.0*q.swing(),side*(80.0+20.0*q.swing()),100.0+50.0*q.swing()] }
+            else { [0.0f32,-50.0+40.0*q.swing(),100.0+50.0*q.swing()] }
+        let l = ArenaLocal { kind: ArenaKind.Debris, model: if w == 3 { 321 } else { 320 }, start: q.time, bounce: 0.4, spin: q.chance()*32.0 }
+        l.end = q.time+(if w == 3 { 5.0 } else { 2.5 })+(q.chance()*0.6).to_f64()
+        l.x = p.x+off[0]*a[3]+off[1]*a[6]; l.y = p.y+off[0]*a[4]+off[1]*a[7]; l.z = p.z+24.0+off[2]
+        l.vx = v[0]*a[3]+v[1]*a[6]; l.vy = v[0]*a[4]+v[1]*a[7]; l.vz = v[2]
+        if q.fx.len() < 1024 { q.fx.push(l) }
+    }
+}
+
+// Evaluate everything, dropping what has ended. Debris bounces off the world.
+fn Arena.locals(mut q: Arena) needs { Metal } {
+    let now = q.time
+    let kept = 0u64
+    let extra: Vec<[f32; 3]> = []
+    let stains: Vec<([f32; 3],[f32; 3])> = []
+    for i in 0..q.fx.len() {
+        let l = q.fx[i]
+        if now >= l.end { continue }
+        let left = ((l.end-now)/(l.end-l.start)).to_f32()
+        let age = (now-l.start).to_f32()
+        match l.kind {
+            ArenaKind.Model => {
+                if q.models.lookup(l.model) is .Some(m) {
+                    let at = turned(l.x,l.y,l.z,0.0,0.0,0.0)
+                    let n = [l.vx,l.vy,l.vz]
+                    let up: [f32; 3] = if std.f32.abs(n[2]) > 0.9 { [1.0,0.0,0.0] } else { [0.0,0.0,1.0] }
+                    let s = [up[1]*n[2]-up[2]*n[1],up[2]*n[0]-up[0]*n[2],up[0]*n[1]-up[1]*n[0]]
+                    let k = std.f32.sqrt(s[0]*s[0]+s[1]*s[1]+s[2]*s[2])
+                    let (c,d) = (Metal.cos(l.spin*DEG),Metal.sin(l.spin*DEG))
+                    for j in 0..3u64 { s[j] /= k }
+                    let t = [n[1]*s[2]-n[2]*s[1],n[2]*s[0]-n[0]*s[2],n[0]*s[1]-n[1]*s[0]]
+                    for j in 0..3u64 { at[3+j] = n[j]; at[6+j] = c*s[j]+d*t[j]; at[9+j] = c*t[j]-d*s[j] }
+                    q.push(ArenaEnt { model: m, at, shader: l.shader, start: l.start, tint: [l.r,l.g,l.b,l.a] })
+                }
+            }
+            ArenaKind.Burst => { q.billboard(l.shader-1,l.x,l.y,l.z,42.0*(1.0-left)+30.0,l.spin,0xffffffff,l.start) }
+            ArenaKind.Plum => {
+                // CG_AddScorePlum: up a hundred units in four seconds, swaying.
+                let z = l.z+110.0-100.0*left
+                let (dx,dy,dz) = (q.eye.x-l.x,q.eye.y-l.y,q.eye.z-z)
+                let flat = std.f32.max(0.001,std.f32.sqrt(dx*dx+dy*dy))
+                let off = -6.0+20.0*Metal.sin(left*6.2831853)
+                if flat*flat+dz*dz >= 400.0 {
+                    q.billboard(l.shader,l.x+dy/flat*off,l.y-dx/flat*off,z,4.0,0.0,arena_tint(1.0,1.0,1.0,std.f32.min(1.0,4.0*left)),l.start)
+                }
+            }
+            ArenaKind.Splash => { q.billboard(l.shader,l.x,l.y,l.z,l.radius,l.spin,0xffffffff,l.start) }
+            ArenaKind.Puff | ArenaKind.Trail | ArenaKind.Drip => {
+                if age >= 0.0 {
+                    let radius = if l.kind == ArenaKind.Puff && l.bounce != 0.0 { l.radius } else if l.kind == ArenaKind.Drip { l.radius*(1.0-left)+16.0 } else { l.radius*(1.0-left)+8.0 }
+                    let z = if l.kind == ArenaKind.Drip { l.z-(1.0-left)*l.vz } else { l.z+l.vz*age }
+                    let (dx,dy,dz) = (l.x-q.eye.x,l.y-q.eye.y,z-q.eye.z)
+                    if dx*dx+dy*dy+dz*dz >= l.radius*l.radius {
+                        q.billboard(l.shader,l.x,l.y,z,radius,l.spin,arena_tint(l.r,l.g,l.b,left*l.a),l.start)
+                    }
+                }
+            }
+            ArenaKind.Bubble => {
+                q.billboard(l.shader,l.x+l.vx*age,l.y+l.vy*age,l.z+l.vz*age,l.radius,0.0,arena_tint(1.0,1.0,1.0,left),l.start)
+            }
+            ArenaKind.Core => {
+                let c = left*0.75
+                q.beam(l.shader,[l.x,l.y,l.z],[l.vx,l.vy,l.vz],l.radius,256.0,arena_tint(l.r*c,l.g*c,l.b*c,1.0),0.0,0.0)
+            }
+            ArenaKind.Arrive => {
+                if q.models.lookup(322) is .Some(m) { q.push(ArenaEnt { model: m, at: bone(l.x,l.y,l.z), start: l.start, tint: [left,left,left,left] }) }
+            }
+            ArenaKind.Debris => {
+                let l = l
+                if !l.still {
+                    let d = [l.vx*q.dt,l.vy*q.dt,l.vz*q.dt-400.0*q.dt*q.dt]
+                    l.vz -= 800.0*q.dt
+                    let (f,n) = if q.world.terrain is .Some(t) { t.q3_ray([l.x,l.y,l.z],d) } else { (1.0f32,[0.0f32,0.0,1.0]) }
+                    l.x += d[0]*f; l.y += d[1]*f; l.z += d[2]*f
+                    if f < 1.0 {
+                        let into = l.vx*n[0]+l.vy*n[1]+l.vz*n[2]
+                        l.vx = (l.vx-2.0*into*n[0])*l.bounce; l.vy = (l.vy-2.0*into*n[1])*l.bounce; l.vz = (l.vz-2.0*into*n[2])*l.bounce
+                        l.x += n[0]*0.25; l.y += n[1]*0.25; l.z += n[2]*0.25
+                        if l.blood { stains.push(([l.x,l.y,l.z],n)); l.blood = false
+                            if q.noises.len() < 16 { q.noises.push((l.radius.to_u8(),l.x,l.y,l.z)) } }
+                        if n[2] > 0.0 && l.vz < 40.0 { l.still = true }
+                    } else if l.blood && now-l.dripped >= 0.15 {
+                        l.dripped = now
+                        extra.push([l.x,l.y,l.z])
+                    }
+                    q.fx[i] = l
+                }
+                let sink = std.f32.min(1.0,(l.end-now).to_f32())
+                if q.models.lookup(l.model) is .Some(m) {
+                    let turn = if l.bounce < 0.5 && !l.still { age*360.0 } else { 0.0 }
+                    let light = lamp(l.x,l.y,l.z)
+                    q.push(ArenaEnt { model: m, at: turned(l.x,l.y,l.z-16.0*(1.0-sink),turn*0.5,l.spin*11.25+turn,0.0), light })
+                }
+            }
+        }
+        if l.light > 0.0 {
+            let k = if left > 0.5 { 1.0 } else { left*2.0 }
+            q.lights.push([l.x,l.y,l.z,l.light*k,l.lr,l.lg,l.lb])
+        }
+        q.fx[kept] = q.fx[i]
+        kept += 1
+    }
+    q.fx.truncate(kept)
+    for p in extra { q.puff(ArenaKind.Drip,16,p,40.0,20.0,1.0,2.0,now) }
+    for s in stains { q.mark(15,s.0,s.1,16.0+q.chance()*31.0,1.0,1.0,1.0,true) }
+    // Marks last ten seconds and fade over the final one.
+    let live = 0u64
+    for i in 0..q.marks.len() { if now-q.marks[i].start < 10.0 { live = q.marks.len()-i; break } }
+    while q.marks.len() > live { let _ = q.marks.try_remove(0) }
+    for i in 0..q.marks.len() {
+        let age = (now-q.marks[i].start).to_f32()
+        let (r,g,b,fade,shader) = (q.marks[i].r,q.marks[i].g,q.marks[i].b,q.marks[i].fade,q.marks[i].shader)
+        let glow = if shader == q.sprite(20) { std.f32.clamp((450.0-150.0*age)/255.0,0.0,1.0) } else { 1.0 }
+        let out = std.f32.min(1.0,10.0-age)
+        let tint = if fade { arena_tint(r*glow,g*glow,b*glow,out) } else { arena_tint(r*out,g*out,b*out,1.0) }
+        let points = std.mem.replace(mut q.marks[i].points,[])
+        q.decal(shader,points,tint,0.0)
+        q.marks[i].points = move points
+    }
+}
+
+// Hitscan endpoints repeat the server's pattern for the tick of the shot.
+fn Arena.bullets(mut q: Arena, p: wire.GamePlayer, frame: wire.GameFrame, tick: u32) needs { Metal } {
+    let w = p.weapon
+    let a = turned(p.x,p.y,p.z+if p.flags&2 != 0 { 36.0 } else { 50.0 },-p.pitch,p.yaw,0.0)
+    let from = [a[0]+14.0*a[3],a[1]+14.0*a[4],a[2]+14.0*a[5]]
+    let seed = ((tick.to_u64()%65536)*25173+p.id.to_u64()*13849)%65536
+    if w == 3 { seed %= 256 }
+    for _ in 0..(if w == 3 { 11u64 } else { 1 }) {
+        let (u,v) = (0.0f32,0.0f32)
+        if w == 3 { u = arena_roll(mut seed)*0.0854; v = arena_roll(mut seed)*0.0854 }
+        else if w == 2 {
+            let angle = arena_roll(mut seed)*3.14159265
+            u = Metal.cos(angle)*arena_roll(mut seed)*0.0244; v = Metal.sin(angle)*arena_roll(mut seed)*0.0244
+        }
+        let d = [0.0f32; 3]
+        for i in 0..3u64 { d[i] = 8192.0*(a[3+i]-u*a[6+i]+v*a[9+i]) }
+        let (f,n) = if q.world.terrain is .Some(t) { t.q3_ray(from,d) } else { (1.0f32,[0.0f32; 3]) }
+        let struck = false
+        for o in frame.players {
+            if o.id == p.id || o.health == 0 { continue }
+            let hit = arena_box(from,d,o)
+            if hit < f { f = hit; struck = true }
+        }
+        let end = [from[0]+d[0]*f,from[1]+d[1]*f,from[2]+d[2]*f]
+        if w == 2 || w == 3 { q.shot_bubbles(from,end) }
+        if w == 7 {
+            let c = q3_rail_colour()
+            let s = q.muzzle(p)
+            q.fx.push(ArenaLocal { kind: ArenaKind.Core, x: s[0], y: s[1], z: s[2]-8.0, vx: end[0], vy: end[1], vz: end[2]-8.0,
+                start: q.time, end: q.time+0.4, radius: 6.0, r: c[0], g: c[1], b: c[2], shader: q.sprite(13) })
+        }
+        if w == 2 && q.chance() < 0.4 {
+            // A tracer covers a hundred units somewhere along the flight.
+            let len = 8192.0*f
+            if len > 100.0 {
+                let t = 50.0+q.chance()*(len-60.0)
+                let s = q.muzzle(p)
+                q.fx.push(ArenaLocal { kind: ArenaKind.Core, x: s[0]+a[3]*t, y: s[1]+a[4]*t, z: s[2]+a[5]*t,
+                    vx: s[0]+a[3]*(t+std.f32.min(100.0,len-t)), vy: s[1]+a[4]*(t+std.f32.min(100.0,len-t)), vz: s[2]+a[5]*(t+std.f32.min(100.0,len-t)),
+                    start: q.time, end: q.time+0.02, radius: 1.0, shader: q.sprite(31) })
+            }
+        }
+        if f >= 1.0 { continue }
+        if struck { q.bleed(end) }
+        else { q.impact(w,[end[0]+n[0]*0.125,end[1]+n[1]*0.125,end[2]+n[2]*0.125],n,false) }
+    }
+    if w == 3 { q.puff(ArenaKind.Puff,11,[from[0]+18.0*a[3],from[1]+18.0*a[4],from[2]+18.0*a[5]],8.0,32.0,0.33,0.9,q.time); let n = q.fx.len(); q.fx[n-1].bounce = 1.0 }
+}
+
+fn Arena.wet(q: Arena, p: [f32; 3]) -> u32 {
+    if q.world.terrain is .Some(t) { return t.q3_wet(p) }
+    0
+}
+
+// CG_BubbleTrail: one bubble per step, drifting up for about a second.
+fn Arena.bubbles(mut q: Arena, a: [f32; 3], b: [f32; 3], step: f32) {
+    let d = [b[0]-a[0],b[1]-a[1],b[2]-a[2]]
+    let len = std.f32.sqrt(d[0]*d[0]+d[1]*d[1]+d[2]*d[2])
+    if len < 0.1 { return }
+    let at = q.chance()*step
+    while at < len && q.fx.len() < 1024 {
+        let k = at/len
+        q.fx.push(ArenaLocal { kind: ArenaKind.Bubble, x: a[0]+d[0]*k, y: a[1]+d[1]*k, z: a[2]+d[2]*k, vx: q.swing()*5.0, vy: q.swing()*5.0, vz: q.swing()*5.0+6.0,
+            start: q.time, end: q.time+1.0+(q.chance()*0.25).to_f64(), radius: 3.0, shader: q.sprite(8) })
+        at += step
+    }
+}
+
+// The part of a shot that runs under water, found by halving.
+fn Arena.shot_bubbles(mut q: Arena, a: [f32; 3], b: [f32; 3]) {
+    let (from,to) = (q.wet(a)&32 != 0,q.wet(b)&32 != 0)
+    if !from && !to { return }
+    if from && to { q.bubbles(a,b,32.0); return }
+    let (lo,hi) = (0.0f32,1.0f32)
+    for _ in 0..12 {
+        let m = (lo+hi)*0.5
+        if (q.wet([a[0]+(b[0]-a[0])*m,a[1]+(b[1]-a[1])*m,a[2]+(b[2]-a[2])*m])&32 != 0) == from { lo = m } else { hi = m }
+    }
+    let c = [a[0]+(b[0]-a[0])*lo,a[1]+(b[1]-a[1])*lo,a[2]+(b[2]-a[2])*lo]
+    if from { q.bubbles(a,c,32.0) } else { q.bubbles(c,b,32.0) }
+}
+
+fn Arena.muzzle(q: Arena, p: wire.GamePlayer) -> [f32; 3] {
+    let a = if p.id == q.gun_id() { q.gun.actor } else { q.actors.lookup(p.id) ?? ArenaActor {} }
+    if a.flash[0] != 0.0 || a.flash[1] != 0.0 { return a.flash }
+    [p.x,p.y,p.z+45.0]
+}
+
+// Slab test against the player's collision box.
+fn arena_box(from: [f32; 3], d: [f32; 3], p: wire.GamePlayer) -> f32 {
+    let (near,far) = (0.0f32,1.0f32)
+    let lo = [p.x-15.0,p.y-15.0,p.z]
+    let hi = [p.x+15.0,p.y+15.0,p.z+if p.flags&2 != 0 { 40.0 } else { 56.0 }]
+    for i in 0..3u64 {
+        if std.f32.abs(d[i]) < 0.0001 { if from[i] < lo[i] || from[i] > hi[i] { return 2.0 }; continue }
+        let (a,b) = ((lo[i]-from[i])/d[i],(hi[i]-from[i])/d[i])
+        near = std.f32.max(near,std.f32.min(a,b)); far = std.f32.min(far,std.f32.max(a,b))
+    }
+    if near <= far { near } else { 2.0 }
+}
+
+// The same sequence as the server's q3_random.
+fn arena_roll(mut s: u64) -> f32 { s = (69069*s+1)%65536; s.to_f32()/32768.0-1.0 }

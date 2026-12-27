@@ -1,0 +1,493 @@
+namespace uplinkd
+
+// Pick from the far half of unoccupied starts, measured from the last death.
+// Rank indices on the stack. No allocations or sorting on the normal tick path.
+fn Sim.q3_start(s: Sim, i: u64) -> u64 {
+    let indices: [u64; 128] = [0; 128]
+    let range: [f32; 128] = [0.0; 128]
+    let n: u64 = 0
+    let last = s.people[i].b
+    for j in 0..s.spawns.len() {
+        let b = s.spawns[j]
+        let clear = true
+        for f in s.people {
+            if f.p.health == 0 { continue }
+            if std.f32.abs(b.x-f.b.x) < 30.0 && std.f32.abs(b.y-f.b.y) < 30.0 &&
+                f.b.z < b.z+56.0 && b.z < f.b.z+if f.b.duck { 40.0 } else { 56.0 } {
+                clear = false; break
+            }
+        }
+        if !clear { continue }
+        if s.now == 0 && i == 0 { return j }
+        let d = distance2(last,b)
+        if n == 128 && d <= range[127] { continue }
+        let k = std.num.min(n,127)
+        while k > 0 && range[k-1] < d {
+            range[k] = range[k-1]; indices[k] = indices[k-1]; k -= 1
+        }
+        indices[k] = j; range[k] = d; n = std.num.min(n+1,128)
+    }
+    if n == 0 { return (s.now+i)%s.spawns.len() }
+    let seed = (s.now%65536)*69069+s.people[i].p.id.to_u64()*25173
+    indices[(seed%65536)*std.num.max(1,n/2)/65536]
+}
+
+fn Sim.q3_telefrag(mut s: Sim, i: u64) {
+    let b = s.people[i].b
+    let owner = s.people[i].score
+    for j in 0..s.people.len() {
+        if i == j || s.people[j].p.health == 0 { continue }
+        let other = s.people[j].b
+        if std.f32.abs(b.x-other.x) >= 30.0 || std.f32.abs(b.y-other.y) >= 30.0 { continue }
+        if other.z < b.z+56.0 && b.z < other.z+if other.duck { 40.0 } else { 56.0 } {
+            s.damage(j,owner,16384)
+            s.people[j].arena.gibbed = true
+            if s.people[j].p.health == 0 { s.q3_killed(j,owner,10) }
+        }
+    }
+}
+
+fn Fighter.q3_second(mut f: Fighter, now: u64) {
+    if f.regen > now {
+        if f.p.health < 100 { f.p.health = std.num.min(110,f.p.health+15) }
+        else { f.p.health = std.num.min(200,f.p.health+5) }
+    } else if f.p.health > 100 { f.p.health -= 1 }
+    if f.p.armor > 100 { f.p.armor -= 1 }
+}
+
+priv fn q3_extend(end: u64, now: u64, seconds: u16) -> u64 {
+    std.num.max(end,now-now%128)+seconds.to_u64()*128
+}
+
+fn Fighter.q3_take(mut f: Fighter, prize: Prize, now: u64) -> u64 {
+    let k = prize.item.kind
+    let n = prize.value
+    if k == 75 || k == 76 {
+        if f.arena.holdable != 0 { return 0 }
+        f.arena.holdable = k
+        return 60
+    }
+    if k >= 2 && k <= 9 {
+        let index = k.to_u64()
+        let fresh = f.p.owned&(1u64<<index) == 0
+        f.p.owned |= 1u64 << index
+        let ammo = f.rounds[index]
+        f.rounds[index] = std.num.min(200,if prize.expires != 0 { ammo+n } else { std.num.max(n,ammo+1) })
+        // Arena autoswitch excludes the machinegun. Never clear a shot cooldown.
+        if fresh && k != 2 && f.requested == 0 { f.requested = k }
+        return 5
+    }
+    if k == 69 {
+        if n < 2 || n > 9 { return 0 }
+        let quantities: [u16; 8] = [50,10,5,5,60,10,30,15]
+        let index = n.to_u64()
+        if f.rounds[index] >= 200 { return 0 }
+        let count = if prize.ammo_count != 0 { prize.ammo_count } else { quantities[index-2] }
+        f.rounds[index] = std.num.min(200,f.rounds[index]+count)
+        return 40
+    }
+    if k == 64 || k == 70 {
+        let cap: u16 = if n == 5 || k == 70 { 200 } else { 100 }
+        if f.p.health >= cap { return 0 }
+        f.p.health = std.num.min(cap,f.p.health+n)
+        return 35
+    }
+    if k == 65 || k == 71 {
+        if f.p.armor >= 200 { return 0 }
+        f.p.armor = std.num.min(200,f.p.armor+n)
+        return 25
+    }
+    match k {
+        66 => f.quad = q3_extend(f.quad,now,n),
+        67 => f.haste = q3_extend(f.haste,now,n),
+        68 => f.invis = q3_extend(f.invis,now,n),
+        72 => f.regen = q3_extend(f.regen,now,n),
+        73 => f.flight = q3_extend(f.flight,now,n),
+        74 => f.suit = q3_extend(f.suit,now,n),
+        _ => return 0,
+    }
+    120
+}
+
+// The dead lie for 1.7 s, then rise with fire or use, or by themselves after
+// another twenty. The common respawn time is one second after the death.
+fn Fighter.q3_rise(f: Fighter, now: u64) -> bool {
+    let since = now+128-f.ready
+    since >= 218 && ((f.cmd.buttons|f.pressed)&1088 != 0 || since >= 218+2560)
+}
+
+fn Fighter.q3_trigger(mut f: Fighter, now: u64, buttons: u16) -> bool {
+    if now < f.ready { return false }
+    if f.arena.lowering != 0 {
+        f.p.weapon = f.arena.lowering
+        f.arena.lowering = 0
+        f.ready = now+32
+        return false
+    }
+    let w = f.requested
+    f.requested = 0
+    if w > 9 || (f.p.owned & (1u64 << w.to_u64())) == 0 || (w > 1 && f.rounds[w.to_u64()] == 0) { w = 0 }
+    if w == 0 && f.p.weapon > 1 && f.rounds[f.p.weapon.to_u64()] == 0 {
+        w = 9
+        while w > 1 && ((f.p.owned & (1u64 << w.to_u64())) == 0 || f.rounds[w.to_u64()] == 0) { w -= 1 }
+    }
+    if w != 0 && w != f.p.weapon {
+        // Keep the old model until it has dropped out of sight.
+        f.arena.lowering = w
+        f.arena.selection = now+179
+        f.ready = now+19
+        return false
+    }
+    if buttons&64 == 0 { return false }
+    if f.p.weapon == 1 { return true }
+    f.discharge(0,now,buttons,gun(0,f.p.weapon))
+}
+
+// A dropped gun transfers its remaining ammunition once. Project its landing
+// onto solid ground, so deaths over the void never leave floating weapons.
+fn Sim.q3_drop(mut s: Sim, i: u64) {
+    let w = s.people[i].p.weapon
+    let ammo = if w > 2 && w <= 9 { s.people[i].rounds[w.to_u64()] } else { 0 }
+    let ends = [s.people[i].quad,s.people[i].haste,s.people[i].invis,s.people[i].regen,s.people[i].flight,s.people[i].suit]
+    let kinds: [u8; 6] = [66,67,68,72,73,74]
+    let b = s.people[i].b
+    let z = b.z+24.0
+    let floor = s.terrain.ray(b.x,b.y,z,0.0,0.0,-4096.0)
+    if floor >= 1.0 { return }
+    let item = wire.GameItem { kind: w, x: b.x, y: b.y, z: z-4096.0*floor+15.0 }
+    if ammo != 0 { s.prizes.push(Prize { item, value: ammo, expires: s.now+3840 }) }
+    // Dropped powerups retain whole seconds at death, even if the victim
+    // carried only the starting weapons. Each is independently consumable.
+    for j in 0..6u64 {
+        if ends[j] <= s.now { continue }
+        item.kind = kinds[j]
+        let seconds = std.num.min(65535,std.num.max(1,(ends[j]-s.now)/128)).to_u16()
+        s.prizes.push(Prize { item, value: seconds, expires: s.now+3840 })
+    }
+}
+
+fn q3_first_spawn(k: u8, index: u64) -> u64 {
+    if (k >= 66 && k <= 68) || (k >= 72 && k <= 74) { return 3840+(index*25173+13849)%3840 }
+    0
+}
+
+// Items of one team share a place: a single one is there at a time, first the
+// first of them, then any of them each time it comes back.
+const Q3_ABSENT: u64 = 0xffffffffffffffff
+fn Sim.q3_turns(mut s: Sim) {
+    for i in 0..s.prizes.len() {
+        for j in 0..i { if s.prizes[i].team != 0 && s.prizes[j].team == s.prizes[i].team { s.prizes[i].ready = Q3_ABSENT } }
+    }
+}
+fn Sim.q3_turn(mut s: Sim, team: u8, ready: u64) {
+    let count: u64 = 0
+    for prize in s.prizes { if prize.team == team { count += 1 } }
+    let pick = (s.now*25173+13849)/64%count
+    for prize in mut s.prizes {
+        if prize.team != team { continue }
+        prize.ready = if pick == 0 { ready } else { Q3_ABSENT }
+        pick = if pick == 0 { count } else { pick-1 }
+    }
+}
+
+// target_give: starting points that name one hand its items to whoever starts there.
+fn Sim.q3_boons(mut s: Sim, entities: [MapEntity], name: str, prize: Prize) {
+    for give in entities {
+        if give.classname != "target_give" || give.target != name { continue }
+        for e in entities {
+            if e.target != give.targetname { continue }
+            if point3(e.origin) is .Some(p) { s.boons.push((p.x,p.y,prize.clone())) }
+        }
+    }
+}
+fn Sim.q3_boon(mut s: Sim, i: u64, at: wire.Body) {
+    let any = false
+    for boon in s.boons {
+        if boon.0 == at.x && boon.1 == at.y { let _ = s.people[i].q3_take(boon.2,s.now); any = true }
+    }
+    if !any { return }
+    s.people[i].requested = 0
+    for w in 0..10u64 { if s.people[i].p.owned&(1u64<<w) != 0 && s.people[i].rounds[w] > 0 { s.people[i].p.weapon = w.to_u8() } }
+}
+
+// q3dm10's charging alcove: a trigger_multiple whose target_give hands an item
+// to whoever stands inside, at once or after a target_delay, each time it fires.
+struct Alcove { name: str, lo: wire.Body, hi: wire.Body, wait: u64, armed: u64 = 0, gifts: Vec<(u64,Prize)> = [], owed: Vec<(u64,u16,u64)> = [] }
+fn q3_ticks(text: str, default: f64) -> u64 { (std.f64.clamp(std.num.parse_f64(text) ?? default,0.0,3600.0)*128.0).to_u64() }
+fn Sim.q3_alcove(mut s: Sim, e: MapEntity, entities: [MapEntity]) {
+    let .Some(lo) = point3(e.mins) else { return }
+    let .Some(hi) = point3(e.maxs) else { return }
+    let gives = false
+    for t in entities { if t.targetname == e.target && t.classname == "target_give" { gives = true } }
+    if gives { s.alcoves.push(Alcove { name: e.target.clone(), lo, hi, wait: q3_ticks(e.wait,0.5) }) }
+}
+// Triggers may be listed after their items, so gifts are matched to them last.
+fn Sim.q3_charge(mut s: Sim, entities: [MapEntity], name: str, prize: Prize) {
+    for give in entities {
+        if give.classname != "target_give" || give.target != name { continue }
+        s.gives.push((give.targetname.clone(),0,prize.clone()))
+        for late in entities {
+            if late.classname == "target_delay" && late.target == give.targetname { s.gives.push((late.targetname.clone(),q3_ticks(late.delay,1.0),prize.clone())) }
+        }
+    }
+}
+fn Sim.q3_fill(mut s: Sim) {
+    for a in mut s.alcoves { for g in s.gives { if g.0 == a.name { a.gifts.push((g.1,g.2.clone())) } } }
+    s.gives.clear()
+}
+fn Sim.q3_stand(mut s: Sim, i: u64) {
+    let (b,id,now) = (s.people[i].b,s.people[i].p.id,s.now)
+    let top = b.z+if b.duck { 40.0 } else { 56.0 }
+    let due: Vec<Prize> = []
+    for a in mut s.alcoves {
+        for o in a.owed { if o.1 == id && o.0 <= now { due.push(a.gifts[o.2].1.clone()) } }
+        a.owed.retain { o => o.0 > now }
+        if now < a.armed || b.x+15.0 < a.lo.x || b.x-15.0 > a.hi.x || b.y+15.0 < a.lo.y || b.y-15.0 > a.hi.y || top < a.lo.z || b.z > a.hi.z { continue }
+        a.armed = now+a.wait
+        for k in 0..a.gifts.len() {
+            if a.gifts[k].0 == 0 { due.push(a.gifts[k].1.clone()) } else { a.owed.push((now+a.gifts[k].0,id,k)) }
+        }
+    }
+    for g in due { let _ = take_prize(mut s.people[i],g,now,0) }
+}
+
+// A closed door that opens for whoever comes near also opens when it is shot
+// (Think_SpawnNewDoorTrigger makes it shootable), and its other half with it.
+fn Sim.q3_knock(mut s: Sim, i: u64) {
+    let m = s.terrain.movers[i]
+    for j in 0..s.terrain.movers.len() {
+        let d = s.terrain.movers[j]
+        if d.kind != 1 || d.linked || d.state.rate != 0.0 || d.state.phase != d.initial { continue }
+        if d.lo.x > m.hi.x+1.0 || d.hi.x < m.lo.x-1.0 || d.lo.y > m.hi.y+1.0 || d.hi.y < m.lo.y-1.0 || d.lo.z > m.hi.z+1.0 || d.hi.z < m.lo.z-1.0 { continue }
+        if !m.linked { s.trigger_brush(j) }
+    }
+}
+
+// TIMER_GESTURE: 34 frames of 66 ms and 50 more.
+const Q3_GESTURE_TICKS: u64 = 294
+struct ArenaState {
+    gesture: u64 = 0
+    rising: bool = false
+    waiting: [u8; 4] = [0; 4], told: bool = false
+    event: u8 = 0, killer: u16 = 0, cause: u8 = 0, gibbed: bool = false, entered: u64 = 0, depth: u32 = 0
+    attacker: u16 = 0, struck: u64 = 0, loss: u16 = 0, from: [f32; 3] = [0.0; 3]
+    last_frag: u64 = 0, rail_hits: u64 = 0
+    air: u64 = 0, drown: u16 = 2, sizzle: u64 = 0
+    holdable: u8 = 0, using_item: bool = false
+    lowering: u8 = 0, selection: u64 = 0, hits: u8 = 0
+}
+
+/// 1 with less than five seconds of ammunition left in all, 2 with none. A
+/// shot counts for a second from the slow four, for a fifth from the rest.
+fn Fighter.q3_low(f: Fighter) -> u32 {
+    let total = 0u64
+    for w in 2..10u64 {
+        if f.p.owned&(1u64<<w) != 0 { total += f.rounds[w].to_u64()*(match w { 3 | 4 | 5 | 7 => 1000, _ => 200 }) }
+    }
+    if total >= 5000 { 0 } else if total != 0 { 1 } else { 2 }
+}
+
+fn Fighter.q3_snapshot(f: Fighter, mut p: wire.GamePlayer, now: u64) {
+    if f.p.health == 0 { p.pitch = 0.0 }
+    // Arena has no classes. Only the outgoing role byte carries the latest
+    // event plus a two-bit sequence. Skin and simulation role remain separate.
+    if f.arena.event != 0 { p.role = f.arena.event }
+    // The scoreboard's minutes ride above the death count.
+    // Above them CG_CheckAmmo's word on how low all ammunition together runs.
+    p.deaths = std.num.min(p.deaths,65535) | (std.num.min((now-std.num.min(now,f.arena.entered))/7680,4095).to_u32()<<16) | (f.arena.depth<<30)
+    if p.health != 0 { p.deaths |= f.q3_low()<<28 }
+    if f.arena.depth > 1 { p.flags |= 64 }
+    if p.health == 0 {
+        p.owned = f.arena.killer.to_u64() | (f.arena.cause.to_u64()<<32) | (if f.arena.gibbed { 1u64<<40 } else { 0 })
+        return
+    }
+    // Weapon slot zero is empty. Keep reload clear for the arms renderer.
+    if f.arena.holdable == 75 { p.owned |= 1 }
+    if f.arena.holdable == 76 { p.flags |= 16384 }
+    if f.cmd.buttons&512 != 0 { p.flags |= 32768 }
+    for w in 2..10u64 {
+        if p.owned&(1u64<<w) != 0 && f.rounds[w] == 0 { p.owned |= 1u64<<(8+w) }
+    }
+    p.owned |= (f.arena.hits.to_u64()&31)<<18
+    p.owned |= (f.b.q3_impulse.to_u64()&7)<<23
+    if f.b.q3_impulse&8 != 0 { p.flags |= 128 }
+    if f.b.q3_impulse&16 != 0 { p.flags |= 4096 }
+    if f.arena.selection > now { p.owned |= (f.arena.selection-now)<<26 }
+    let ends = [f.quad,f.haste,f.invis,f.flight,f.suit,f.regen]
+    for i in 0..6u64 {
+        if ends[i] > now { p.owned |= std.num.min(31,(ends[i]-now+127)/128)<<(34+i*5) }
+    }
+}
+
+// Count actual enemy contacts, including armor absorption and lethal shots.
+// A sequence survives packet loss and lets the mixer coalesce shotgun pellets.
+fn Sim.q3_contact(mut s: Sim, hit: u64, owner: u64, damage: u16, weapon: u8) {
+    if s.people[hit].score != owner {
+        for f in mut s.people {
+            if f.score == owner { f.arena.hits = f.arena.hits.wrapping_add(1); break }
+        }
+    }
+    let before = s.people[hit].p
+    s.damage(hit,owner,damage)
+    let by = 0u16
+    for f in s.people { if f.score == owner { by = f.p.id; break } }
+    s.people[hit].q3_wound(before,by,s.now)
+    if before.health == 0 || s.people[hit].p.health != 0 { return }
+    // Forty points past dead tears the body apart.
+    let harm = damage.to_u32()/(if s.people[hit].suit > s.now { 2 } else { 1 })
+    let saved = (before.armor-s.people[hit].p.armor).to_u32()
+    s.people[hit].arena.gibbed = harm >= saved+before.health.to_u32()+40
+    s.people[hit].arena.killer = 0
+    s.people[hit].arena.cause = weapon
+    if s.people[hit].score != owner { s.q3_killed(hit,owner,weapon) }
+}
+
+// Collision clips vertical speed. Recover its square at contact from the
+// actual distance travelled during the last tick, before checking thresholds.
+fn Sim.q3_land(mut s: Sim, i: u64, before: wire.Body) {
+    let b = s.people[i].b
+    if before.vz >= 0.0 || s.people[i].suit > s.now || s.people[i].flight > s.now { return }
+    let impact = before.vz*before.vz+1600.0*(before.z-b.z)
+    let severity = if b.duck { impact*2.0 } else { impact }
+    let (depth,_) = s.terrain.q3_depth(b)
+    if depth == 3 { return }
+    if depth == 2 { severity *= 0.25 } else if depth == 1 { severity *= 0.5 }
+    if severity <= 400000.0 { return }
+    let owner = s.people[i].score
+    s.q3_accident(i,owner,if severity > 600000.0 { 10 } else { 5 },40)
+}
+
+// A single use per press, including a tap received between simulation steps.
+fn Sim.q3_use(mut s: Sim, i: u64, buttons: u16) -> bool {
+    if buttons&1024 == 0 { s.people[i].arena.using_item = false; return false }
+    if s.people[i].arena.using_item { return false }
+    let item = s.people[i].arena.holdable
+    if item == 76 && s.people[i].p.health >= 125 { return true }
+    s.people[i].arena.using_item = true
+    if item == 0 { s.people[i].arena.note(37) }
+    s.people[i].arena.holdable = 0
+    if item == 76 { s.people[i].p.health = 125; s.people[i].arena.note(36) }
+    if item == 75 {
+        let start = s.q3_start(i)
+        let yaw = s.angles[start].to_f64()*0.017453292519943295
+        let b = s.spawns[start]
+        b.z += 1.0; b.q3_impulse = 21
+        b.vx = 400.0*std.f64.cos(yaw).to_f32()
+        b.vy = 400.0*std.f64.sin(yaw).to_f32()
+        b.ground = false
+        s.people[i].b = b
+        s.q3_telefrag(i)
+    }
+    true
+}
+
+fn Sim.q3_environment(mut s: Sim, i: u64) {
+    s.people[i].arena.turn((s.now+3)%4 == s.beat)
+    let (depth,kind) = s.terrain.q3_depth(s.people[i].b)
+    let suit = s.people[i].suit > s.now
+    let owner = s.people[i].score
+    s.people[i].arena.depth = depth
+    if depth < 3 || s.people[i].arena.air == 0 {
+        s.people[i].arena.air = s.now+1536
+        s.people[i].arena.drown = 2
+    }
+    if depth == 0 { return }
+    if suit { s.people[i].arena.air = s.now+1280; return }
+    if depth == 3 && s.people[i].arena.air < s.now {
+        s.people[i].arena.air += 128
+        let amount = std.num.min(15,s.people[i].arena.drown+2)
+        s.people[i].arena.drown = amount
+        let armor = s.people[i].p.armor
+        s.people[i].p.armor = 0
+        s.q3_accident(i,owner,amount,41)
+        s.people[i].p.armor = armor
+        s.people[i].arena.sizzle = s.now+26
+    }
+    if kind&24 != 0 && s.now >= s.people[i].arena.sizzle {
+        s.people[i].arena.sizzle = s.now+90
+        let harm = (if kind&8 != 0 { 30u32 } else { 0u32 })+(if kind&16 != 0 { 10u32 } else { 0u32 })
+        s.q3_accident(i,owner,(depth*harm).to_u16(),if kind&8 != 0 { 43 } else { 42 })
+    }
+}
+
+// The snapshot carries each fresh wound as a shot of weapon 63: attacker in
+// the id, victim and loss in the position, the push direction in the velocity.
+fn Fighter.q3_wound(mut f: Fighter, before: wire.GamePlayer, by: u16, now: u64) {
+    let loss = (before.health-f.p.health)+(before.armor-f.p.armor)
+    if loss == 0 { return }
+    f.arena.loss = if f.arena.struck == now { f.arena.loss+loss } else { loss }
+    f.arena.struck = now; f.arena.attacker = by
+}
+fn Sim.q3_wounds(s: Sim, mut frame: wire.GameFrame) {
+    for f in s.people {
+        if f.arena.struck == 0 || s.now-f.arena.struck > 32 || frame.shots.len() >= 1024 { continue }
+        let d = f.arena.from
+        frame.shots.push(wire.GameShot { id: f.arena.attacker, weapon: 63, x: f.p.id.to_f32(), y: (f.arena.struck%1024).to_f32(), z: f.arena.loss.to_f32(),
+            vx: d[0]*256.0, vy: d[1]*256.0, vz: d[2]*256.0 })
+    }
+}
+
+// Deaths nobody earned: 40 fall, 41 water, 42 slime, 43 lava, 44 the map.
+fn Sim.q3_accident(mut s: Sim, i: u64, owner: u64, amount: u16, cause: u8) {
+    s.people[i].arena.killer = 0; s.people[i].arena.cause = cause; s.people[i].arena.gibbed = false
+    let before = s.people[i].p
+    s.damage(i,owner,amount)
+    s.people[i].arena.from = [0.0,0.0,0.0]
+    s.people[i].q3_wound(before,0,s.now)
+}
+
+// One event per snapshot. Anything that lands on top waits its turn, so two
+// items touched on the same tick are both heard. `fresh` on the first tick after
+// a snapshot: any later, and what came in between would be written over unseen.
+fn ArenaState.turn(mut a: ArenaState, fresh: bool) {
+    if !fresh { return }
+    a.told = false
+    if a.waiting[0] == 0 { return }
+    let code = a.waiting[0]
+    a.waiting = [a.waiting[1],a.waiting[2],a.waiting[3],0]
+    a.note(code)
+}
+
+fn ArenaState.note(mut a: ArenaState, code: u8) {
+    if a.told {
+        for i in 0..4u64 { if a.waiting[i] == 0 { a.waiting[i] = code; return } }
+        return
+    }
+    a.told = true
+    a.event = (a.event.wrapping_add(64)&192) | code
+}
+
+fn q3_pickup_code(p: Prize) -> u8 {
+    let k = p.item.kind
+    if k <= 9 { return k }
+    if k == 69 { return 8+p.value.to_u8() }
+    match k {
+        64 => if p.value <= 5 { 18 } else if p.value >= 50 { 20 } else { 19 },
+        70 => 21, 71 => 22, 65 => if p.value >= 100 { 24 } else { 23 },
+        66 => 25, 67 => 26, 68 => 27, 72 => 28, 73 => 29, 74 => 30,
+        75 => 31, 76 => 32, _ => 0,
+    }
+}
+
+fn Sim.q3_killed(mut s: Sim, victim: u64, score: u64, weapon: u8) {
+    for i in 0..s.people.len() {
+        if s.people[i].score != score { continue }
+        s.people[victim].arena.killer = s.people[i].p.id
+        s.people[victim].arena.cause = weapon
+        let last = s.people[i].arena.last_frag
+        if weapon == 1 { s.people[i].arena.note(35) }
+        else if last != 0 && s.now-last < 256 { s.people[i].arena.note(33) }
+        s.people[i].arena.last_frag = s.now
+        return
+    }
+}
+
+/// Snapshot items name their model: small and large health, yellow armor and
+/// each ammo box have a kind of their own past the shared pickup codes.
+fn q3_variant(p: Prize) -> wire.GameItem {
+    let it = p.item
+    if it.kind == 64 { it.kind = if p.value <= 5 { 77 } else if p.value >= 50 { 78 } else { 64 } }
+    else if it.kind == 65 && p.value < 100 { it.kind = 79 }
+    else if it.kind == 69 { it.kind = 80+p.value.to_u8() }
+    it
+}

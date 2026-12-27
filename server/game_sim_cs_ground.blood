@@ -1,0 +1,91 @@
+namespace uplinkd
+
+// Weapons lying in the world: what armoury_entity places, what the dead leave
+// and what a player throws down. Kinds are weapon ids, 29 a vest, 30 a vest
+// with a helmet. A gun is taken only by someone whose hand for it is empty.
+priv const KEPT: u64 = 4096
+
+/// armoury_entity's own numbering. Zero is the shield, which nobody carries.
+fn cs_armoury(item: u64) -> u8 {
+    let kinds: [u8; 25] = [7,15,16,14,3,22,4,23,21,24,5,8,18,26,27,9,29,30,28,0,20,25,19,17,10]
+    if item < 25 { kinds[item] } else { 0 }
+}
+
+/// Maps that lay out guns start everyone with a pistol, as the original does,
+/// unless the player has bought something.
+fn Fighter.cs_unarmed(mut f: Fighter) {
+    if f.cs.kit.primary != 0 { return }
+    let w = wire.cs_select(f.p.owned,1,0)
+    if w == 0 { return }
+    f.p.owned &= ~(1u64<<w.to_u64())
+    f.cs.issued &= ~(1u64<<w.to_u64())
+    f.p.weapon = wire.cs_select(f.p.owned,2,0)
+}
+
+/// Lay a gun on the floor under a point, with what is left in it.
+fn Sim.cs_lay(mut s: Sim, i: u64, w: u8, x: f32, y: f32) {
+    let slot = wire.cs_slot(w)
+    if slot != 1 && slot != 2 { return }
+    let b = s.people[i].b
+    // Never through a wall: the way to that point has to be clear.
+    let reach = s.terrain.ray(b.x,b.y,b.z+36.0,x-b.x,y-b.y,0.0)
+    let t = std.f32.max(0.0,reach-0.25)
+    let (px,py) = (b.x+(x-b.x)*t,b.y+(y-b.y)*t)
+    let floor = s.terrain.ray(px,py,b.z+36.0,0.0,0.0,-4096.0)
+    if floor >= 1.0 { return }
+    let index = w.to_u64()
+    let dropped = 0u64
+    for p in s.prizes { if p.expires != 0 { dropped += 1 } }
+    if dropped >= 64 {
+        if s.prizes.find_index({ p => p.expires != 0 }) is .Some(old) { let _ = s.prizes.try_remove(old) }
+    }
+    s.prizes.push(Prize { item: wire.GameItem { kind: w, x: px, y: py, z: b.z+36.0-4096.0*floor }, value: s.people[i].rounds[index],
+        ammo_count: s.people[i].cs.reserve[index], expires: s.now+KEPT })
+}
+
+/// The best gun falls where its owner did.
+fn Sim.cs_leave(mut s: Sim, i: u64) {
+    let owned = s.people[i].p.owned
+    let first = wire.cs_select(owned,1,0)
+    let b = s.people[i].b
+    s.cs_lay(i,if first != 0 { first } else { wire.cs_select(owned,2,0) },b.x,b.y)
+}
+
+/// The drop key: throw down the gun in hand and take out the other.
+fn Sim.cs_drop(mut s: Sim, i: u64) {
+    if s.people[i].requested != 31 { return }
+    s.people[i].requested = 0
+    let w = s.people[i].p.weapon
+    let slot = wire.cs_slot(w)
+    if s.people[i].p.health == 0 || (slot != 1 && slot != 2) { return }
+    let yaw = s.people[i].cmd.yaw.to_f64()*0.017453292519943295
+    let b = s.people[i].b
+    s.cs_lay(i,w,b.x+std.f64.cos(yaw).to_f32()*64.0,b.y+std.f64.sin(yaw).to_f32()*64.0)
+    let bit = 1u64<<w.to_u64()
+    s.people[i].p.owned &= ~bit
+    s.people[i].cs.issued &= ~bit
+    let other = wire.cs_select(s.people[i].p.owned,3-slot,0)
+    s.people[i].cs_draw(if other != 0 { other } else { 1 },s.now)
+}
+
+fn Fighter.cs_take(mut f: Fighter, prize: Prize, now: u64) -> u64 {
+    let k = prize.item.kind
+    if k == 29 || k == 30 {
+        if f.p.armor >= 100 { return 0 }
+        f.p.armor = 100
+        return 16
+    }
+    // What was just thrown down is not picked straight back up.
+    if prize.expires != 0 && prize.expires > now+KEPT-96 { return 0 }
+    let slot = wire.cs_slot(k)
+    if slot == 0 || (if slot == 4 { wire.cs_owned(f.p.owned,k) } else { wire.cs_select(f.p.owned,slot,0) != 0 }) { return 0 }
+    f.p.owned |= 1u64<<k.to_u64()
+    f.cs_issue(k)
+    if prize.expires != 0 {
+        f.rounds[k.to_u64()] = prize.value
+        f.cs.reserve[k.to_u64()] = prize.ammo_count
+    }
+    // FShouldSwitchWeapon: a rifle outweighs all else, and anything but smoke the knife.
+    if slot == 1 || (f.p.weapon == 1 && k != 28) { f.requested = k }
+    16
+}

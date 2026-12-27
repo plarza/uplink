@@ -1,0 +1,633 @@
+namespace uplinkd
+
+priv fn et_scene(role: u8, w: u8) -> Sim fails { wire.Bad } {
+    let s = Sim { game: 2, now: 128, terrain: wire.Terrain.new([])? }
+    s.spawns.push(wire.Body { x: 0.0, y: 0.0, z: 0.0 })
+    s.angles.push(0.0)
+    s.join(1)
+    s.people[0].next_role = role
+    s.people[0].next_skin = if w == 2 || w == 3 || w == 10 || w == 15 { role+5 } else { role }
+    s.people[0].et.wish = w
+    s.spawn(0)
+    assert s.people[0].p.owned & (1u64 << w.to_u64()) != 0
+    s.people[0].p.weapon = w
+    s.people[0].cmd.buttons = 64
+    // In the middle of a burst, so that rounds leave at once.
+    s.people[0].et.hot = true
+    s.people[0].et.shield = 0
+    move s
+}
+
+test "ET nothing touches a soldier in the first three seconds" {
+    let s = et_scene(1,4)?
+    s.join(2)
+    let a = wire.GameShot { id: 1, weapon: 9, x: 40.0, y: 0.0, z: 1.0 }
+    s.now = s.people[1].et.shield-1
+    s.et_blast(Missile { shot: a, owner: s.people[0].score, expires: 0, damage: 250 },2)
+    s.et_sear(1,s.people[0].score)
+    assert s.people[1].p.health == 100 && s.people[1].b.vx == 0.0 && s.people[1].burn == 0
+    s.now += 1
+    s.et_sear(1,s.people[0].score)
+    assert s.people[1].p.health == 95 && s.people[1].burn == s.now+256
+}
+
+test "ET first round of a burst comes a tenth of a second after the press, tap or hold" {
+    let s = et_scene(1,4)?
+    s.people[0].et.hot = false
+    s.fire(0)
+    s.people[0].cmd.buttons = 0
+    for n in 1..13u64 { s.now = 128+n; s.fire(0) }
+    assert s.people[0].rounds[4] == 30
+    s.now = 141; s.fire(0)
+    assert s.people[0].rounds[4] == 29 && s.people[0].et.hot
+    // Held, the next follows at the rate of the gun, and a pause starts over.
+    s.people[0].cmd.buttons = 64
+    s.now = s.people[0].ready; s.fire(0)
+    assert s.people[0].rounds[4] == 28
+    s.people[0].cmd.buttons = 0
+    s.now = s.people[0].ready; s.fire(0)
+    assert !s.people[0].et.hot
+    // Let go and pressed again, a pistol is early by up to 150 ms. A Thompson is not.
+    let q = et_scene(1,14)?
+    q.fire(0)
+    q.people[0].cmd.buttons = 0; q.now += 1; q.fire(0)
+    q.people[0].cmd.buttons = 64; q.now = 128+31; q.fire(0)
+    assert q.people[0].rounds[14] == 7
+    q.now += 2; q.fire(0)
+    assert q.people[0].rounds[14] == 6
+    // A Garand wants its clip empty before the next goes in.
+    let g = et_scene(5,13)?
+    g.people[0].rounds[13] = 3; g.people[0].cmd.buttons = 256
+    g.fire(0)
+    assert g.people[0].reload == 0
+    g.people[0].rounds[13] = 0
+    g.fire(0)
+    assert g.people[0].reload != 0
+}
+
+test "ET held frag preserves fuse through switch reload and release" {
+    let s = et_scene(1,9)?
+    s.fire(0)
+    assert s.missiles.is_empty() && s.people[0].charge == 640
+    let .Some(frame) = wire.decode_frame(s.snapshot()) else { assert false; return }
+    let p = frame.players[0]
+    assert wire.et_fuse(p) == 127 && wire.et_stamina(p) == 1024 && wire.et_charge(p) == 255
+    assert p.owned & 0xffffffff == s.people[0].p.owned
+    s.people[0].requested = 4
+    s.people[0].cmd.buttons = 320
+    s.now += 256; s.fire(0)
+    assert s.people[0].p.weapon == 9 && s.people[0].reload == 0
+    s.people[0].cmd.buttons = 0; s.people[0].b.vx = 128.0
+    s.fire(0)
+    assert s.missiles.is_empty()
+    s.now += 32; s.fire(0)
+    assert s.missiles.len() == 1 && s.missiles[0].expires == 640
+    // Level throw: 900 by half by 1.3, along a line lifted to one in two.
+    assert std.f32.abs(s.missiles[0].shot.vx-523.24) < 0.1 && std.f32.abs(s.missiles[0].shot.vz-261.62) < 0.1
+    assert s.people[0].rounds[9] == 3
+    s.now += 256; s.fire(0); s.now += 32; s.fire(0)
+    assert s.people[0].p.weapon == 4
+}
+
+test "ET overcooking is lethal and death drops a live grenade once" {
+    let s = et_scene(2,9)?
+    s.fire(0); s.now += 499; s.fire(0); s.now += 13; s.fly()
+    assert s.people[0].p.health == 0 && s.missiles.is_empty() && s.pending.is_empty()
+    s.spawn(0); s.people[0].et.shield = 0; s.people[0].p.weapon = 9
+    s.fire(0); s.damage(0,0,256); s.fly()
+    assert s.missiles.len() == 1 && s.missiles[0].expires == s.now+512
+}
+
+test "ET packs land ahead for anyone and share the class bar with the marker" {
+    let s = et_scene(4,22)?
+    let floor = std.bytes.Bytes.new()
+    floor.push_u32_le(6)
+    let planes: [f32; 24] = [-1.0,0.0,0.0,1024.0, 1.0,0.0,0.0,1024.0, 0.0,-1.0,0.0,1024.0, 0.0,1.0,0.0,1024.0, 0.0,0.0,-1.0,64.0, 0.0,0.0,1.0,0.0]
+    for x in planes { floor.push_u32_le(x.to_bits()) }
+    s.terrain = wire.Terrain.new(floor)?
+    s.fire(0)
+    assert s.prizes.len() == 1 && s.prizes[0].item.kind == 69 && s.prizes[0].item.x > 60.0 && s.prizes[0].item.x < 90.0
+    assert s.people[0].rounds[22] == 3 && s.people[0].ability == 1408
+    // What is seen of its flight ends where it can be picked up.
+    let (seen,from) = (s.missiles[0].shot,s.now)
+    while !s.missiles.is_empty() { seen = s.missiles[0].shot; s.now += 1; s.fly() }
+    assert seen.weapon == 22 && s.now == s.prizes[0].ready && std.f32.abs(seen.x-s.prizes[0].item.x) < 2.0 && seen.z+8.0-s.prizes[0].item.z < 8.0
+    s.now = from
+    s.people[0].rounds[4] = 0; s.people[0].et.reserve[4] = 0
+    assert take_prize(mut s.people[0],s.prizes[0],s.now,2) != 0 && s.people[0].rounds[4] == 0 && s.people[0].et.reserve[4] == 30
+    // The marker wants a whole bar, and calls the strike four seconds after the throw.
+    s.people[0].p.weapon = 23
+    s.now = 1407; s.fire(0)
+    assert s.missiles.is_empty()
+    s.now += 1; s.fire(0)
+    assert s.missiles.len() == 1 && s.people[0].ability == 6528 && s.missiles[0].expires == s.now+512
+}
+
+test "ET medic packs and adrenaline draw on one 45 second bar" {
+    let s = et_scene(2,21)?
+    s.fire(0)
+    assert s.people[0].rounds[21] == 3 && s.people[0].ability == 1568
+    s.people[0].p.weapon = 20; s.people[0].pressed = 128
+    s.people[0].actions(2,512)
+    assert s.people[0].adrenaline == 0
+    s.people[0].actions(2,1568)
+    assert s.people[0].adrenaline == 2848 && s.people[0].ability == 7328
+}
+
+test "ET thrown gear loses two thirds of its speed at each touch and settles" {
+    let s = et_scene(3,17)?
+    let floor = std.bytes.Bytes.new()
+    floor.push_u32_le(6)
+    let planes: [f32; 24] = [-1.0,0.0,0.0,1024.0, 1.0,0.0,0.0,1024.0, 0.0,-1.0,0.0,1024.0, 0.0,1.0,0.0,1024.0, 0.0,0.0,-1.0,64.0, 0.0,0.0,1.0,0.0]
+    for x in planes { floor.push_u32_le(x.to_bits()) }
+    s.terrain = wire.Terrain.new(floor)?
+    s.missiles.push(Missile { shot: wire.GameShot { weapon: 17, z: 64.0, vx: 100.0 }, owner: 0, armed: 1, expires: 100000, damage: 400 })
+    for _ in 0..512u64 { s.now += 1; s.fly() }
+    let m = s.missiles[0]
+    assert m.resting && m.shot.vx == 0.0 && m.shot.vz == 0.0 && m.shot.x > 20.0 && m.shot.x < 90.0
+}
+
+test "ET engineer returns to the original rifle with its magazine intact" {
+    let s = et_scene(3,16)?
+    s.people[0].cmd.buttons = 128; s.people[0].pressed = 128
+    s.people[0].rounds[16] = 3
+    s.people[0].actions(2,s.now); s.fire(0)
+    assert s.people[0].p.weapon == 24
+    s.now += 32
+    s.people[0].actions(2,s.now); s.fire(0)
+    assert s.people[0].p.weapon == 24
+    s.now += 269
+    s.people[0].actions(2,s.now); s.fire(0)
+    assert s.people[0].p.weapon == 16 && s.people[0].rounds[16] == 3
+}
+
+test "ET covert grenades stay grenades beside the smoke" {
+    let s = et_scene(5,9)?
+    s.people[0].cmd.buttons = 64
+    s.fire(0); s.people[0].cmd.buttons = 0; s.fire(0); s.now += 32; s.fire(0)
+    assert s.missiles[0].damage == 250 && s.missiles[0].shot.weapon == 9 && s.people[0].ability <= s.now
+}
+
+test "ET sprint exhaustion recovers on release and ignores braced weapons" {
+    let s = et_scene(1,3)?
+    for n in 0..511u64 { s.people[0].et_actions(n,513) }
+    assert s.people[0].stamina == 2
+    s.people[0].et_actions(511,513)
+    assert s.people[0].stamina == 0 && wire.et_buttons(3,513,0) == 1
+    for n in 512..1792u64 { s.people[0].et_actions(n,1) }
+    assert s.people[0].stamina == 256
+    s.people[0].p.weapon = 6
+    for n in 1792..3712u64 { s.people[0].et_actions(n,641) }
+    assert s.people[0].stamina == 1024 && wire.run_speed(2,1,6,641,false) == 0.0
+    for w in [5u8,6u8,8u8] {
+        assert wire.run_speed(2,1,w,wire.et_buttons(w,513,1024),false) == 176.0
+        assert wire.run_speed(2,1,w,1,false) == 128.0
+    }
+    assert wire.run_speed(2,1,7,1,false) == 179.2
+}
+
+test "ET empty weapons are not offered and the last choice comes up" {
+    let s = et_scene(1,4)?
+    s.people[0].cmd.buttons = 0
+    s.people[0].rounds[9] = 0
+    assert s.people[0].et_dry() == 1u64<<9
+    s.people[0].requested = 14
+    s.tick()
+    assert s.people[0].et.next == 14 && s.people[0].p.weapon == 4
+    s.people[0].requested = 1
+    for _ in 0..40u64 { s.tick() }
+    assert s.people[0].p.weapon == 1 && s.people[0].requested == 0
+}
+
+test "ET all issued gear is reachable from number banks" {
+    for role in 1..6u64 {
+        let s = et_scene(role.to_u8(),1)?
+        let p = s.people[0].p
+        let found: u64 = 0
+        for slot in 1..9u64 {
+            for _ in 0..8 {
+                let w = wire.et_select(p,slot.to_u8())
+                if w == 0 { break }
+                found |= 1u64 << w.to_u64()
+                p.weapon = w
+            }
+        }
+        assert found == p.owned
+    }
+}
+
+test "ET mixed 64-player deathmatch keeps inventory and meters isolated" {
+    let s = et_scene(1,3)?
+    for id in 2..65u64 {
+        s.join(id.to_u16())
+        s.people[id-1].next_role = ((id-1)%5+1).to_u8()
+        s.spawn(id-1)
+    }
+    for i in 0..64u64 {
+        s.people[i].b.x = (i%8).to_f32()*512.0
+        s.people[i].b.y = (i/8).to_f32()*512.0
+        s.people[i].cmd.yaw = 45.0
+        s.people[i].stamina = (i*16).to_u16()
+        s.people[i].ability = s.now+i*32
+    }
+    for tick in 0..256u64 {
+        if tick%16 == 0 {
+            for i in 0..64u64 {
+                s.input((i+1).to_u16(),wire.pack(wire.GameInput { seq: tick.to_u32()+1, yaw: 45.0,
+                    buttons: if i%2 == 0 { 513 } else { 65 } }))
+            }
+        }
+        s.tick()
+        if tick%4 != 0 { continue }
+        let packet = s.snapshot()
+        assert packet.len() <= wire.GAME_LIMIT
+        let .Some(frame) = wire.decode_frame(packet) else { assert false; return }
+        assert frame.players.len() == 64
+        for i in 0..64u64 {
+            let p = frame.players[i]
+            // The dead name their killer in place of what they carried.
+            if p.health == 0 { assert p.owned&0xffff <= 64; continue }
+            assert p.owned & 33554430 == s.people[i].p.owned & 33554430
+            assert wire.et_stamina(p) >= s.people[i].stamina && wire.et_stamina(p) <= s.people[i].stamina+3
+        }
+    }
+}
+
+test "ET reload transfers only available reserve and never refills frags" {
+    let s = et_scene(1,3)?
+    s.people[0].rounds[3] = 12
+    s.people[0].et.reserve[3] = 5
+    s.people[0].cmd.buttons = 256
+    s.fire(0)
+    assert s.people[0].reload > s.now
+    s.now = s.people[0].reload
+    s.fire(0)
+    assert s.people[0].rounds[3] == 17 && s.people[0].et.reserve[3] == 0 && s.people[0].reload == 0
+    s.people[0].p.weapon = 9
+    s.people[0].rounds[9] = 0
+    s.people[0].cmd.buttons = 320
+    s.fire(0)
+    assert s.people[0].charge == 0 && s.people[0].reload == 0 && s.missiles.is_empty()
+}
+
+test "ET medic supply restores reserve and engineer carries extra frags" {
+    let s = et_scene(2,4)?
+    assert s.people[0].rounds[9] == 1 && s.people[0].et.reserve[4] == 0
+    assert s.people[0].et_supply(true)
+    let .Some(frame) = wire.decode_frame(s.snapshot()) else { assert false; return }
+    assert wire.et_reserve(frame.players[0]) == 30
+    s.people[0].next_role = 3
+    s.spawn(0)
+    assert s.people[0].rounds[9] == 4 && s.people[0].et.reserve[4] == 30
+    for _ in 0..4u64 { s.people[0].et_supply(true) }
+    assert s.people[0].et.reserve[4] == 90 && s.people[0].rounds[9] == 8 && !s.people[0].et_supply(false)
+}
+
+test "ET hit confirmation expires and ignores self damage" {
+    let s = et_scene(5,10)?
+    s.join(2)
+    s.people[1].b.x = 512.0
+    for f in mut s.people { f.et.shield = 0 }
+    s.people[0].b.ground = true
+    s.people[0].cmd.buttons = 192; s.people[0].et.glass = true; s.people[0].cmd.pitch = -0.2
+    s.damage(0,0,1)
+    assert s.people[0].et_feedback(s.now) == 0
+    s.fire(0)
+    let .Some(frame) = wire.decode_frame(s.snapshot()) else { assert false; return }
+    assert frame.players[0].flags&1024 != 0 && frame.players[1].health == 0
+    assert s.people[0].et_feedback(s.now+32) == 0
+    s.spawn(1); s.people[1].et.shield = 0
+    s.damage(1,0,16)
+    assert s.people[0].et_feedback(s.now+32) == 0
+    s.now += 64
+    s.damage(1,0,16)
+    assert s.people[0].et_feedback(s.now) == 256
+}
+
+test "ET deployment locks feet, excludes airborne mortar and preserves jump momentum" {
+    let s = et_scene(1,8)?
+    s.people[0].cmd.buttons = 192
+    s.fire(0)
+    assert s.people[0].timing.windup == 0
+    let b = s.people[0].b
+    b.vx = 256.0
+    assert wire.et_move(mut b,8,721,1024) == 224 && b.vx == 256.0
+    b.ground = true
+    assert wire.et_move(mut b,8,721,1024) == 224 && b.vx == 0.0
+    s.people[0].b = b
+    s.people[0].et.hot = false
+    s.fire(0)
+    assert s.people[0].timing.windup == s.now+96
+}
+
+test "ET MG reserve and barrel heat survive the same snapshot" {
+    let s = et_scene(1,6)?
+    s.fire(0)
+    let .Some(frame) = wire.decode_frame(s.snapshot()) else { assert false; return }
+    let p = frame.players[0]
+    assert wire.et_reserve(p) == 0 && wire.et_heat(p) > 0 && wire.et_fuse(p) == 0
+}
+
+test "ET spent gear remembers the previous primary and respects manual switches" {
+    let s = et_scene(1,4)?
+    s.people[0].et_actions(s.now,0)
+    s.people[0].p.weapon = 9
+    s.people[0].rounds[9] = 0
+    s.people[0].et_actions(s.now,0)
+    assert s.people[0].requested == 4
+    s.people[0].requested = 14
+    s.people[0].et_actions(s.now,0)
+    assert s.people[0].requested == 14
+    s.people[0].requested = 0
+    s.people[0].p.weapon = 4
+    s.people[0].rounds[4] = 0
+    s.people[0].et_actions(s.now,0)
+    assert s.people[0].requested == 0
+    s.people[0].et.reserve[4] = 0
+    s.people[0].et_actions(s.now,0)
+    assert s.people[0].requested == 14
+}
+
+test "ET aim settles, opens with recoil and turning, and steadies when low" {
+    let s = et_scene(1,3)?
+    s.people[0].b.ground = true
+    s.fire(0)
+    let first = s.people[0].et.aim
+    assert first >= 45.0 && first <= 72.0
+    // 200 a second over a weight of 0.6: gone in a fifth of a second.
+    for n in 1..33u64 { s.people[0].et_steady(s.now+n) }
+    assert s.people[0].et.aim == 0.0
+    let standing = s.people[0]
+    for n in 1..33u64 { standing.cmd.yaw += 3.0; standing.et_steady(s.now+n) }
+    assert standing.et.aim > 100.0
+    let low = s.people[0]
+    low.et.aim = 255.0
+    let tall = low.clone()
+    low.b.duck = true
+    low.et_steady(s.now+64); tall.et_steady(s.now+64)
+    assert low.et.aim < tall.et.aim
+}
+
+test "ET spread follows FireWeapon for stance, air, bracing and scopes" {
+    let s = et_scene(1,6)?
+    let f = s.people[0]
+    let g = gun(2,6)
+    f.b.ground = true
+    f.et.aim = 255.0
+    let (x,y) = f.et_pattern(g,s.now)
+    assert std.f32.abs(x) <= 0.30518 && std.f32.abs(y) <= 0.30518
+    f.b.duck = true
+    let (a,b) = f.et_pattern(g,s.now)
+    assert std.f32.abs(a-x*0.6) < 0.0001 && std.f32.abs(b-y*0.6) < 0.0001
+    f.cmd.buttons = 128
+    let (u,v) = f.et_pattern(g,s.now)
+    assert std.f32.abs(u-x*0.05) < 0.0001 && std.f32.abs(v-y*0.05) < 0.0001
+    f.cmd.buttons = 0; f.b.duck = false; f.b.ground = false
+    assert std.f32.abs(f.et_pattern(g,s.now).0-x*2.0) < 0.0001
+    f.b.ground = true; f.p.weapon = 10; f.cmd.buttons = 128; f.et.aim = 0.0
+    assert f.et_pattern(firing_gun(2,10,128),s.now) == (0.0,0.0)
+}
+
+test "ET damage halves with distance and the first head shot costs a helmet" {
+    let s = et_scene(1,3)?
+    s.join(2)
+    assert s.et_wound(0,1,18,1000.0,false) == 18
+    assert s.et_wound(0,1,18,2500.0,false) == 9
+    assert s.et_wound(0,1,18,1000.0,true) == 40
+    assert s.et_wound(0,1,18,1000.0,true) == 50
+    assert s.et_wound(0,1,18,2500.0,true) == 10
+    s.people[0].p.weapon = 10
+    s.people[0].et.glass = true
+    s.people[1].et.bareheaded = false
+    assert s.et_wound(0,1,50,4000.0,true) == 100
+    // An MG42 is no head shot weapon.
+    s.people[0].p.weapon = 6
+    assert s.et_wound(0,1,18,100.0,true) == 18
+}
+
+test "ET jump costs stamina only on takeoff and lock survives a snapshot" {
+    let s = et_scene(1,3)?
+    let floor = std.bytes.Bytes.new()
+    floor.push_u32_le(6)
+    let planes: [f32; 24] = [-1.0,0.0,0.0,1024.0, 1.0,0.0,0.0,1024.0, 0.0,-1.0,0.0,1024.0, 0.0,1.0,0.0,1024.0, 0.0,0.0,-1.0,64.0, 0.0,0.0,1.0,0.0]
+    for x in planes { floor.push_u32_le(x.to_bits()) }
+    s.terrain = wire.Terrain.new(floor)?
+    s.input(1,wire.pack(wire.GameInput { seq: 1, buttons: 16 }))
+    s.tick()
+    assert s.people[0].b.vz > 256.0 && s.people[0].stamina == 896
+    let .Some(frame) = wire.decode_frame(s.snapshot()) else { assert false; return }
+    assert wire.et_jump_delay(frame.players[0]) == 109
+    s.input(1,wire.pack(wire.GameInput { seq: 2 }))
+    for _ in 0..107 { s.tick() }
+    s.input(1,wire.pack(wire.GameInput { seq: 3, buttons: 16 }))
+    s.tick()
+    assert s.people[0].b.ground && s.people[0].b.et_jump == 1 && s.people[0].stamina == 939
+    s.tick()
+    assert !s.people[0].b.ground && s.people[0].b.et_jump == 109 && s.people[0].stamina == 811
+}
+
+test "ET stance replay uses the snapshot and guards firing during a lean" {
+    let s = et_scene(1,3)?
+    for _ in 0..26u64 { let _ = s.terrain.et_stance(mut s.people[0].b,0.0,3,4096) }
+    let b = s.people[0].b
+    assert b.et_lean > 27.0
+    let .Some(frame) = wire.decode_frame(s.snapshot()) else { assert false; return }
+    let copy = wire.Body { x: 0.0, y: 0.0, z: 0.0 }
+    wire.et_restore(mut copy,frame.players[0].armor)
+    assert std.f32.abs(copy.et_lean-b.et_lean) <= 0.125
+    s.people[0].cmd.buttons = 64
+    s.fire(0)
+    assert s.people[0].rounds[3] == 30
+    let buttons = s.terrain.et_stance(mut copy,0.0,3,1024)
+    assert buttons&32 != 0 && copy.et_prone && copy.eye(2) == 16.0
+    for _ in 0..96u64 { let _ = s.terrain.et_stance(mut copy,0.0,3,0) }
+    assert copy.et_prone
+    let _ = s.terrain.et_stance(mut copy,0.0,3,0)
+    assert !copy.et_prone
+}
+
+test "ET hull, head and prone legs are where the original server has them" {
+    let s = et_scene(1,3)?
+    s.join(2)
+    let owner = s.people[0].score
+    let ray = wire.GameShot { x: 0.0, y: 0.0, z: 64.0, vx: 256.0 }
+    // Beside the head is still the hull, and a lean moves neither.
+    s.people[1].b = wire.Body { x: 128.0, y: 0.0, z: 0.0, et_lean: 28.0 }
+    let pose = s.people[1].pose_at(0)
+    assert s.trace(ray,owner,1.0).1 == 1 && et_headshot(ray,pose,s.trace(ray,owner,1.0).0)
+    ray.y = -12.0
+    assert s.trace(ray,owner,1.0).1 == 1 && !et_headshot(ray,pose,s.trace(ray,owner,1.0).0)
+    ray.y = -28.0
+    assert s.trace(ray,owner,1.0).1 == 2
+    // Lying down: forty high, the head 24 ahead, the legs 32 behind.
+    s.people[1].b = wire.Body { x: 128.0, y: 0.0, z: 0.0, et_prone: true, duck: true }
+    s.people[1].cmd.yaw = 90.0
+    ray.y = 24.0; ray.z = 12.0
+    assert s.trace(ray,owner,1.0).1 == 1 && et_headshot(ray,s.people[1].pose_at(0),s.trace(ray,owner,1.0).0)
+    ray.y = -40.0; ray.z = 5.0
+    assert s.trace(ray,owner,1.0).1 == 1
+    ray.z = 20.0
+    assert s.trace(ray,owner,1.0).1 == 2
+    ray.y = 0.0; ray.z = 38.0
+    assert s.trace(ray,owner,1.0).1 == 1
+}
+
+test "ET blast is measured to the middle, spares nobody and pushes only others" {
+    let s = et_scene(1,9)?
+    s.join(2)
+    for f in mut s.people { f.et.shield = 0 }
+    for i in 0..2u64 { s.people[i].b = wire.Body { x: 100.0, y: 0.0, z: 0.0, ground: true }; s.people[i].p.health = 1000 }
+    let a = wire.GameShot { id: 1, weapon: 9, x: 0.0, y: 0.0, z: 1.0 }
+    s.et_blast(Missile { shot: a, owner: s.people[0].score, expires: 0, damage: 250 },2)
+    // 250 by one less 102.6 of 250.
+    assert s.people[0].p.health == 853 && s.people[1].p.health == 853
+    assert s.people[0].b.vx == 0.0 && std.f32.abs(s.people[1].b.vx-665.0) < 2.0 && std.f32.abs(s.people[1].b.vz-313.0) < 2.0
+    assert s.people[1].b.et_push == 25
+}
+
+test "ET mortar shell leaves through the sky, comes back, or is forgotten beside the map" {
+    let s = et_scene(1,8)?
+    // A floor under half the way, and a sky over all of it.
+    let boxes = std.bytes.Bytes.new()
+    for (lo,hi,far) in [(-64.0f32,0.0f32,4096.0f32),(960.0,1024.0,8192.0)] {
+        boxes.push_u32_le(6)
+        for x in [-1.0f32,0.0,0.0,1024.0, 1.0,0.0,0.0,far, 0.0,-1.0,0.0,1024.0, 0.0,1.0,0.0,1024.0, 0.0,0.0,-1.0,-lo, 0.0,0.0,1.0,hi] { boxes.push_u32_le(x.to_bits()) }
+    }
+    s.terrain = wire.Terrain.new(boxes.view_of())?
+    s.ground = s.terrain.et_ground(boxes.view_of(),[0,0,0,0,0,0,32,32,32,32,32,32])?
+    let climb = wire.GameShot { id: 1, weapon: 8, x: 0.0, y: 0.0, z: 40.0, vx: 800.0, vz: 1600.0 }
+    s.missiles.push(Missile { shot: climb, owner: 0, expires: 100000, damage: 400 })
+    let (left,last) = (false,climb)
+    while !s.missiles.is_empty() && s.now < 2000 { last = s.missiles[0].shot; if last.z > 1500.0 { left = true }; s.now += 1; s.fly() }
+    assert left && s.missiles.is_empty() && last.x > 3100.0 && last.x < 3300.0 && last.z < 32.0
+    s.now = 128; climb.vx = 3000.0
+    s.missiles.push(Missile { shot: climb, owner: 0, expires: 100000, damage: 400 })
+    for _ in 0..1280u64 { s.now += 1; s.fly() }
+    assert s.missiles.is_empty()
+}
+
+test "ET fire takes its time to arrive and burns on for two seconds" {
+    let s = et_scene(1,7)?
+    let floor = std.bytes.Bytes.new()
+    floor.push_u32_le(6)
+    let planes: [f32; 24] = [-1.0,0.0,0.0,1024.0, 1.0,0.0,0.0,1024.0, 0.0,-1.0,0.0,1024.0, 0.0,1.0,0.0,1024.0, 0.0,0.0,-1.0,64.0, 0.0,0.0,1.0,0.0]
+    for x in planes { floor.push_u32_le(x.to_bits()) }
+    s.terrain = wire.Terrain.new(floor)?
+    s.join(2)
+    s.people[0].b.ground = true
+    s.people[1].b = wire.Body { x: 250.0, y: 0.0, z: 0.0, ground: true }; s.people[1].p.health = 1000; s.people[1].et.shield = 0
+    let (first,last) = (0u64,0u64)
+    for n in 0..640u64 {
+        for f in mut s.people { f.last = s.now }
+        if n == 26 { s.people[0].cmd.buttons = 0 }
+        let had = s.people[1].p.health
+        s.tick()
+        if s.people[1].p.health < had { if first == 0 { first = n }; last = n }
+    }
+    assert first > 24 && first < 64 && last > 256
+    assert s.people[1].p.health < 900 && s.people[1].p.health > 700 && s.people[0].p.health == 100
+}
+
+test "ET server impact stops on the rewound head and expires without a missile" {
+    let s = et_scene(5,10)?
+    s.join(2)
+    s.people[1].b.x = 512.0
+    s.people[0].b.ground = true
+    s.people[0].cmd.buttons = 192; s.people[0].et.glass = true
+    s.fire(0)
+    let .Some(frame) = wire.decode_frame(s.snapshot()) else { assert false; return }
+    assert frame.shots.len() == 1 && frame.shots[0].weapon == 30
+    assert frame.shots[0].x == 494.0 && frame.shots[0].vx == 0.0
+    assert s.missiles.is_empty()
+    s.now += 8
+    let .Some(next) = wire.decode_frame(s.snapshot()) else { assert false; return }
+    assert next.shots.is_empty()
+}
+
+test "ET soldiers carry one main gun of their side, chosen in the limbo menu" {
+    let s = et_scene(1,4)?
+    assert s.people[0].p.owned == (1u64<<4)|(1u64<<1)|(1u64<<14)|(1u64<<9)
+    assert s.people[0].rounds[4] == 30 && s.people[0].et.reserve[4] == 60 && s.people[0].et.reserve[14] == 24
+    // Before the first shot a new choice is handed over on the spot.
+    s.people[0].requested = 6
+    s.people[0].et_actions(s.now,0)
+    assert s.people[0].p.weapon == 6 && s.people[0].p.owned&(1u64<<4) == 0
+    // After it, the choice waits for the next life. The other side's gun never comes.
+    s.people[0].et.fired = true
+    s.people[0].requested = 5
+    s.people[0].et_actions(s.now,0)
+    assert s.people[0].p.weapon == 6
+    s.spawn(0)
+    assert s.people[0].p.weapon == 5
+    s.people[0].requested = 3
+    s.people[0].et_actions(s.now,0)
+    s.spawn(0)
+    assert s.people[0].p.weapon == 4
+    s.people[0].next_skin = 6
+    s.spawn(0)
+    assert s.people[0].p.weapon == 3 && s.people[0].p.owned&(1u64<<2) != 0
+}
+
+test "ET soldiers step by surface and pay for a long fall" {
+    let s = et_scene(1,4)?
+    // One slab: stone all round, snow on top.
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(6)
+    let planes: [(f32,f32,f32,f32);6] = [(1.0,0.0,0.0,4096.0),(-1.0,0.0,0.0,4096.0),(0.0,1.0,0.0,4096.0),(0.0,-1.0,0.0,4096.0),(0.0,0.0,1.0,0.0),(0.0,0.0,-1.0,64.0)]
+    for p in planes { for v in [p.0,p.1,p.2,p.3] { b.push_u32_le(v.to_bits()) } }
+    let kinds: Vec<u8> = [0,0,0,0,6,0]
+    s.terrain = wire.Terrain.new(b.view_of())?
+    s.ground = s.terrain.et_ground(b.view_of(),kinds)?
+    s.people[0].b = wire.Body { x: 0.0, y: 0.0, z: 0.03125, ground: true }
+    s.people[0].cmd = wire.GameInput { buttons: 1 }
+    let steps = 0u64
+    let last = 0u64
+    for _ in 0..256u64 {
+        s.people[0].last = s.now
+        s.tick()
+        if s.people[0].et.tread_until != last { last = s.people[0].et.tread_until; steps += 1; assert s.people[0].et.tread == wire.ET_STEP+6 }
+    }
+    assert steps == 6
+    for quiet in [32u16,1+wire.ET_WALK] {
+        s.people[0].cmd.buttons = quiet
+        for _ in 0..128u64 { s.people[0].last = s.now; s.tick() }
+        assert s.people[0].et.tread_until == last
+    }
+    assert std.f32.abs(s.people[0].b.vx-129.0) < 1.0 && s.people[0].b.et_lean == 0.0
+    // 640 units a second at the ground is past 38.75 and short of 48.
+    s.people[0].cmd.buttons = 0
+    s.people[0].p.health = 100
+    s.people[0].b = wire.Body { x: 0.0, y: 0.0, z: 8.0, vz: -640.0 }
+    for _ in 0..8u64 { s.people[0].last = s.now; s.tick() }
+    assert s.people[0].p.health == 90 && s.people[0].et.tread == wire.ET_LAND+6
+    s.people[0].b = wire.Body { x: 0.0, y: 0.0, z: 8.0, vz: -900.0 }
+    for _ in 0..8u64 { s.people[0].last = s.now; s.tick() }
+    assert s.people[0].p.health == 0 && s.scores[0].kills == 0
+}
+
+test "ET lowers one gun before it raises the next" {
+    let s = et_scene(1,4)?
+    let f = s.people[0]
+    f.cmd.buttons = 0; f.requested = 1
+    assert !f.trigger(2,1000) && f.p.weapon == 4 && f.et.next == 1
+    f.cmd.buttons = 64
+    assert !f.trigger(2,1031) && f.p.weapon == 4
+    assert !f.trigger(2,1032) && f.p.weapon == 1 && f.et.next == 0
+    assert !f.trigger(2,1063)
+    assert f.trigger(2,1064)
+}
+
+test "ET soldiers drown after twelve seconds, a little faster each second" {
+    let s = et_scene(1,4)?
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(32); b.push_u32_le(6)
+    for p in [(1.0f32,0.0f32,0.0f32),(-1.0,0.0,0.0),(0.0,1.0,0.0),(0.0,-1.0,0.0),(0.0,0.0,1.0),(0.0,0.0,-1.0)] {
+        for v in [p.0,p.1,p.2,65536.0] { b.push_u32_le(v.to_bits()) }
+    }
+    s.terrain.et_places(b.view_of())?
+    s.people[0].p.health = 100
+    for _ in 0..1536u64 { s.people[0].last = s.now; s.tick() }
+    assert s.people[0].p.health == 100
+    for _ in 0..257u64 { s.people[0].last = s.now; s.tick() }
+    assert s.people[0].p.health == 82
+}

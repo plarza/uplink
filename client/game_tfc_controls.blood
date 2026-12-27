@@ -1,0 +1,55 @@
+namespace uplink
+
+fn tfc_controls(input: game_host.Input, p: wire.GamePlayer, mut buttons: u16, mut weapon: u8) {
+    if input.down(12) { buttons |= 8192 }
+    if input.down(3) { buttons |= 1024 }
+    if input.down(5) { buttons |= 2048 }
+    if input.down(46) { buttons |= 4096 }
+    let keys: [u16; 5] = [18,19,20,21,23]
+    let slots = wire.tfc_slots(p.role)
+    let current: u64 = 0
+    for j in 0..5u64 {
+        if slots[j] == p.weapon { current = j }
+        if slots[j] != 0 && input.down(keys[j]) { weapon = slots[j] }
+    }
+    if input.wheel == 0.0 { return }
+    for j in 1..6u64 {
+        let next = slots[(current+if input.wheel < 0.0 { j } else { 5-j })%5]
+        if next != 0 { weapon = next; return }
+    }
+}
+
+/// The keys that are orders: Z calls a medic, X discards, T sprays, H and J play dead.
+fn tfc_order(edge: u64, p: wire.GamePlayer) -> u8 {
+    if edge&(1u64<<6) != 0 { return 57 }
+    if edge&(1u64<<7) != 0 { return 58 }
+    if edge&(1u64<<17) != 0 { return wire.GOLD_SPRAY }
+    if p.role != 8 || edge&((1u64<<4)|(1u64<<38)) == 0 { return 0 }
+    if p.skin == 11 { 56 } else if edge&(1u64<<4) != 0 { 54 } else { 55 }
+}
+
+test "TFC order keys act once a press and feign for spies alone" {
+    let p = wire.GamePlayer { role: 8 }
+    assert tfc_order(1u64<<6,p) == 57 && tfc_order(1u64<<7,p) == 58 && tfc_order(0,p) == 0
+    assert tfc_order(1u64<<4,p) == 54 && tfc_order(1u64<<38,p) == 55
+    p.skin = 11
+    assert tfc_order(1u64<<38,p) == 56
+    p.role = 3
+    assert tfc_order(1u64<<4,p) == 0
+}
+
+test "TFC offhand controls preserve aim, use class slots and skip gaps in both directions" {
+    let p = wire.GamePlayer { role: 3, weapon: 3 }
+    let buttons: u16 = 64
+    let w: u8 = 0
+    tfc_controls(game_host.Input { keys: (1u64<<3)|(1u64<<5)|(1u64<<23) },p,mut buttons,mut w)
+    assert buttons == 3136 && w == 6
+    tfc_controls(game_host.Input { wheel: -1.0 },p,mut buttons,mut w)
+    assert w == 6
+    p.weapon = 1
+    tfc_controls(game_host.Input { wheel: 1.0 },p,mut buttons,mut w)
+    assert w == 6
+    p.role = 9
+    tfc_controls(game_host.Input { keys: 1u64<<18 },p,mut buttons,mut w)
+    assert w == 17
+}

@@ -1,0 +1,237 @@
+namespace uplinkd
+
+fn Sim.trigger_brush(mut s: Sim, index: u64) {
+    let i = index
+    // A target can point back to its own activator. Never traverse a cycle twice.
+    for _ in 0..s.terrain.movers.len() {
+        if i >= s.terrain.movers.len() { return }
+        let m = s.terrain.movers[i]
+        if m.until > s.now || m.state.broken || m.state.rate*m.way() > 0.0 { return }
+        m.activated = true
+        if m.kind == 6 || m.kind == 13 || m.kind == 16 { m.state.broken = true }
+        else if m.kind == 8 { m.until = if m.wait < 0.0 { std.u64.MAX } else { s.now+std.num.max(1,(m.wait*128.0).to_u64()) } }
+        else { m.state.rate = m.step*m.way() }
+        s.terrain.movers[i] = m
+        if m.kind != 8 && m.kind != 6 { return }
+        i = m.target.to_u64()
+    }
+}
+
+fn Sim.strike_brush(mut s: Sim, shot: wire.GameShot, fraction: f32, damage: u16) {
+    let .Some(i) = s.terrain.mover_hit(shot,fraction) else { return }
+    let m = s.terrain.movers[i]
+    if (m.kind == 13 && m.flags&128 == 0) || m.state.broken { return }
+    if s.game == 0 && m.kind == 1 && m.health <= 0.0 { s.q3_knock(i); return }
+    if m.kind != 6 && m.health <= 0.0 { return }
+    s.terrain.movers[i].health = std.f32.max(0.0,m.health-damage.to_f32())
+    if s.terrain.movers[i].health == 0.0 { s.trigger_brush(i) }
+}
+
+/// Platforms and pendulums that never rest and never wait: whoever is in the
+/// way is shoved along, or crushed where there is no room (G_MoverPush).
+fn Sim.swing_brush(mut s: Sim, i: u64) {
+    let m = s.terrain.movers[i]
+    m.previous = m.state.phase
+    m.state.phase = m.swing(s.now)
+    m.state.rate = m.swing(s.now+1)-m.state.phase
+    s.terrain.movers[i].state.broken = true
+    let crushed: Vec<u64> = []
+    for j in 0..s.people.len() {
+        if s.people[j].p.health == 0 || !s.terrain.blocked(m,s.people[j].b,s.game) { continue }
+        let b = s.people[j].b
+        if s.terrain.shove(m,mut b,s.game) { s.people[j].b = b; continue }
+        // Where they were may still do, once the brush has gone by.
+        s.terrain.movers[i] = m
+        if !s.terrain.fits(b,s.game) { crushed.push(j) }
+        s.terrain.movers[i].state.broken = true
+    }
+    s.terrain.movers[i] = m
+    for j in crushed {
+        let owner = s.people[j].score
+        s.damage(j,owner,if s.game == 0 { 9999 } else { std.f32.clamp(m.damage,1.0,9999.0).to_u16() })
+    }
+}
+
+/// A box of any two sides against the map: squares of its narrow side, edge to
+/// edge along the wide one, are together exactly that box.
+fn Sim.crate_sweep(s: Sim, p: wire.Axis3, d: wire.Axis3, hx: f32, hy: f32, tall: f32) -> wire.Contact3 {
+    let half = std.f32.min(hx,hy)
+    let slack = std.f32.max(hx,hy)-half
+    let n = std.num.max(1,std.f32.ceil(slack/std.f32.max(half,1.0)).to_u64())
+    let best = s.terrain.sweep(p,d,half,tall,wire.STOPS_SHOT)
+    if slack < 0.03125 { return best }
+    for i in 0..n+1 {
+        let off = slack*(2.0*i.to_f32()/n.to_f32()-1.0)
+        let c = s.terrain.sweep(wire.xyz(p.x+(if hx > hy { off } else { 0.0 }),p.y+(if hy > hx { off } else { 0.0 }),p.z),d,half,tall,wire.STOPS_SHOT)
+        if c.inside { return c }
+        if c.f < best.f { best = c }
+    }
+    best
+}
+
+/// CPushable: a crate takes on the pace of whoever walks into it, falls, and
+/// comes to rest by itself. As in the original it carries nobody along.
+fn Sim.push_crates(mut s: Sim) {
+    for i in 0..s.terrain.movers.len() {
+        let m = s.terrain.movers[i]
+        if m.kind != 13 || m.state.broken { continue }
+        let k = m.target.to_u64()
+        if k+1 >= s.terrain.movers.len() { continue }
+        let speed = 4096.0f32*128.0
+        let (vx,vy,vz) = (m.state.rate*speed,s.terrain.movers[k].state.rate*speed,s.terrain.movers[k+1].state.rate*speed)
+        let (hx,hy) = ((m.hi.x-m.lo.x)*0.5-0.125,(m.hi.y-m.lo.y)*0.5-0.125)
+        let tall = m.hi.z-m.lo.z
+        let foot = wire.xyz((m.lo.x+m.hi.x)*0.5+m.shift.x,(m.lo.y+m.hi.y)*0.5+m.shift.y,m.lo.z+m.shift.z)
+        let pushed = false
+        for f in s.people {
+            let b = f.b
+            if f.p.health == 0 || !b.ground || f.cmd.buttons&15 == 0 { continue }
+            let (dx,dy) = (foot.x-b.x,foot.y-b.y)
+            let (gx,gy) = ((m.hi.x-m.lo.x)*0.5+18.5,(m.hi.y-m.lo.y)*0.5+18.5)
+            if std.f32.abs(dx) > gx || std.f32.abs(dy) > gy || b.z >= foot.z+tall-1.0 || b.z+b.height(s.game) <= foot.z { continue }
+            // Through the nearer face, whichever way the keys say to go.
+            let (c,sn) = (std.f32.cos(f.cmd.yaw*0.01745329252),std.f32.sin(f.cmd.yaw*0.01745329252))
+            let ahead: f32 = if f.cmd.buttons&1 != 0 { 1.0 } else if f.cmd.buttons&2 != 0 { -1.0 } else { 0.0 }
+            let right: f32 = if f.cmd.buttons&8 != 0 { 1.0 } else if f.cmd.buttons&4 != 0 { -1.0 } else { 0.0 }
+            let (wx,wy) = (c*ahead+sn*right,sn*ahead-c*right)
+            let pace = std.f32.max(0.0,400.0-m.speed)*0.5
+            if std.f32.abs(dx)/gx > std.f32.abs(dy)/gy { if wx*dx > 0.0 { vx = wx*pace; pushed = true } }
+            else if wy*dy > 0.0 { vy = wy*pace; pushed = true }
+        }
+        if !pushed { vx *= 0.90625; vy *= 0.90625; if vx*vx+vy*vy < 16.0 { vx = 0.0; vy = 0.0 } }
+        s.terrain.movers[i].state.broken = true
+        let floor = s.crate_sweep(wire.xyz(foot.x,foot.y,foot.z+0.125),wire.xyz(0.0,0.0,-0.25),hx,hy,tall-0.25)
+        if floor.inside && (vx != 0.0 || vy != 0.0) {
+            // A map's bounds are a unit wider than the brush: it may start in the floor.
+            for lift in [1.0f32,2.0] {
+                let clear = s.crate_sweep(wire.xyz(foot.x,foot.y,foot.z+lift+0.125),wire.xyz(0.0,0.0,-0.25),hx,hy,tall-0.25)
+                if !clear.inside { foot.z += lift; floor = clear; break }
+            }
+        }
+        if floor.f < 1.0 && !floor.inside { vz = 0.0 } else { vz = std.f32.max(-2000.0,vz-6.25) }
+        if vx == 0.0 && vy == 0.0 && vz == 0.0 {
+            s.terrain.movers[i].state.broken = false
+            s.terrain.movers[i].state.rate = 0.0; s.terrain.movers[k].state.rate = 0.0; s.terrain.movers[k+1].state.rate = 0.0
+            continue
+        }
+        let step = [vx*0.0078125,vy*0.0078125,vz*0.0078125]
+        for a in 0..3u64 {
+            if step[a] == 0.0 { continue }
+            let d = wire.xyz(if a == 0 { step[0] } else { 0.0 },if a == 1 { step[1] } else { 0.0 },if a == 2 { step[2] } else { 0.0 })
+            let hit = s.crate_sweep(wire.xyz(foot.x,foot.y,foot.z+0.125),d,hx,hy,tall-0.25)
+            let go = if hit.inside { 0.0f32 } else { hit.f }
+            let to = wire.xyz(foot.x+d.x*go,foot.y+d.y*go,foot.z+d.z*go)
+            for f in s.people {
+                if f.p.health == 0 { continue }
+                if std.f32.abs(to.x-f.b.x) < (m.hi.x-m.lo.x)*0.5+16.0 && std.f32.abs(to.y-f.b.y) < (m.hi.y-m.lo.y)*0.5+16.0 &&
+                    to.z < f.b.z+f.b.height(s.game) && to.z+tall > f.b.z+0.5 && (to.x-foot.x)*(f.b.x-foot.x)+(to.y-foot.y)*(f.b.y-foot.y)+(to.z-foot.z)*(f.b.z-foot.z) > 0.0 { go = 0.0; to = foot; break }
+            }
+            if go < 1.0 { if a == 0 { vx = 0.0 } else if a == 1 { vy = 0.0 } else { vz = 0.0 } }
+            foot = to
+        }
+        let rest = wire.xyz((m.lo.x+m.hi.x)*0.5,(m.lo.y+m.hi.y)*0.5,m.lo.z)
+        s.terrain.movers[i].state = wire.MoverState { id: m.state.id, phase: std.f32.clamp((foot.x-rest.x)/4096.0,-1.0,1.0), rate: vx/speed }
+        s.terrain.movers[k].state.phase = std.f32.clamp((foot.y-rest.y)/4096.0,-1.0,1.0)
+        s.terrain.movers[k].state.rate = vy/speed
+        s.terrain.movers[k+1].state.phase = std.f32.clamp((foot.z-rest.z)/4096.0,-1.0,1.0)
+        s.terrain.movers[k+1].state.rate = vz/speed
+        s.terrain.settle_crates()
+    }
+}
+
+/// Counter-Strike and Team Fortress ask for the use key on buttons and on some
+/// doors. Touching those does nothing.
+fn used_only(m: wire.Mover, game: u8) -> bool {
+    (game == 1 || game == 3) && (if m.kind == 7 { m.flags&256 == 0 } else { (m.kind == 1 || m.kind == 4) && m.flags&256 != 0 })
+}
+
+/// CBasePlayer::PlayerUse: of all that can be used within 64 units, what is looked at most squarely.
+fn Sim.use_brushes(mut s: Sim) {
+    if s.game != 1 && s.game != 3 { return }
+    for j in 0..s.people.len() {
+        let f = s.people[j]
+        if f.p.health == 0 || f.pressed&16384 == 0 { continue }
+        let eye = f.b.eye(s.game)
+        let (yaw,pitch) = (f.cmd.yaw*0.01745329252,f.cmd.pitch*0.01745329252)
+        let look = wire.xyz(std.f32.cos(yaw)*std.f32.cos(pitch),std.f32.sin(yaw)*std.f32.cos(pitch),std.f32.sin(pitch))
+        let (best,found) = (0.7f32,std.u64.MAX)
+        for i in 0..s.terrain.movers.len() {
+            let m = s.terrain.movers[i]
+            if m.state.broken || !used_only(m,s.game) { continue }
+            let at = m.local(wire.xyz(f.b.x,f.b.y,f.b.z+36.0),m.state.phase)
+            // To the nearest corner of the brush, from the body and from the eye.
+            let near = wire.xyz(std.f32.clamp(at.x,m.lo.x,m.hi.x)-at.x,std.f32.clamp(at.y,m.lo.y,m.hi.y)-at.y,std.f32.clamp(at.z,m.lo.z,m.hi.z)-at.z)
+            if near.dot(near) > 4096.0 { continue }
+            let from = m.local(wire.xyz(f.b.x,f.b.y,eye),m.state.phase)
+            let to = wire.xyz(std.f32.clamp(from.x,m.lo.x,m.hi.x)-from.x,std.f32.clamp(from.y,m.lo.y,m.hi.y)-from.y,std.f32.clamp(from.z,m.lo.z,m.hi.z)-from.z)
+            let far = std.f32.sqrt(to.dot(to))
+            let square = if far < 0.03125 { 1.0f32 } else { to.dot(look)/far }
+            if square > best { best = square; found = i }
+        }
+        if found < s.terrain.movers.len() { s.trigger_brush(found) }
+    }
+}
+
+fn Sim.move_brushes(mut s: Sim) {
+    if s.terrain.movers.is_empty() { return }
+    s.use_brushes()
+    for i in 0..s.terrain.movers.len() {
+        let m = s.terrain.movers[i]
+        if m.state.broken || m.kind == 6 { continue }
+        if m.swings() { s.swing_brush(i); continue }
+        if m.kind == 15 { s.et_door(i); continue }
+        if m.kind == 17 { s.et_slide(i); continue }
+        if m.kind == 19 { s.et_track(i); continue }
+        if m.kind >= 11 { continue }
+        let automatic = m.kind == 3 || m.kind == 5
+        let touch = false
+        let way = m.way()
+        let home = if way > 0.0 { m.state.phase <= 0.0 } else { m.state.phase >= 1.0 }
+        let there = if way > 0.0 { m.state.phase >= 1.0 } else { m.state.phase <= 0.0 }
+        // Walking up to a door that stands open must not shut it.
+        if way > 0.0 && !automatic && !m.linked && m.health <= 0.0 && !used_only(m,s.game) {
+            for f in s.people {
+                if f.p.health > 0 && m.near(f.b,if m.kind == 1 || m.kind == 4 { 64.0 } else { 16.0 }) { touch = true; break }
+            }
+        }
+        if m.kind == 8 {
+            if touch { s.trigger_brush(i) }
+            continue
+        }
+        if automatic && m.linked && !m.activated { continue }
+        if m.kind == 5 { m.state.rate = m.step }
+        else if touch && !there && (m.kind != 2 || (m.state.phase == 0.0 && s.now >= m.until)) { m.state.rate = m.step }
+        else if m.state.rate == 0.0 && s.now >= m.until {
+            if there && m.wait >= 0.0 && (!touch || m.kind == 2) { m.state.rate = -m.step*way }
+            else if automatic && home { m.state.rate = m.step }
+        }
+        let moving = m.state.rate != 0.0
+        m.advance()
+        if moving {
+            // The proposed pose is not published until every passenger fits.
+            let barrier = s.terrain.movers[i]
+            s.terrain.movers[i].state.broken = true
+            let blocked = s.people.len()
+            for j in 0..s.people.len() {
+                if s.people[j].p.health > 0 && s.terrain.blocked(m,s.people[j].b,s.game) { blocked = j; break }
+            }
+            s.terrain.movers[i] = barrier
+            if blocked < s.people.len() {
+                if m.damage > 0.0 && s.now%16 == 0 {
+                    let owner = s.people[blocked].score
+                    s.damage(blocked,owner,std.f32.min(m.damage,65535.0).to_u16())
+                }
+                m.state.rate = if m.state.phase > m.previous { -m.step } else { m.step }
+                m.state.phase = m.previous
+                s.terrain.movers[i] = m
+                continue
+            }
+        }
+        let arrived = moving && m.state.rate == 0.0
+        if arrived { m.until = s.now+(std.f32.max(0.0,m.wait)*128.0).to_u64() }
+        s.terrain.movers[i] = m
+        if arrived && m.state.phase == (if way > 0.0 { 1.0 } else { 0.0 }) { s.trigger_brush(m.target.to_u64()) }
+    }
+    s.push_crates()
+    for f in mut s.people { if f.p.health != 0 { s.terrain.carry(mut f.b,s.game) } }
+}

@@ -94,6 +94,7 @@ fn App.setup(mut a: App) { a.save = true; a.sounds.push(.Setup { capture: a.set.
 
 /// Forgets who was there.
 fn App.lose(mut a: App, i: u64) {
+    a.conns[i].reset_games()
     let id = a.conns[i].id
     let room = if a.conns[i].before_call != 0 { a.conns[i].before_call } else { a.conns[i].here() }
     if a.conns[i].channel(room) is .Some(ch) { a.conns[i].back = ch.room.name.clone() }
@@ -148,6 +149,16 @@ pub fn App.aim_voice(mut a: App) {
 pub fn App.net_news(mut a: App, conn: u32, move news: net.News) {
     let .Some(i) = a.conn(conn) else { return }
     match news {
+        .Game { map, data } => if map == a.conns[i].arena && map != wire.NO_MAP {
+            let state: Option<wire.GameFrame> = wire.decode_frame(data)
+            if move state is .Some(frame) {
+                if a.at == i && a.set.sounds != 0 {
+                    if !a.sound_muted { if map < 256 { a.q3_sounds(i, frame) } else if map / 256 == 2 { a.et_heard(i, frame) } else if map / 256 == 3 { a.tfc_sounds(i, frame) } else if map / 256 == 1 { a.cs_sounds(i, frame) } else { game_sounds(mut a.sounds, (map / 256).to_u8(), a.conns[i].you, a.conns[i].snapshot, frame) } }
+                }
+                a.conns[i].et_count_shots(frame)
+                a.conns[i].snapshot = move frame
+            }
+        }
         .Met { key } => a.conns[i].mark.key = key
         .Failed { why, again } => if again && a.conns[i].tries > 0 { a.conns[i].stage = .Lost; a.again(i) } else { a.sound("error"); a.give_up(i, "Could not connect to ${a.conns[i].mark.name}: $why") }
         .Lost => { a.lose(i); a.write(i, "wrong", "Connection lost. Reconnecting", WRONG); a.sound("connection_lost"); a.conns[i].stage = .Lost; a.again(i) }
@@ -173,7 +184,17 @@ fn App.heard(mut a: App, i: u64, move down: wire.Down) {
     let id = a.conns[i].id
     let you = a.conns[i].you
     match down {
+        .Playing { id: who, map } => a.conns[i].membership(who, map)
+        .GameSaid { from, map, text, side, dead } => if a.conns[i].arena == map && a.conns[i].heard.len() < 64 { a.conns[i].heard.push(Heard { from, text: move text, side, dead }) }
+        .GameDenied { why, .. } => { a.conns[i].denied = move why; a.conns[i].choosing = true }
+        .Games { ready, pack } => {
+            a.conns[i].closed = games_closed(ready, pack)
+            a.orders.push(.Say { conn: id, up: .Pack { id: wire.pack_id(PACK.2) } })
+        }
         .Welcome { you: me, server, code, channels, clients } => {
+            // Servers from before the games never say more than this.
+            a.conns[i].closed = "This server needs an update for games"
+            a.conns[i].reset_games()
             a.conns[i].you = me
             a.conns[i].channels = channels
             a.conns[i].clients = clients
@@ -204,6 +225,7 @@ fn App.heard(mut a: App, i: u64, move down: wire.Down) {
             if mine { a.sound("neutral_connection_connected_currentchannel") }
         }
         .Went { id: who, why, by, reason } => {
+            a.conns[i].membership(who, wire.NO_MAP)
             let .Some(k) = a.conns[i].at(who) else { return }
             if who == you {
                 match why {

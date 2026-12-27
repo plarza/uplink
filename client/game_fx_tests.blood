@@ -1,0 +1,57 @@
+namespace gamerender
+
+test "combat fx rail and damage fire once per authoritative edge" {
+    provide { Metal } {
+        let h = History {}
+        let p = wire.GamePlayer { id: 1, health: 100, armor: 8, weapon: 7, ammo: 8 }
+        let frame = wire.GameFrame { tick: 4, players: [p] }
+        h.sample(0,1,frame,0)
+        assert h.events.is_empty()
+        frame.tick = 8
+        frame.players[0].flags = 4
+        frame.players[0].ammo = 7
+        frame.players[0].armor = 0
+        h.sample(0,1,frame,1)
+        h.sample(0,1,frame,2)
+        frame.tick = 12
+        h.sample(0,1,frame,3)
+        assert h.events.len() == 3
+        assert h.events[0].kind == 7 && h.events[1].kind == 6
+        assert h.events[2].kind == 2 && h.events[2].shot.vx == 16384.0
+    }
+}
+
+test "combat fx simultaneous missiles match by trajectory across reordering" {
+    provide { Metal } {
+        let h = History {}
+        let a = wire.GameShot { weapon: 5, id: 1, x: 64.0, vx: 1024.0 }
+        let b = wire.GameShot { weapon: 5, id: 1, x: 128.0, vx: 1024.0 }
+        let f = wire.GameFrame { tick: 8, shots: [a,b] }
+        h.sample(0,1,f,0)
+        f.tick = 12
+        f.shots[0].x = 160.0; f.shots[1].x = 96.0
+        h.sample(0,1,f,1)
+        assert h.events.len() == 4 && h.events[0].shot.vx == 96.0 && h.events[2].shot.vx == 160.0
+        f.tick = 16
+        f.shots.truncate(1); f.shots[0].x = 192.0
+        h.sample(0,1,f,2)
+        assert h.events.len() == 7 && h.events[6].kind == 5 && h.events[6].shot.x == 96.0
+    }
+}
+
+test "combat fx blindness follows local flags and resets on discontinuity" {
+    provide { Metal } {
+        let h = History {}
+        let p = wire.GamePlayer { id: 1, health: 100, flags: 64 }
+        let f = wire.GameFrame { tick: 4, players: [p] }
+        h.sample(1,1,f,0)
+        assert h.blinded
+        f.tick = 8; f.players[0].flags = 0
+        h.sample(1,1,f,1)
+        // Counter-Strike fades by its own clock, without a burst.
+        assert !h.blinded && h.events.is_empty()
+        f.tick = 128
+        h.sample(1,1,f,2)
+        assert h.events.is_empty()
+    }
+}

@@ -1,0 +1,369 @@
+namespace uplink
+
+// UPA1: little-endian magic, expanded length, XXH64 of the solid stream.
+// A short literal has its length in the tag, a long literal follows zero.
+// Matches have a 7-bit length bias and a 16-bit backward distance.
+fn archive_decode(src: [u8]) -> Option<std.bytes.Bytes> {
+    if src.len() >= 36 && std.bytes.load_u32_le(src,0) == 0x33415055 { return solid_decode(src) }
+    let r = std.bytes.Reader.new(src)
+    let .Some(magic) = r.u32_le() else { return .None }
+    let .Some(size) = r.u32_le() else { return .None }
+    let .Some(sum) = r.u64_le() else { return .None }
+    let n = size.to_u64()
+    if magic != 0x31415055 || n == 0 || n > 536870912 || n > r.remaining()*64 { return .None }
+    let out = std.bytes.Bytes.with_capacity(n)
+    while r.remaining() > 0 {
+        let .Some(tag) = r.u8() else { return .None }
+        let left = n-out.len()
+        if tag < 128 {
+            let len = tag.to_u64()
+            if tag == 0 {
+                let .Some(wide) = r.u32_le() else { return .None }
+                len = wide.to_u64()
+                if len < 128 { return .None }
+            }
+            if len > left { return .None }
+            let .Some(data) = r.take(len) else { return .None }
+            out.push_bytes(data)
+        } else {
+            let .Some(back) = r.u16_le() else { return .None }
+            let d = back.to_u64()
+            let len = tag.to_u64()-120
+            let at = out.len()
+            if d == 0 || d > at || len > left { return .None }
+            out.resize(at+len,0)
+            let done: u64 = 0
+            while done < len {
+                let chunk = std.num.min(d+done,len-done)
+                out.copy_within(at+done,at-d,chunk)
+                done += chunk
+            }
+        }
+    }
+    if out.len() != n || std.hash.xxh64(out,0) != sum { return .None }
+    .Some(move out)
+}
+
+// UPA3: lengths of the expanded records, the shared history, its directory and
+// its coded form, then range and file counts, XXH64 of the expanded records,
+// ranges (u32 end, u8 literal model), the coded history and files stored as is.
+// The directory gives each file (u16 name length, u32 size, u32 head, name).
+// Its first head bytes come from the history and the rest from the tail. A head
+// with bit 31 set repeats the file of that number. Then the directory lists long
+// repeats inside the stored parts: u32 place, u32 earlier place, u32 length, all
+// in the expanded records and in rising order.
+priv fn solid_decode(src: [u8]) -> Option<std.bytes.Bytes> {
+    let n = std.bytes.load_u32_le(src,4).to_u64()
+    let solid = std.bytes.load_u32_le(src,8).to_u64()
+    let list = std.bytes.load_u32_le(src,12).to_u64()
+    let coded = std.bytes.load_u32_le(src,16).to_u64()
+    let ranges = std.bytes.load_u32_le(src,20).to_u64()
+    let files = std.bytes.load_u32_le(src,24).to_u64()
+    let sum = std.bytes.load_u64_le(src,28)
+    let body = 36+ranges*5
+    if n == 0 || n > 536870912 || solid > n+files*4 || list > solid || ranges == 0 || ranges > 65536 || files > 65536 { return .None }
+    if body > src.len() || coded > src.len()-body { return .None }
+    let .Some(all) = history(src[36..body],src[body..body+coded],solid) else { return .None }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let from = list
+    let at: u64 = 0
+    let tail = body+coded
+    let copies: u64 = 0
+    for _ in 0..files {
+        if copies+10 > list { return .None }
+        copies += 10+std.bytes.load_u16_le(all,copies).to_u64()
+    }
+    if copies > list || (list-copies)%12 != 0 { return .None }
+    let last = copies
+    for i in 0..files {
+        if at+10 > last { return .None }
+        let width = std.bytes.load_u16_le(all,at).to_u64()
+        let size = std.bytes.load_u32_le(all,at+2)
+        let head = std.bytes.load_u32_le(all,at+6)
+        if width > last-at-10 { return .None }
+        out.push_u16_le(width.to_u16())
+        out.push_u32_le(if head >= 0x80000000u32 { head } else { size })
+        out.push_bytes(all[at+10..at+10+width])
+        at += 10+width
+        if head >= 0x80000000u32 { continue }
+        let h = head.to_u64()
+        let rest = size.to_u64()
+        if h > rest || h > solid-from || out.len()+rest > n { return .None }
+        out.push_bytes(all[from..from+h])
+        from += h
+        let stop = out.len()+rest-h
+        while out.len() < stop {
+            let next = if copies < list { std.bytes.load_u32_le(all,copies).to_u64() } else { n }
+            let here = out.len()
+            if next < here { return .None }
+            let plain = std.num.min(next,stop)-here
+            if plain > src.len()-tail { return .None }
+            out.push_bytes(src[tail..tail+plain])
+            tail += plain
+            if next >= stop { continue }
+            let from = std.bytes.load_u32_le(all,copies+4).to_u64()
+            let len = std.bytes.load_u32_le(all,copies+8).to_u64()
+            if len == 0 || len > stop-next || from+len > next { return .None }
+            out.resize(next+len,0)
+            out.copy_within(next,from,len)
+            copies += 12
+        }
+    }
+    if at != last || copies != list || from != solid || tail != src.len() || out.len() != n || std.hash.xxh64(out,0) != sum { return .None }
+    .Some(move out)
+}
+
+priv struct Odds { range: u64, code: u64, at: u64 }
+
+@inline
+priv fn feed(src: [u8], i: u64) -> u64 { if i < src.len() { src[i].to_u64() } else { 0 } }
+
+// A fast and a slow estimate of the chance of zero, averaged.
+@inline
+@overflow(wrap)
+priv fn odd(mut c: Odds, src: [u8], mut m: [u16], i: u64) -> u64 {
+    let a = m[2*i].to_u64()
+    let b = m[2*i+1].to_u64()
+    let q = std.num.clamp((a+b)>>5,8,2040)
+    let cut = (c.range>>11)*q
+    let one: u64 = 0
+    if c.code >= cut {
+        one = 1
+        c.code -= cut
+        c.range -= cut
+        m[2*i] = (a-(a>>4)).to_u16()
+        m[2*i+1] = (b-(b>>7)).to_u16()
+    } else {
+        c.range = cut
+        m[2*i] = (a+((32768-a)>>4)).to_u16()
+        m[2*i+1] = (b+((32768-b)>>7)).to_u16()
+    }
+    while c.range < 16777216 {
+        c.range <<= 8
+        c.code = (c.code<<8)|feed(src,c.at)
+        c.at += 1
+    }
+    one
+}
+
+@inline
+@overflow(wrap)
+priv fn few(mut c: Odds, src: [u8], mut m: [u16], at: u64, bits: u64) -> u64 {
+    let n: u64 = 1
+    for _ in 0..bits { n = n*2+odd(mut c,src,mut m,at+n) }
+    n-(1u64<<bits)
+}
+
+@overflow(wrap)
+priv fn run(mut c: Odds, src: [u8], mut m: [u16], k: u64, ps: u64) -> u64 {
+    if odd(mut c,src,mut m,LENGTHS+k*2) == 0 { return 2+few(mut c,src,mut m,LENGTHS+4+k*32+ps*8,3) }
+    if odd(mut c,src,mut m,LENGTHS+k*2+1) == 0 { return 10+few(mut c,src,mut m,LENGTHS+68+k*32+ps*8,3) }
+    18+few(mut c,src,mut m,LENGTHS+132+k*256,8)
+}
+
+@overflow(wrap)
+priv fn back(mut c: Odds, src: [u8], mut m: [u16], len: u64) -> u64 {
+    let s = few(mut c,src,mut m,LENGTHS+644+std.num.min(len-2,3)*64,6)
+    if s < 4 { return s }
+    let bits = (s>>1)-1
+    let base = (2|(s&1)) << bits
+    let v: u64 = 0
+    let n: u64 = 1
+    if bits <= 4 {
+        for i in 0..bits { let b = odd(mut c,src,mut m,LENGTHS+900+s*32+n); n = n*2+b; v |= b<<i }
+        return base+v
+    }
+    let high: u64 = 0
+    for _ in 0..bits-4 {
+        c.range >>= 1
+        high <<= 1
+        if c.code >= c.range { c.code -= c.range; high |= 1 }
+        while c.range < 16777216 {
+            c.range <<= 8
+            c.code = (c.code<<8)|feed(src,c.at)
+            c.at += 1
+        }
+    }
+    for i in 0..4u64 { let b = odd(mut c,src,mut m,LENGTHS+2948+n); n = n*2+b; v |= b<<i }
+    base+(high<<4)+v
+}
+
+priv const LENGTHS: u64 = 2359380
+priv const CONTEXTS: u64 = 2362344
+
+// States: 0 to 3 count literals since the last copy, 4 is a copy, 5 a repeat
+// distance, 6 a single byte at the last distance.
+@overflow(wrap)
+priv fn history(ranges: [u8], src: [u8], size: u64) -> Option<Vec<u8>> {
+    let m = Vec.filled(CONTEXTS*2,16384u16)
+    let out = Vec.filled(size,0u8)
+    let c = Odds { range: 0xffffffff, code: 0, at: 0 }
+    for _ in 0..4u64 { c.code = (c.code<<8)|feed(src,c.at); c.at += 1 }
+    let st: u64 = 0
+    let d0: u64 = 0
+    let d1: u64 = 1
+    let d2: u64 = 2
+    let d3: u64 = 3
+    let part: u64 = 0
+    let end = std.bytes.load_u32_le(ranges,0).to_u64()
+    let mode = ranges[4].to_u64()
+    let i: u64 = 0
+    while i < size {
+        while i >= end {
+            part += 5
+            if part >= ranges.len() { return .None }
+            end = std.bytes.load_u32_le(ranges,part).to_u64()
+            mode = ranges[part+4].to_u64()
+        }
+        if c.at > src.len()+8 || mode > 2 { return .None }
+        let ps = i&3
+        if odd(mut c,src,mut m,st*4+ps) == 0 {
+            let pv: u64 = if i > 0 { out[i-1].to_u64() } else { 0 }
+            let ctx = (if mode > 0 { ps<<8 } else { 0 })|(if mode > 1 { pv>>5 } else { pv })
+            let p = 84+(mode*1024+ctx)*768
+            let n: u64 = 1
+            if st >= 4 && i > d0 {
+                // Until it misses, the byte at the last distance steers the context.
+                let guess = out[i-d0-1].to_u64()
+                let b: u64 = 8
+                while b > 0 {
+                    b -= 1
+                    let k = (guess>>b)&1
+                    let one = odd(mut c,src,mut m,p+256+(k<<8)+n)
+                    n = n*2+one
+                    if k != one { break }
+                }
+            }
+            while n < 256 { n = n*2+odd(mut c,src,mut m,p+n) }
+            out[i] = (n&255).to_u8()
+            st = if st < 4 { 0 } else { st-3 }
+            i += 1
+            continue
+        }
+        let len: u64 = 0
+        if odd(mut c,src,mut m,28+st) == 0 {
+            len = run(mut c,src,mut m,0,ps)
+            d3 = d2
+            d2 = d1
+            d1 = d0
+            d0 = back(mut c,src,mut m,len)
+            st = 4
+        } else {
+            let one = false
+            if odd(mut c,src,mut m,35+st) == 1 {
+                let d = d1
+                if odd(mut c,src,mut m,42+st) == 1 {
+                    d = d2
+                    if odd(mut c,src,mut m,49+st) == 1 { d = d3; d3 = d2 }
+                    d2 = d1
+                }
+                d1 = d0
+                d0 = d
+            } else { one = odd(mut c,src,mut m,56+st*4+ps) == 0 }
+            if one { len = 1; st = 6 }
+            else { len = run(mut c,src,mut m,1,ps); st = 5 }
+        }
+        if d0 >= i || len > size-i { return .None }
+        let d = d0+1
+        let done: u64 = 0
+        while done < len {
+            let chunk = std.num.min(d+done,len-done)
+            out.copy_within(i+done,i-d,chunk)
+            done += chunk
+        }
+        i += len
+    }
+    .Some(move out)
+}
+
+fn archive_name(path: str) -> bool {
+    if path.is_empty() || path.len() > 512 { return false }
+    let start = true
+    let depth: u64 = 0
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if c == '/' {
+            depth += 1
+            if start || depth >= 16 { return false }
+            start = true
+        } else {
+            if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                 (c >= '0' && c <= '9') || c == '_' || c == '-' || (c == '.' && !start)) { return false }
+            start = false
+        }
+    }
+    !start
+}
+
+// Skeleton and vertex clips become plain resources behind the tag UTR1.
+priv fn expanded_clip(b: [u8]) -> Vec<u8> {
+    if b.len() < 16 { return [] }
+    let kind = std.bytes.load_u32_le(b,0)
+    if kind != 0x314b5455 && kind != 0x31415455 { return [] }
+    let .Some(raw) = utx.geometry(b) else { return [] }
+    let out = std.bytes.Bytes.with_capacity(raw.len()+4)
+    out.push_u32_le(0x31525455)
+    out.push_bytes(raw)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn archive_files(data: [u8], root: str) -> bool needs { std.sys.Fs } {
+    let r = std.bytes.Reader.new(data)
+    let files: Vec<(str,u64,u64)> = []
+    let bank = false
+    let total: u64 = 0
+    while r.remaining() > 0 {
+        let .Some(width) = r.u16_le() else { return false }
+        let .Some(size) = r.u32_le() else { return false }
+        if width > 512 || files.len() >= 65536 { return false }
+        let .Some(raw) = r.take(width.to_u64()) else { return false }
+        let name = std.text.from_utf8_slice(raw) catch { _ => return false }
+        if !archive_name(name) { return false }
+        if name == "textures.bin" { bank = true }
+        let at = r.pos()
+        let end = at
+        if size >= 0x80000000u32 {
+            let index = (size & 0x7fffffffu32).to_u64()
+            if index >= files.len() { return false }
+            at = files[index].1
+            end = files[index].2
+        } else {
+            if r.skip(size.to_u64()).is_none() { return false }
+            end = r.pos()
+        }
+        total += end-at
+        if total > 536870912 { return false }
+        files.push((name,at,end))
+    }
+    if !bank { return false }
+    std.sys.Fs.create_dir_mode(root,448) catch { _ => return false }
+    let ok = try {
+        let made = Set.new<str>()
+        for f in files {
+            let path = "$root/${f.0}"
+            let dir = std.path.parent(path) ?? root
+            if dir != root && made.insert(dir.clone()) { std.sys.Fs.make_dir_all(dir)? }
+            let fd = std.sys.Fs.open(path,.CreateNew)?
+            // Clips are opened often and rarely large: expand them now, not in play.
+            let clip = expanded_clip(data[f.1..f.2])
+            let written = if clip.is_empty() { try std.sys.Fs.write_all(fd,data[f.1..f.2]) } else { try std.sys.Fs.write_all(fd,clip) }
+            std.sys.Fs.close(move fd)?
+            written?
+        }
+        true
+    } catch { _ => false }
+    if !ok { let _ = try std.sys.Fs.remove_tree(root) }
+    ok
+}
+
+/// Caller owns a private staging directory. Games must not exist, even as a link.
+/// The release digest authenticates the download. XXH64 checks expansion.
+pub fn unpack_archive(file: str, destination: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(file) catch { _ => return false }
+    if !(st.kind is .File) || st.len < 16 || st.len > 1073741824 { return false }
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(file)) catch { _ => return false }
+    let decoded = archive_decode(map.view_of())
+    let _ = try std.ReadMap.close(move map)
+    let .Some(data) = move decoded else { return false }
+    archive_files(data,"$destination/Games")
+}

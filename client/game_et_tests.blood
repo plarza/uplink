@@ -1,0 +1,17 @@
+namespace gamerender
+
+test "ET HUD fits inline Metal buffer across classes and weapon states" {
+    let b = std.bytes.Bytes.with_capacity(4096)
+    for w in 1..25u64 {
+        let p = wire.GamePlayer { role: (w%5+1).to_u8(), weapon: w.to_u8(), health: 112, ammo: 200, kills: 9999, x: -256.0, y: 384.0,
+            owned: wire.et_gauges(1024,255,255,127), flags: 65535 }
+        b.clear()
+        for extended in [false,true] {
+            b.clear()
+            et_status(mut b,640.0,p,extended,EtLook { skill: [4;7], xp: 9999 })
+            // The busiest compass any map has: every mark in view at once.
+            et_compass(mut b,640.0,480.0,p,514,[0.5;128],false,EtLook {})
+            assert b.len()%32 == 0 && b.len()+32 <= 4096
+        }
+    }
+}

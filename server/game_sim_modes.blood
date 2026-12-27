@@ -1,0 +1,139 @@
+namespace uplinkd
+
+struct WeaponTiming {
+    phase: u64 = 500000, weapon: u8 = 0, latched: bool = false
+    mg_heat: u64 = 0, sten_heat: u64 = 0
+    windup: u64 = 0
+}
+
+/// A mode belongs to a particular gun. Re-equipping a Glock must not reset it
+/// or put the next weapon into burst mode.
+fn Fighter.alternate(f: Fighter) -> bool { f.modes & (1u64 << f.p.weapon.to_u64()) != 0 }
+
+fn Fighter.actions(mut f: Fighter, game: u8, now: u64) {
+    let w = f.p.weapon
+    let buttons = f.cmd.buttons | f.pressed
+    let alt = f.pressed&128 != 0
+    if f.timing.weapon != w {
+        f.timing.weapon = w
+        f.timing.phase = 500000
+        f.timing.latched = false
+        f.timing.windup = 0
+    }
+    if buttons&64 == 0 || f.pressed&64 != 0 { f.timing.latched = false }
+    if game == 1 { f.cs_recover() }
+    if game == 1 && alt && now >= f.ready && now >= f.cs.swap && f.burst == 0 && f.reload == 0 {
+        if w == 2 || w == 4 || w == 10 || w == 20 {
+            f.modes ^= 1u64 << w.to_u64()
+            // A silencer takes both hands. Choosing burst or single does not.
+            f.cs.swap = now+if w == 2 { 384 } else if w == 4 { 256 } else { 39 }
+            if w == 2 || w == 4 { f.ready = f.cs.swap }
+        }
+    }
+    if game == 2 { f.et_actions(now,buttons) }
+    if game == 3 {
+        if w == 9 && buttons&192 != 0 {
+            if f.spin == 0 { f.spin = now+77 }
+        } else { f.spin = 0 }
+    }
+}
+
+fn Fighter.reloading(mut f: Fighter, game: u8, now: u64, buttons: u16) -> bool {
+    let w = f.p.weapon
+    let index = w.to_u64()
+    let spec = gun(game,w)
+    let tube = spec.shell != 0
+    if f.reload != 0 {
+        if now >= f.reload {
+            if game == 1 { f.cs_load(spec) }
+            else if game == 2 { f.et_load(spec) }
+            else if game == 3 && f.p.role != 0 { f.tfc_load(spec) }
+            else { f.rounds[index] = if tube { std.num.min(spec.clip,f.rounds[index]+spec.cost) } else { spec.clip } }
+            f.reload = if tube && (game != 3 || f.p.role == 0 || f.tfc_reserve() >= spec.cost) && (game != 1 || f.cs.reserve[index] > 0) && f.rounds[index] < spec.clip { now+spec.shell.to_u64() } else { 0 }
+        }
+        if f.requested != 0 && f.requested != w && f.requested < 32 &&
+           f.p.owned & (1u64 << f.requested.to_u64()) != 0 { f.reload = 0 }
+        if tube && buttons&64 != 0 && f.rounds[index] >= spec.cost { f.reload = 0 }
+    }
+    f.reload != 0
+}
+
+fn Fighter.start_reload(mut f: Fighter, game: u8, now: u64) {
+    let w = f.p.weapon
+    let spec = gun(game,w)
+    if game == 2 {
+        // A clip of the Garand, the carbine or the MG42 goes in only when the last is spent.
+        if f.et.reserve[w.to_u64()] == 0 || f.b.et_lean != 0.0 || f.et_scoped() { return }
+        if (w == 6 || w == 13 || w == 16) && f.rounds[w.to_u64()] != 0 { return }
+        f.et.hot = false; f.et.refill = false
+    }
+    if game == 3 && f.p.role != 0 && (!wire.tfc_tube(w) || f.tfc_reserve() < spec.cost) { return }
+    if game == 1 && f.cs.reserve[w.to_u64()] == 0 { return }
+    if game == 0 || f.rounds[w.to_u64()] >= spec.clip || f.reload != 0 { return }
+    f.charge = 0
+    f.timing.windup = 0
+    f.reload = now+if game == 2 { f.et_hasty(w,spec.reload.to_u64()) } else { spec.reload.to_u64() }
+}
+
+/// Accumulate fractions only while firing continuously. Idling cannot bank shots.
+fn Fighter.interval(mut f: Fighter, spec: Gun, now: u64) -> u64 {
+    if now != f.ready { f.timing.phase = 500000 }
+    let units = if spec.cycle_us == 0 { spec.delay.to_u64()*1000000 } else { spec.cycle_us.to_u64()*128 }
+    if f.haste > now { units = units*10/13 }
+    let total = units+f.timing.phase
+    f.timing.phase = total%1000000
+    total/1000000
+}
+
+/// Returns true only for the tick that actually consumes a round.
+fn Fighter.discharge(mut f: Fighter, game: u8, now: u64, buttons: u16, spec: Gun) -> bool {
+    let w = f.p.weapon
+    let index = w.to_u64()
+    let primary = buttons&64 != 0
+    let stab = game == 1 && w == 1 && buttons&128 != 0
+    if spec.clip != 0 && f.rounds[index] < spec.cost {
+        f.burst = 0
+        f.start_reload(game,now)
+        return false
+    }
+    let pistol = game == 1 && (w == 2 || w == 6 || (w >= 10 && w <= 13))
+    if pistol && f.timing.latched && f.burst == 0 { return false }
+    let burst = game == 1 && (w == 10 || w == 20) && f.alternate()
+    if game == 3 && w == 10 {
+        if f.b.vx*f.b.vx+f.b.vy*f.b.vy > 6400.0 { f.charge = 0; return false }
+        if primary {
+            if f.charge == 0 { f.charge = now }
+            return false
+        }
+        if f.charge == 0 { return false }
+        if !f.b.ground { f.charge = 0; f.tf.word = 65; return false }
+        f.power = 50+(std.num.min(now-f.charge,896)*350/896).to_u16()
+        f.charge = 0
+    } else if !primary && f.burst == 0 && !stab && f.timing.windup == 0 { return false }
+    if game == 3 && w == 9 && (f.spin == 0 || f.spin > now) { return false }
+    if pistol && f.burst == 0 { f.timing.latched = true }
+    if burst && f.burst == 0 { f.burst = std.num.min(f.rounds[index],3) }
+    if spec.clip > 0 { f.rounds[index] -= spec.cost }
+    let delay = if game == 2 && w == 11 && f.et.glass {
+        f.interval(firing_gun(game,w,128),now)
+    } else { f.interval(spec,now) }
+    if stab { delay = 128 }
+    if game == 2 && w == 6 {
+        f.timing.mg_heat += 66*128
+        if f.timing.mg_heat >= 1500*128 { delay = 256 }
+    }
+    if game == 2 && w == 12 {
+        f.timing.sten_heat += 150*128
+        if f.timing.sten_heat >= 1200*128 { delay = 256 }
+    }
+    if burst {
+        f.burst -= 1
+        if f.burst != 0 { delay = if w == 10 || f.cs.follow { 13 } else { 7 } }
+        else { delay = if w == 10 { 38 } else { 51 } }
+    }
+    if game == 1 { f.cs_kick(now,buttons) }
+    if (game == 3 && f.p.role == 8) || (game == 2 && f.p.role == 5) { f.invis = 0 }
+    f.ready = now+delay
+    f.flash = now+8
+    true
+}

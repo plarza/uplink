@@ -1,0 +1,73 @@
+namespace gamerender
+
+/// The degrees each weapon's event throws the view upward.
+priv fn tfc_punch(w: u8) -> f32 {
+    match w { 3 => 4.0, 6 | 13 => 5.0, 4 | 5 => 1.0, 2 | 7 | 8 | 14 | 16 => 2.0, _ => 0.0 }
+}
+
+/// V_CalcBob, V_CalcNormalRefdef and V_DropPunchAngle. Phase holds the stride
+/// clock, stride the last bob on the ground and land the punch in degrees.
+/// Daze is a concussion: seconds left, seconds in all and its clock.
+fn Motion.tfc_view(mut m: Motion, p: wire.GamePlayer, previous: wire.GamePlayer, dt: f32, scoped: f32) -> ViewMotion {
+    let fired = previous.weapon == p.weapon && p.flags&2048 == 0 &&
+        ((p.flags&4 != 0 && previous.flags&4 == 0) || p.ammo < previous.ammo)
+    m.land = std.f32.max(0.0,m.land-(10.0+m.land*0.5)*dt)
+    if fired && tfc_punch(p.weapon) > 0.0 { m.land = tfc_punch(p.weapon) }
+    m.phase += dt
+    while m.phase >= 0.8 { m.phase -= 0.8 }
+    if p.flags&1 != 0 {
+        let cycle = m.phase.to_f64()/0.8*6.283185307179586
+        let speed = std.f32.sqrt(p.vx*p.vx+p.vy*p.vy)*0.01
+        m.stride = std.f32.clamp(speed*0.3+speed*0.7*std.f64.sin(cycle).to_f32(),-7.0,4.0)
+    }
+    // V_AddIdle. The mark clears for one frame when a new blast restarts it.
+    if p.owned&(1u64<<60) != 0 {
+        if previous.owned&(1u64<<60) == 0 { m.daze[1] = if p.role == 5 { 7.0 } else { 15.0 }; m.daze[0] = m.daze[1]; m.daze[2] = 0.0 }
+        m.daze[0] = std.f32.max(0.0,m.daze[0]-dt)
+        m.daze[2] += dt
+    } else { m.daze[0] = 0.0 }
+    // UTIL_ScreenShakeOne: 12 units at 10 a second, spent after 0.9 s.
+    m.quake = std.f32.max(0.0,m.quake-dt)
+    if p.owned&1 != 0 && wire.tfc_vision(previous.seq,p.seq) == 1 { m.quake = 0.9 }
+    let left = m.quake/0.9
+    let shake = 12.0*left*left*std.f64.sin(m.quake.to_f64()*62.83185307179586).to_f32()
+    let daze = if m.daze[0] > 0.0 { std.f32.floor(100.0*m.daze[0]/m.daze[1]) } else { 0.0 }
+    let t = m.daze[2].to_f64()
+    // The rifle's scope is a field of view of 20 degrees, and it snaps.
+    let zoom = if p.flags&6144 == 4096 && p.weapon == 10 { scoped } else { 1.0 }
+    ViewMotion { projection: zoom, lift: m.stride+shake, punch: m.land-0.3*daze*std.f64.sin(t).to_f32(),
+        swing: 0.3*daze*std.f64.sin(2.0*t).to_f32(), tilt: 0.1*daze*std.f64.sin(0.5*t).to_f32()+shake*0.25, pitch: -0.3*DEG*m.stride, roll: -1.0*DEG*m.stride }
+}
+
+test "TFC view punches once per shot, falls back and bobs only on the ground" {
+    let m = Motion {}
+    let cmd = wire.GameInput {}
+    let p = wire.GamePlayer { id: 1, health: 100, role: 3, weapon: 3, ammo: 16, flags: 1 }
+    let _ = m.frame(3,p,cmd,1)
+    p.ammo = 14
+    assert m.frame(3,p,cmd,8000001).punch == 4.0
+    let next = m.frame(3,p,cmd,16000001)
+    assert next.punch < 4.0 && next.punch > 3.8 && next.kick == 0.0 && next.lift == 0.0
+    p.vx = 240.0; p.flags = 0
+    assert m.frame(3,p,cmd,24000001).lift == 0.0
+    p.flags = 1
+    let top: f32 = 0.0
+    for i in 0..128u64 { top = std.f32.max(top,m.frame(3,p,cmd,24000001+i*8000000).lift) }
+    assert top > 2.3 && top <= 2.41
+}
+
+test "TFC concussion swings the view up to thirty degrees and dies out evenly" {
+    let m = Motion {}
+    let cmd = wire.GameInput {}
+    let p = wire.GamePlayer { id: 1, health: 100, role: 3, weapon: 1, flags: 1 }
+    let _ = m.frame(3,p,cmd,1)
+    p.owned = 1u64<<60
+    let (early,late): (f32,f32) = (0.0,0.0)
+    for i in 1..1000u64 {
+        let v = m.frame(3,p,cmd,1+i*16000000)
+        if i < 128 { early = std.f32.max(early,std.f32.abs(v.swing)) }
+        if i > 800 && i < 928 { late = std.f32.max(late,std.f32.abs(v.swing)) }
+        if i > 940 { assert v.swing == 0.0 && v.tilt == 0.0 }
+    }
+    assert early > 27.0 && early < 30.0 && late < 5.0 && late > 1.0
+}

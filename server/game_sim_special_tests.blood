@@ -1,0 +1,97 @@
+namespace uplinkd
+
+priv fn special_arena(game: u8) -> Sim fails { wire.Bad } {
+    let s = Sim { game, terrain: wire.Terrain.new([])? }
+    s.spawns.push(wire.Body { x: 0.0, y: 0.0, z: 0.0 })
+    s.angles.push(0.0)
+    s.join(1); s.join(2)
+    s.people[1].b.x = 256.0
+    move s
+}
+
+priv fn special_wall() -> wire.Terrain fails { wire.Bad } {
+    let data = std.bytes.Bytes.new()
+    data.push_u32_le(6)
+    let planes: [f32; 24] = [-1.0,0.0,0.0,-8.0, 1.0,0.0,0.0,16.0, 0.0,-1.0,0.0,128.0, 0.0,1.0,0.0,128.0, 0.0,0.0,-1.0,64.0, 0.0,0.0,1.0,128.0]
+    for x in planes { data.push_u32_le(x.to_bits()) }
+    wire.Terrain.new(data)?
+}
+
+test "special spanner maintains one gun and upgrades to owner credited rockets" {
+    let s = special_arena(3)?
+    s.sentries.push(Sentry { pos: wire.Body { x: 48.0, y: 0.0, z: 24.0 }, owner: 0, id: 1, hp: 100, shells: 0, next: 0 })
+    let tool = wire.GameShot { weapon: 17, z: 32.0, vx: 48.0 }
+    s.people[0].tf.metal = 10
+    s.people[0].tf.shells = 25
+    s.people[0].tf.spare[1] = 10
+    assert !s.hit_sentry(tool,0,0.5,20)
+    assert s.hit_sentry(tool,0,1.0,20)
+    assert s.sentries[0].hp == 150 && s.sentries[0].shells == 0 && s.people[0].tf.metal == 0
+    assert s.hit_sentry(tool,0,1.0,20)
+    assert s.sentries[0].shells == 25 && s.people[0].tf.shells == 0
+    s.people[0].tf.metal = 130
+    assert s.hit_sentry(tool,0,1.0,20)
+    assert s.sentries[0].level == 2 && s.sentries[0].hp == 180 && s.people[0].tf.metal == 0
+    s.now = 1024
+    s.people[0].tf.metal = 130
+    assert s.hit_sentry(tool,0,1.0,20)
+    assert s.sentries[0].level == 3
+    assert s.hit_sentry(tool,0,1.0,20)
+    assert s.sentries[0].rockets == 10 && s.people[0].tf.spare[1] == 0
+    // An arm's length above a dispenser is close enough, a hand more is not.
+    s.sentries.push(Sentry { dispenser: true, pos: wire.Body { x: 48.0, y: 128.0, z: 24.0 }, owner: 0, id: 1, next: 0 })
+    tool.y = 128.0; tool.z = 40.0
+    assert s.sentry_contact(tool,0,1.0).1 == 1
+    tool.z = 44.0
+    assert s.sentry_contact(tool,0,1.0).1 == 2
+    let _ = s.sentries.try_remove(1)
+    s.people[1].invis = 1040
+    s.defenses()
+    assert s.missiles.is_empty()
+    s.now = 1040
+    s.defenses()
+    assert s.missiles.len() == 1 && s.missiles[0].shot.weapon == 6
+    assert s.missiles[0].owner == 0 && s.missiles[0].shot.vx > 0.0
+    assert s.sentries[0].rockets == 9
+}
+
+test "special EMP depends on remaining explosive ammo" {
+    let s = special_arena(3)?
+    let emp = Missile { shot: wire.GameShot { weapon: 23, z: 24.0 }, owner: 1, damage: 160, expires: 1 }
+    s.people[0].p.armor = 0
+    s.people[0].rounds[2] = 0; s.people[0].tf.shells = 0
+    assert s.special_grenade(emp)
+    assert s.people[0].p.health == 75
+    s.people[0].tf.shells = 20; s.people[0].tf.rockets = 32
+    assert s.special_grenade(emp)
+    assert s.people[0].p.health == 19
+}
+
+test "special fields apply contact effects through clear sightlines and honor expiry" {
+    let s = special_arena(3)?
+    s.now = 96
+    let cloud = Missile { shot: wire.GameShot { weapon: 25, x: 24.0, z: 8.0 }, owner: 1, damage: 0, expires: 192 }
+    s.terrain = special_wall()?
+    assert s.field_tick(cloud) && s.people[0].tf.trip == 0
+    s.terrain = wire.Terrain.new([])?
+    assert s.field_tick(cloud) && s.people[0].tf.trip == 2400
+    s.now = 192
+    assert s.field_tick(cloud) && s.people[0].tf.trip == 2400
+    cloud.expires = 320
+    cloud.shot.weapon = 22
+    assert s.field_tick(cloud) && s.people[0].burn > s.now && s.people[0].burner == 1
+}
+
+test "special gas disperses once through the projectile compaction pass" {
+    let s = special_arena(3)?
+    s.now = 1
+    s.missiles.push(Missile { shot: wire.GameShot { weapon: 25, z: 24.0 }, owner: 1, damage: 80, expires: 1 })
+    s.fly()
+    assert s.missiles.len() == 1 && s.missiles[0].damage == 0
+    s.now += 96
+    s.fly()
+    assert s.people[0].tf.trip > s.now
+    s.now = s.missiles[0].expires
+    s.fly()
+    assert s.missiles.is_empty() && s.pending.is_empty()
+}

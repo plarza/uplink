@@ -1,0 +1,83 @@
+namespace uplinkd
+
+test "map world rejects broken and dangerous starts and preserves yaw" {
+    let s = Sim { game: 1, terrain: wire.Terrain.new([])? }
+    s.entities("[{\"classname\":\"info_player_deathmatch\",\"origin\":\"0 0 24\"},{\"classname\":\"info_player_start\",\"origin\":\"bad 0 0\"},{\"classname\":\"info_player_start\",\"origin\":\"0 1\"},{\"classname\":\"trigger_hurt\",\"mins\":\"-64 -64 0\",\"maxs\":\"64 64 8\",\"dmg\":\"999999\"},{\"classname\":\"info_player_start\",\"origin\":\"256   0 36\",\"angles\":\"0 135 0\"},{\"classname\":\"info_player_start\",\"origin\":\"256 0 36\"}]")?
+    s.join(1)
+    assert s.spawns.len() == 1 && s.angles.len() == 1
+    assert s.people[0].b.x == 256.0 && s.people[0].b.z == 1.0 && s.people[0].cmd.yaw == 135.0
+}
+
+test "map world pad reaches its apex from the whole brush" {
+    let s = Sim { game: 0, terrain: wire.Terrain.new([])? }
+    s.entities("[{\"classname\":\"info_player_deathmatch\",\"origin\":\"0 0 24\"},{\"classname\":\"trigger_push\",\"mins\":\"-64 -64 0\",\"maxs\":\"64 64 8\",\"target\":\"top\"},{\"classname\":\"target_position\",\"origin\":\"256 0 404\",\"targetname\":\"top\"}]")?
+    s.join(1)
+    s.people[0].b.x = 72.0
+    s.touch_world(0)
+    assert s.people[0].b.vz == 800.0 && s.people[0].b.vx == 256.0
+    s.people[0].b.vz = 512.0
+    s.touch_world(0)
+    assert s.people[0].b.vz == 512.0
+}
+
+test "map world portal uses alternate exits and destination pickups" {
+    let s = Sim { game: 0, terrain: wire.Terrain.new([])? }
+    s.entities("[{\"classname\":\"info_player_deathmatch\",\"origin\":\"0 0 24\"},{\"classname\":\"trigger_teleport\",\"mins\":\"-64 -64 0\",\"maxs\":\"64 64 8\",\"target\":\"out\"},{\"classname\":\"misc_teleporter_dest\",\"origin\":\"256 0 24\",\"targetname\":\"out\"},{\"classname\":\"misc_teleporter_dest\",\"origin\":\"512 0 24\",\"targetname\":\"out\",\"angle\":\"90\"},{\"classname\":\"weapon_railgun\",\"origin\":\"512 0 24\",\"wait\":\"30\"},{\"classname\":\"weapon_shotgun\",\"origin\":\"0 0 24\"}]")?
+    s.join(1)
+    s.now = 1
+    s.touch_world(0)
+    assert s.people[0].b.x == 512.0 && s.people[0].b.vy > 399.0
+    assert s.people[0].cmd.yaw == 90.0 && s.people[0].requested == 7
+    assert s.prizes[0].ready == 3841 && s.prizes[1].ready == 0
+}
+
+test "map world slow hazard is per player and does not award kills" {
+    let s = Sim { game: 0, terrain: wire.Terrain.new([])? }
+    s.entities("[{\"classname\":\"info_player_deathmatch\",\"origin\":\"0 0 24\"},{\"classname\":\"trigger_hurt\",\"mins\":\"-64 -64 0\",\"maxs\":\"64 64 8\",\"dmg\":\"2\",\"spawnflags\":\"16\"}]")?
+    s.join(1)
+    s.join(2)
+    s.touch_world(0)
+    s.touch_world(1)
+    s.now = 127
+    s.touch_world(0)
+    assert s.people[0].p.health == 123 && s.people[1].p.health == 123
+    s.now = 128
+    s.touch_world(0)
+    assert s.people[0].p.health == 121 && s.scores[0].kills == 0
+}
+
+test "map world cabinet covers the entire supply brush" {
+    let s = Sim { game: 2, terrain: wire.Terrain.new([])? }
+    s.entities("[{\"classname\":\"info_player_deathmatch\",\"origin\":\"0 0 24\"},{\"classname\":\"trigger_heal\",\"mins\":\"-64 -64 0\",\"maxs\":\"64 64 8\"}]")?
+    s.join(1)
+    s.people[0].b.x = 72.0
+    s.people[0].p.health = 64
+    s.touch_world(0)
+    assert s.people[0].p.health == 84 && s.prizes[0].ready == 128
+}
+
+test "map world backpack restores class health and armor with full magazines" {
+    let s = Sim { game: 3, terrain: wire.Terrain.new([])? }
+    s.entities("[{\"classname\":\"info_player_teamspawn\",\"origin\":\"0 0 36\"},{\"classname\":\"info_tfgoal\",\"origin\":\"0 0 24\",\"mdl\":\"models/backpack.mdl\",\"health\":\"50\",\"armorvalue\":\"50\",\"wait\":\"2\"}]")?
+    s.join(1)
+    s.people[0].p.health = 64
+    s.people[0].p.armor = 16
+    s.touch_world(0)
+    assert s.people[0].p.health == 75 && s.people[0].p.armor == 50
+    assert s.prizes[0].ready == 256
+}
+
+test "map world low health follows pulse cadence and pits bypass protection" {
+    let s = Sim { game: 0, terrain: wire.Terrain.new([])? }
+    s.entities("[{\"classname\":\"info_player_start\",\"origin\":\"0 0 24\"},{\"classname\":\"trigger_hurt\",\"mins\":\"-32 -32 0\",\"maxs\":\"32 32 8\",\"dmg\":\"2\",\"spawnflags\":\"16\"},{\"classname\":\"trigger_hurt\",\"mins\":\"64 -32 0\",\"maxs\":\"128 32 8\",\"dmg\":\"1000\",\"spawnflags\":\"8\"}]")?
+    s.join(1)
+    s.people[0].p.health = 4
+    s.touch_world(0)
+    s.now = 1
+    s.touch_world(0)
+    assert s.people[0].p.health == 2
+    s.people[0].suit = 128
+    s.people[0].b.x = 96.0
+    s.touch_world(0)
+    assert s.people[0].p.health == 0 && s.people[0].ready == 129
+}

@@ -1,0 +1,77 @@
+namespace gamerender
+
+// The few models a map places that never stand still: chickens, an orange.
+// props.bin holds every bone's matrix in every frame, so showing one is a
+// blend of two frames and a draw.
+struct CsProps { data: Vec<u8> = [], since: f64 = 0.0 }
+
+priv const PROPS: u32 = 0x31505343
+priv const HEAD: u64 = 12
+priv const KIND: u64 = 20
+priv const PLACED: u64 = 24
+
+fn cs_props_valid(d: [u8]) -> bool {
+    if d.len() < HEAD || d.len()%4 != 0 || std.bytes.load_u32_le(d,0) != PROPS { return false }
+    let kinds = std.bytes.load_u32_le(d,4).to_u64()
+    let placed = std.bytes.load_u32_le(d,8).to_u64()
+    if kinds > 64 || placed > 1024 || d.len() < HEAD+KIND*kinds+PLACED*placed { return false }
+    for i in 0..kinds {
+        let at = HEAD+KIND*i
+        let bones = std.bytes.load_u32_le(d,at+4).to_u64()
+        let frames = std.bytes.load_u32_le(d,at+8).to_u64()
+        let start = std.bytes.load_u32_le(d,at+12).to_u64()
+        let fps = brush_float(d,at+16)
+        if bones == 0 || bones > 64 || frames < 2 || frames > 4096 || start > d.len() || start+bones*frames*48 > d.len() || !(fps > 0.0 && fps < 1024.0) { return false }
+    }
+    for i in 0..placed { if std.bytes.load_u32_le(d,HEAD+KIND*kinds+PLACED*i).to_u64() >= kinds { return false } }
+    true
+}
+
+fn open_props(mut r: Renderer, dir: str) needs { mac.Sys, Metal } fails { wire.Bad } {
+    let .Some(file) = Metal.data(Metal.data_class(),mac.text("$dir/props.bin")) else { return }
+    let n = mac.Sys.length(file)
+    let data = Vec.filled(n,0u8)
+    if n > 0 { let _ = mac.Sys.copy_out(mut data,Metal.bytes(file),mac.size(n)) }
+    if !cs_props_valid(data) { fail wire.Bad { why: "invalid placed models in $dir" } }
+    r.props = CsProps { data: move data, since: Metal.sky_time() }
+}
+
+/// Where a loop of `frames` stands: the last frame repeats the first.
+fn cs_prop_frame(frames: u64, speed: f64, seconds: f64) -> (u64,f32) {
+    let f = (seconds*speed)%(frames-1).to_f64()
+    let i = f.to_u64()
+    (i,(f-i.to_f64()).to_f32())
+}
+
+fn cs_props(mut r: Renderer, e: mac.Obj, scene: game_host.Scene, now: f64) needs { mac.Sys, Metal } {
+    if r.props.data.is_empty() { return }
+    let p = std.mem.replace(mut r.props,CsProps {})
+    let kinds = std.bytes.load_u32_le(p.data,4).to_u64()
+    for i in 0..std.bytes.load_u32_le(p.data,8).to_u64() {
+        let row = HEAD+KIND*kinds+PLACED*i
+        let at = HEAD+KIND*std.bytes.load_u32_le(p.data,row).to_u64()
+        let (x,y,z) = (brush_float(p.data,row+4),brush_float(p.data,row+8),brush_float(p.data,row+12))
+        if !figure_visible(scene.eye,Pose { x,y,z,yaw: 0.0,pitch: 0.0 }) { continue }
+        let .Some(m) = r.actors.lookup(512+std.bytes.load_u32_le(p.data,at).to_u64()) else { continue }
+        let bones = std.bytes.load_u32_le(p.data,at+4).to_u64()
+        let (frame,part) = cs_prop_frame(std.bytes.load_u32_le(p.data,at+8).to_u64(),(brush_float(p.data,at+16)*brush_float(p.data,row+20)).to_f64(),std.f64.max(0.0,now-p.since))
+        let start = std.bytes.load_u32_le(p.data,at+12).to_u64()+frame*bones*48
+        r.scratch.clear()
+        for k in 0..bones*3 {
+            let v: [f32; 4] = [0.0; 4]
+            for j in 0..4u64 {
+                let a = brush_float(p.data,start+16*k+4*j)
+                v[j] = a+(brush_float(p.data,start+bones*48+16*k+4*j)-a)*part
+            }
+            vector(mut r.scratch,v[0],v[1],v[2],v[3])
+        }
+        mac.vertex_bytes(e,r.scratch,bones*48,3)
+        use_light(mut r.scratch,e,light_at(r.lights,x,y,z+1.0))
+        r.scratch.clear()
+        vector(mut r.scratch,x,y,z,brush_float(p.data,row+16)*DEG)
+        vector(mut r.scratch,0.0,0.0,0.0,40.0)
+        mac.vertex_bytes(e,r.scratch,32,2)
+        draw_mesh(e,r.batches,m)
+    }
+    r.props = move p
+}

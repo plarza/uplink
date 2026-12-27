@@ -1,0 +1,175 @@
+namespace gamerender
+
+fn tfc_sheet(device: mac.Obj, dir: str) -> Option<mac.Obj> needs { mac.Sys, Metal } {
+    let .Some(data) = uplink.atlas_bytes("$dir/../hud/tfc.rgba",2097152) else { return .None }
+    let desc = mac.Sys.describe_texture(mac.Sys.c_texture(),70,1024,512,false)
+    let .Some(t) = mac.Sys.texture(device,desc) else { return .None }
+    mac.Sys.fill(t,mac.Region { x: 0,y: 0,z: 0,w: 1024,h: 512,d: 1 },0,data,4096)
+    .Some(t)
+}
+
+/// The advance of each letter of the retail scoreboard face, from space on.
+const TFC_WIDTHS: [u8;95] = [5,5,6,11,9,14,11,4,7,7,9,10,5,8,5,8,9,9,9,9,10,9,9,9,9,9,5,5,10,10,10,8,14,10,9,10,10,9,9,10,10,6,7,9,9,12,10,11,9,11,10,10,10,10,10,14,10,10,10,7,8,6,12,10,7,9,9,9,9,9,8,9,9,4,5,8,4,12,9,9,9,9,7,8,7,9,9,12,8,9,8,8,6,9,11]
+
+fn tfc_wide(text: str) -> f32 {
+    let wide: f32 = 0.0
+    for i in 0..text.len() { wide += TFC_WIDTHS[std.num.clamp(text.byte(i).to_u64(),32,126)-32].to_f32() }
+    wide
+}
+
+/// One line of a retail message. Side 0 starts at x, 1 is centred, 2 ends there.
+fn tfc_line(mut b: std.bytes.Bytes, text: str, x: f32, y: f32, side: u8, color: u32) {
+    let wide = tfc_wide(text)
+    let pen = if side == 0 { x } else if side == 1 { std.f32.floor(x-wide*0.5) } else { x-wide }
+    for i in 0..std.num.min(64u64,text.len()) {
+        let ch = std.num.clamp(text.byte(i).to_u32(),32,126)
+        if ch != 32 { cs_icon(mut b,(ch%32)*16,368+(ch/32)*24,pen,y,16.0,20.0,color,1.0) }
+        pen += TFC_WIDTHS[ch.to_u64()-32].to_f32()
+    }
+}
+
+/// The classes as titles.txt spells them.
+pub fn tfc_class(role: u8) -> str {
+    match role { 1 => "SCOUT", 2 => "SNIPER", 3 => "SOLDIER", 4 => "DEMOMAN", 5 => "MEDIC", 6 => "HWGUY", 7 => "PYRO", 8 => "SPY", 9 => "ENGINEER", _ => "CIVILIAN" }
+}
+
+/// TeamFortress_UpdateStatusBar: who or whose building is in the crosshair,
+/// a player to 1024 units and a building to 2048, nothing through a wall.
+fn tfc_aimed(scene: game_host.Scene, world: Option<wire.Terrain>) -> (str,bool) {
+    let e = scene.eye
+    let (yaw,pitch) = (e.yaw.to_f64()*0.017453292519943295,e.pitch.to_f64()*0.017453292519943295)
+    let (fx,fy,fz) = ((std.f64.cos(yaw)*std.f64.cos(pitch)).to_f32(),(std.f64.sin(yaw)*std.f64.cos(pitch)).to_f32(),std.f64.sin(pitch).to_f32())
+    let near: f32 = 2048.0
+    let (name,hp,armor,own) = ("",0u64,0u64,false)
+    for p in scene.snapshot.players {
+        // A spy playing dead is one of the dead.
+        if p.id == scene.player.id || p.health == 0 || p.skin == 11 { continue }
+        let d = tfc_pierce((p.x-e.x,p.y-e.y,p.z-e.z),(fx,fy,fz),if p.flags&2 != 0 { 36.0 } else { 72.0 })
+        if d >= near || d > 1024.0 { continue }
+        let (full,vest) = wire.tfc_limits(p.role)
+        near = d; name = tfc_called(scene,p.id); own = false
+        hp = p.health.to_u64()*100/std.num.max(1,full.to_u64()); armor = p.armor.to_u64()*100/std.num.max(1,vest.to_u64())
+    }
+    for a in scene.snapshot.shots {
+        let what = match a.weapon { 17 | 29 | 30 => "Sentry gun", 28 => "Dispenser", 32 => "Teleporter entrance", 33 => "Teleporter exit", _ => continue }
+        let d = tfc_pierce((a.x-e.x,a.y-e.y,a.z-24.0-e.z),(fx,fy,fz),wire.tfc_tall(a.weapon))
+        if d >= near { continue }
+        near = d; armor = 0; own = a.id == scene.player.id
+        name = "$what built by: ${tfc_called(scene,a.id)}"
+        hp = if a.weapon >= 32 { wire.tfc_share(a.vz,8) } else { wire.tfc_share(a.vy,256) }
+    }
+    if name.is_empty() { return ("",false) }
+    if world is .Some(t) { if t.ray(e.x,e.y,e.z,fx*near,fy*near,fz*near) < 1.0 { return ("",false) } }
+    let line = name
+    if hp != 0 { line.push("    Health: $hp%") }
+    if armor != 0 { line.push("  Armor: $armor%") }
+    (line,own)
+}
+fn tfc_called(scene: game_host.Scene, id: u16) -> str {
+    for n in scene.q3_names { if n.0 == id { return n.1.clone() } }
+    ""
+}
+/// How far along a look a box 32 wide, standing at `o`, is met.
+fn tfc_pierce(o: (f32,f32,f32), d: (f32,f32,f32), tall: f32) -> f32 {
+    let (near,far): (f32,f32) = (0.0,1000000.0)
+    for s in [(o.0-16.0,o.0+16.0,d.0),(o.1-16.0,o.1+16.0,d.1),(o.2,o.2+tall,d.2)] {
+        if std.f32.abs(s.2) < 0.00001 { if s.0 > 0.0 || s.1 < 0.0 { return 1000000.0 }; continue }
+        let (a,b) = (s.0/s.2,s.1/s.2)
+        near = std.f32.max(near,std.f32.min(a,b)); far = std.f32.min(far,std.f32.max(a,b))
+    }
+    if near > far { 1000000.0 } else { near }
+}
+
+/// CHudStatusBar, for the engineer: work in hand, else what stands.
+fn tfc_works(mut b: std.bytes.Bytes, scene: game_host.Scene) {
+    let p = scene.player
+    if p.health == 0 { return }
+    let amber: u32 = 0xffa000
+    if p.role == 4 && p.owned&(1u64<<58) != 0 { tfc_line(mut b,"Setting detpack...",8.0,-72.0,0,amber) }
+    if p.role == 8 {
+        if p.owned&(1u64<<28) != 0 { tfc_line(mut b,"Disguising...",8.0,-72.0,0,amber) }
+        else if p.skin > 0 && p.skin < 10 && p.skin != 8 { tfc_line(mut b,"Disguise: ${tfc_class(p.skin)}",8.0,-72.0,0,amber) }
+    }
+    if p.role != 9 { return }
+    if p.owned&(1u64<<58) != 0 && p.flags&64 == 0 { tfc_line(mut b,"Building...",8.0,-72.0,0,amber); return }
+    let y: f32 = -72.0
+    for a in scene.snapshot.shots {
+        if a.id != p.id { continue }
+        let text = match a.weapon {
+            17 | 29 | 30 => "Sentry gun health: ${wire.tfc_share(a.vy,256)}% ${if (p.owned>>50)&127 == 0 { "No shells" } else { "ammo: ${(p.owned>>50)&127}%" }}",
+            32 => "Entrance health: ${wire.tfc_share(a.vz,8)}%", 33 => "Exit health: ${wire.tfc_share(a.vz,8)}%", _ => ""
+        }
+        if text.is_empty() { continue }
+        tfc_line(mut b,text,8.0,y,0,amber)
+        y -= 16.0
+    }
+}
+
+fn CsOverlay.tfc_draw(mut o: CsOverlay, mut b: std.bytes.Bytes, hud: Hud, e: mac.Obj, w: f32, h: f32, scene: game_host.Scene, world: Option<wire.Terrain>) needs { mac.Sys, Metal } {
+    let .Some(t) = o.sheet else { return }
+    let p = scene.player
+    if o.last != p.weapon {
+        o.changed = if o.last == 0 { scene.tick.wrapping_sub(128) } else { scene.tick }
+        o.last = p.weapon
+    }
+    let age = scene.tick.wrapping_sub(o.changed)
+    let scale = cs_hud_scale(w,h)
+    let width = w/scale
+    let top = -h/scale
+    let amber: u32 = 0xffa000
+    b.clear()
+    sprite(mut b,0,2.0/width,-2.0*scale/h,0.0,0.0,0,0.0,0.0)
+    if p.health > 0 && p.weapon == 10 && p.flags&8192 != 0 {
+        cs_icon(mut b,192,336,width*0.5-8.0,top*0.5-8.0,16.0,16.0,0xff0000,1.0)
+    }
+    if age < 128 && p.weapon > 0 && p.weapon <= 18 && p.health != 0 {
+        let alpha = std.f32.min(1.0,(128-age).to_f32()/32.0)
+        let slots = wire.tfc_slots(p.role)
+        let x = 10.0f32
+        for i in 0..5u64 {
+            cs_icon(mut b,i.to_u32()*24,336,x,top+10.0,20.0,20.0,amber,if slots[i] == 0 { alpha*0.25 } else { alpha })
+            if slots[i] == p.weapon {
+                let n = p.weapon.to_u32()-1
+                cs_icon(mut b,n%5*192,n/5*48,x,top+34.0,170.0,45.0,amber,alpha)
+                x += 150.0
+            }
+            x += 24.0
+        }
+    }
+    tfc_works(mut b,scene)
+    // Whoever stood in the crosshair is named for a second after.
+    let named = tfc_aimed(scene,world)
+    if !named.0.is_empty() { o.named = named.0.clone(); o.named_own = named.1; o.named_at = scene.tick }
+    if p.health == 0 || scene.tick.wrapping_sub(o.named_at) >= 128 { o.named = "" }
+    if !o.named.is_empty() { tfc_line(mut b,o.named,8.0,-88.0,0,if o.named_own { 0x99ccff } else { 0xff4040 }) }
+    // Notes share one place at the top right, and the newest has it.
+    let fresh = scene.cs_notices.len()
+    for i in 0..scene.cs_notices.len() { if scene.cs_notices[i].weapon == 64 { fresh = i } }
+    if fresh != scene.cs_notices.len() && scene.tick.wrapping_sub(scene.cs_notices[fresh].tick) < 640 {
+        let text = scene.cs_notices[fresh].victim.clone()
+        tfc_line(mut b,text,std.f32.min(width-263.0,width-8.0-tfc_wide(text)),top+36.0,0,0xffffff)
+    }
+    let news = scene.cs_notices.len()
+    for i in 0..scene.cs_notices.len() { if scene.cs_notices[i].weapon == 65 { news = i } }
+    let y = top+24.0
+    for i in 0..scene.cs_notices.len() {
+        let event = scene.cs_notices[i]
+        if event.weapon >= 64 {
+            let age = scene.tick.wrapping_sub(event.tick)
+            if i == news && age < 256 {
+                tfc_line(mut b,event.victim,width*0.5,top*0.75,1,0xffa000)
+                tfc_line(mut b,event.killer,width*0.5,top*0.75+16.0,1,0xffa000)
+            }
+            continue
+        }
+        tfc_line(mut b,event.victim,width-12.0,y,2,0x88b4de)
+        let x = width-20.0-tfc_wide(event.victim)
+        if event.weapon > 0 && event.weapon <= 28 {
+            let n = event.weapon.to_u32()-1
+            cs_icon(mut b,n%16*64,288+n/16*24,x-64.0,y,64.0,24.0,amber,1.0)
+        } else { cs_icon(mut b,128,336,x-40.0,y,32.0,16.0,amber,1.0) }
+        tfc_line(mut b,event.killer,x-72.0,y,2,0xff7373)
+        y += 24.0
+    }
+    chat_batch(b,hud.pipeline,hud,e,t)
+}

@@ -1,0 +1,42 @@
+/// Record one animated preview per independent target. Each pass precedes
+/// the UI that samples it, without a second submission or CPU readback.
+namespace gfx
+
+struct Preview { dir: str, target: mac.Obj, role: u64, yaw: f32, seconds: f32 }
+
+pub fn Canvas.model(mut c: Canvas, b: Box, dir: str, target: mac.Obj, role: u64, yaw: f32, seconds: f32) {
+    if !c.shows(b) || b.w <= 0.0 || b.h <= 0.0 { return }
+    c.models.push(Preview { dir: dir.clone(),target,role,yaw,seconds })
+    c.sprite(b,target,(0.0,0.0,1.0,1.0),ink(0xffffff),false,false)
+}
+
+fn Preview.render(p: Preview, cmd: mac.Obj, mut renderer: gamerender.Renderer) needs { mac.Sys, gamerender.Metal } {
+    if !gamerender.preview(mut renderer,cmd,p.target,p.role,p.yaw,p.seconds) { p.clear(cmd) }
+}
+
+// A missing skin must never leave the previous selection on screen.
+fn Preview.clear(p: Preview, cmd: mac.Obj) needs { mac.Sys } {
+    let pass = mac.Sys.pass(mac.Sys.c_pass())
+    let a = mac.Sys.slot(mac.Sys.attachments(pass),0)
+    mac.Sys.set_target(a,p.target)
+    mac.Sys.set_load(a,2)
+    mac.Sys.set_store(a,1)
+    mac.Sys.set_clear(a,mac.Clear { r: 0.0,g: 0.0,b: 0.0,a: 0.0 })
+    if mac.Sys.encoder(cmd,pass) is .Some(e) { mac.Sys.end_encoding(e) }
+}
+
+pub fn Gpu.close_preview(mut g: Gpu) needs { mac.Sys } {
+    if g.preview.try_pop() is .Some(r) { gamerender.close(move r) }
+    g.preview_dir = ""
+}
+
+fn Gpu.previews(mut g: Gpu, c: Canvas, cmd: mac.Obj) needs { mac.Sys,gamerender.Metal } {
+    for p in c.models {
+        if g.preview_dir != p.dir {
+            g.close_preview()
+            g.preview_dir = p.dir.clone()
+            if (try gamerender.open_preview(g.device,p.dir)).ok() is .Some(r) { g.preview.push(move r) }
+        }
+        if g.preview.is_empty() { p.clear(cmd) } else { p.render(cmd,mut g.preview[0]) }
+    }
+}

@@ -1,0 +1,35 @@
+/// The slow wander of a scope, the same waves the server aims the round by.
+namespace gamerender
+
+@derive(Copy)
+struct EtSway { time: u64 = 0, clock: f64 = 0.0, aim: f32 = 0.0, ammo: u16 = 0, weapon: u8 = 0 }
+
+/// Degrees left and up, once a frame. The clock is the server's, smoothed between snapshots.
+pub fn EtSway.frame(mut s: EtSway, tick: u32, p: wire.GamePlayer, scoped: bool, now: u64, calm: bool = false) -> (f32,f32) {
+    let dt = std.f64.clamp((now-std.num.min(now,s.time)).to_f64()*0.000000001,0.0,0.25)
+    let heard = tick.to_f64()/128.0
+    s.time = now; s.clock += dt
+    let late = heard-s.clock
+    if std.f64.abs(late) > 0.25 { s.clock = heard } else { s.clock += late*std.f64.min(1.0,dt*2.0) }
+    if !scoped || s.weapon != p.weapon { s.aim = 0.0; s.weapon = p.weapon; s.ammo = p.ammo; return (0.0,0.0) }
+    let low = p.flags&2 != 0 || p.armor&1 != 0
+    s.aim = wire.et_settle(s.aim,p.weapon,true,low,std.f32.abs(p.vx)+std.f32.abs(p.vy),dt.to_f32(),calm)
+    if p.ammo < s.ammo { s.aim = wire.et_jolt(s.aim,p.weapon,true,0.0,calm && p.role == 5) }
+    s.ammo = p.ammo
+    wire.et_sway(s.clock,p.weapon,s.aim)
+}
+
+test "ET scope sways as the server aims, opens with a shot and is still without a scope" {
+    let s = EtSway {}
+    let p = wire.GamePlayer { id: 1, health: 100, weapon: 10, ammo: 10 }
+    let now = 1000000000u64
+    assert s.frame(1280,p,false,now) == (0.0,0.0)
+    // Settled, two seconds on: a quarter of the way round the yaw wave.
+    for i in 1..257u64 { now += 7812500; let _ = s.frame(1280+i.to_u32(),p,true,now) }
+    let (side,up) = s.frame(1536,p,true,now)
+    let (a,b) = wire.et_sway(12.0,10,0.0)
+    assert std.f32.abs(side-a) < 0.002 && std.f32.abs(up-b) < 0.002 && std.f32.abs(a) <= 0.14
+    p.ammo = 9
+    let (wide,_) = s.frame(1536,p,true,now)
+    assert std.f32.abs(wide) > std.f32.abs(side)*5.0
+}

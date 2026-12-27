@@ -1,0 +1,326 @@
+/// What people type, drawn as each title draws it: its place, its letters, its
+/// colours, its fade, and the line being typed.
+namespace gamerender
+
+pub struct Speech {
+    pub tick: u32 = 0, pub from: u16 = 0, pub name: str = "", pub text: str = ""
+    pub side: bool = false, pub dead: bool = false, pub blue: bool = false, pub radio: bool = false
+}
+
+// Any script, drawn once by CoreText. Rows of 1024 by 24, the first a plain
+// white block and the second clear, so that no letter touches it.
+struct ChatInk { sheet: Option<mac.Obj> = .None, pipeline: Option<mac.Obj> = .None, rows: Vec<(str,f32)> = [], next: u64 = 0 }
+
+// `cell` is the row, `fill` how many texels of it. Enemy Territory blends
+// before its display ramp, the rest on the picture as it is.
+priv const CHAT_SOURCE: str = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct Sprite { float4 rect; uint cell, rgb; float fill, opacity; };
+struct Varying { float4 position [[position]]; float2 uv; half4 color; };
+vertex Varying chat_vertex(uint v [[vertex_id]], uint n [[instance_id]], constant Sprite *layout [[buffer(0)]]) {
+    Sprite s = layout[n+1];
+    float2 t = float2(v&1,v>>1);
+    Varying o;
+    o.position = float4((s.rect.xy+t*s.rect.zw)*layout[0].rect.xy-1,0,1);
+    o.uv = (float2(0,s.cell)+t*float2(s.fill,24))/1024;
+    o.color = half4(half3(s.rgb>>16,(s.rgb>>8)&255,s.rgb&255)/255.0h,1.0h)*half(s.opacity);
+    // GoldSrc letters add to the picture. Only black covers it.
+    if (layout[0].fill > 0 && s.rgb != 0) o.color.a = 0;
+    return o;
+}
+half4 ink(Varying in, texture2d<half> rows) {
+    constexpr sampler lin(filter::linear,address::clamp_to_edge);
+    return rows.sample(lin,in.uv)*in.color;
+}
+fragment half4 chat_fragment(Varying in [[stage_in]], texture2d<half> rows [[texture(0)]]) { return ink(in,rows); }
+fragment float4 chat_ramped(Varying in [[stage_in]], float4 under [[color(0)]], texture2d<half> rows [[texture(0)]]) {
+    float4 c = float4(ink(in,rows));
+    return float4(pow(saturate(c.rgb+pow(under.rgb,1.3f)*(1-c.a)),.769231f),1);
+}
+"#
+
+@derive(Copy, Eq) enum Face { Verdana, Console, Heavy }
+
+priv fn ChatInk.open(mut o: ChatInk, device: mac.Obj, ramped: bool) -> Option<mac.Obj> needs { mac.Sys, Metal } {
+    if o.sheet is .Some(t) { return .Some(t) }
+    let err = mac.Out { raw: 0 }
+    let .Some(lib) = game_library(device,CHAT_SOURCE,mut err) else { return .None }
+    defer mac.Sys.release(lib)
+    let .Some(v) = mac.Sys.function(lib,mac.text("chat_vertex")) else { return .None }
+    defer mac.Sys.release(v)
+    let .Some(f) = mac.Sys.function(lib,mac.text(if ramped { "chat_ramped" } else { "chat_fragment" })) else { return .None }
+    defer mac.Sys.release(f)
+    let d = mac.Sys.new(mac.Sys.c_pipeline())
+    defer mac.Sys.release(d)
+    mac.Sys.set_vertex(d,v)
+    mac.Sys.set_fragment(d,f)
+    Metal.depth_format(d,252)
+    let a = mac.Sys.slot(mac.Sys.attachments(d),0)
+    mac.Sys.set_format(a,80)
+    mac.Sys.set_blend(a,!ramped)
+    mac.Sys.set_src_rgb(a,1)
+    mac.Sys.set_dst_rgb(a,5)
+    mac.Sys.set_src_alpha(a,1)
+    mac.Sys.set_dst_alpha(a,5)
+    let .Some(made) = mac.Sys.pipeline(device,d,mut err) else { return .None }
+    let desc = mac.Sys.describe_texture(mac.Sys.c_texture(),70,1024,1024,false)
+    let .Some(t) = mac.Sys.texture(device,desc) else { return .None }
+    let white = Vec.filled(1024*24*4,255u8)
+    mac.Sys.fill(t,mac.Region { x: 0,y: 0,z: 0,w: 1024,h: 24,d: 1 },0,white,4096)
+    mac.Sys.fill(t,mac.Region { x: 0,y: 24,z: 0,w: 1024,h: 24,d: 1 },0,Vec.filled(1024*24*4,0u8),4096)
+    o.sheet = .Some(t); o.pipeline = .Some(made)
+    .Some(t)
+}
+
+fn ChatInk.close(o: ChatInk) needs { mac.Sys } {
+    if o.sheet is .Some(t) { mac.Sys.release(t) }
+    if o.pipeline is .Some(p) { mac.Sys.release(p) }
+}
+
+/// The row of a text and its width in points of 12.
+priv fn ChatInk.row(mut o: ChatInk, sheet: mac.Obj, text: str, face: Face) -> (u32,f32) needs { mac.Sys } {
+    let key = "${match face { .Verdana => "v", .Console => "c", .Heavy => "h" }}$text"
+    for i in 0..o.rows.len() { if o.rows[i].0 == key { return ((i+2).to_u32()*24,o.rows[i].1) } }
+    let pool = mac.Sys.pool_push()
+    defer mac.Sys.pool_pop(pool)
+    let words = mac.text(text)
+    let font = mac.Sys.font(mac.text(match face { .Verdana => "Verdana-Bold", .Console => "Menlo-Bold", .Heavy => "Arial-Black" }),12.0,mac.Slant { a: 1.0, b: 0.0, c: 0.0, d: 1.0, x: 0.0, y: 0.0 })
+    let attrs = mac.Sys.new(mac.Sys.c_dict())
+    let fit = mac.Sys.font_for(font,words,mac.Span { at: 0, len: mac.Sys.length(words) })
+    mac.Sys.put(attrs,fit,mac.text("NSFont"))
+    let rich = mac.Sys.attributed(mac.Sys.alloc(mac.Sys.c_attributed()),words,attrs)
+    let line = mac.Sys.line(rich)
+    let wide = std.f64.min(1024.0,mac.Sys.line_width(line,0,0,0)).to_f32()+1.0
+    let px = Vec.filled(1024*24*4,0u8)
+    if mac.Sys.bitmap(.None,mac.size(1024),mac.size(24),mac.size(8),mac.size(1024),.None,7) is .Some(c) {
+        mac.Sys.text_at(c,0.0,7.0)
+        mac.Sys.draw_line(line,c)
+        let mask = Vec.filled(1024*24,0u8)
+        let _ = mac.Sys.copy_out(mut mask,mac.Sys.pixels(c),mac.size(1024*24))
+        for i in 0..1024*24u64 { for j in 0..4u64 { px[4*i+j] = mask[i] } }
+        mac.Sys.release(c)
+    }
+    mac.Sys.release(line); mac.Sys.release(rich); mac.Sys.release(attrs); mac.Sys.release(fit); mac.Sys.release(font)
+    let at = o.next%40
+    o.next += 1
+    mac.Sys.fill(sheet,mac.Region { x: 0, y: (at+2)*24, z: 0, w: 1024, h: 24, d: 1 },0,px,4096)
+    if at < o.rows.len() { o.rows[at] = (key,wide) } else { o.rows.push((key,wide)) }
+    ((at+2).to_u32()*24,wide)
+}
+
+/// One run of text with its top left corner at x and y, `size` to the em. Returns where it ends.
+priv fn ChatInk.write(mut o: ChatInk, mut b: std.bytes.Bytes, sheet: mac.Obj, text: str, face: Face, x: f32, y: f32, size: f32, color: u32, alpha: f32) -> f32 needs { mac.Sys } {
+    if text.is_empty() { return x }
+    let (v,wide) = o.row(sheet,text,face)
+    let k = size/12.0
+    sprite(mut b,v,x,y,wide*k,24.0*k,color,wide,alpha)
+    x+(wide-1.0)*k
+}
+
+priv fn plain(text: str) -> bool { for c in std.bytes.of_str(text) { if c < 32 || c >= 127 { return false } }; true }
+
+/// The last letters of a line that has grown too long for its place.
+priv fn tail(text: str, most: u64) -> str {
+    let count = 0u64
+    let at = 0u64
+    while at < text.len() { at = gfx.next_char(text,at); count += 1 }
+    at = 0
+    while count > most { at = gfx.next_char(text,at); count -= 1 }
+    text[at..text.len()].clone()
+}
+
+/// Where a line is broken: whole words when it can be, at most `most` letters each.
+fn chat_wrap(text: str, most: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let (start,at,count,space) = (0u64,0u64,0u64,0u64)
+    while at < text.len() {
+        if text.byte(at) == 32 { space = at }
+        at = gfx.next_char(text,at)
+        count += 1
+        if count < most || at >= text.len() { continue }
+        let cut = if space > start { space } else { at }
+        out.push(text[start..cut].clone())
+        start = if space > start { space+1 } else { at }
+        at = start; count = 0; space = start
+    }
+    if start < text.len() { out.push(text[start..text.len()].clone()) }
+    out
+}
+
+/// How many notify lines of Quake III a line of speech takes: 126 letters across.
+pub fn chat_rows(s: Speech) -> u64 { std.num.max(1,chat_wrap("${s.name}: ${s.text}",126).len()) }
+
+/// The one call: everything heard and the line being typed, over the display of any title.
+/// `above` is how many lines of its own the title already has in the same place.
+pub fn chat_draw(mut o: ChatInk, mut b: std.bytes.Bytes, hud: Hud, sheet: Option<mac.Obj>, device: mac.Obj, e: mac.Obj, w: f32, h: f32, scene: game_host.Scene, above: u64) needs { mac.Sys, Metal } {
+    if (scene.speech.is_empty() && scene.typing.is_none()) || w <= 0.0 || h <= 0.0 { return }
+    let .Some(ink) = o.open(device,scene.game == 2 && hud.words.is_some()) else { return }
+    let gold = scene.game == 1 || scene.game == 3
+    let scale = if gold { cs_hud_scale(w,h) } else { std.f32.min(w/640.0,h/480.0) }
+    let width = w/scale
+    let top = -h/scale
+    b.clear()
+    sprite(mut b,0,2.0/width,-2.0*scale/h,0.0,0.0,0,if gold { 1.0 } else { 0.0 },0.0)
+    // The title's own letters, where it has them, on their own sheet.
+    let own = std.bytes.Bytes.with_capacity(4096)
+    own.push_bytes(b.view_of()[0..32])
+    let blink = Metal.sky_time()
+    if gold {
+        // CHudSayText: five lines in console letters, the name in the colour of its side.
+        let y: f32 = if scene.game == 1 { -168.0 } else { -186.0 }
+        for s in scene.speech {
+            let hue: u32 = if s.blue { 0x99ccff } else { 0xff4040 }
+            let tag = if s.dead && scene.game == 1 { "*DEAD* " } else if s.side && scene.game == 3 { "(TEAM) " } else { "" }
+            let x = o.write(mut b,ink,"$tag${s.name}",.Verdana,10.0,y,12.0,hue,1.0)
+            let rest = if s.name.is_empty() { s.text.clone() } else if s.radio { " (RADIO): ${s.text}" } else if scene.game == 1 { " :  ${s.text}" } else { ": ${s.text}" }
+            let rows = chat_wrap(rest,std.f32.max(16.0,(width-x-50.0)/8.0).to_u64())
+            for k in 0..rows.len() {
+                if k != 0 { y += 18.0 }
+                let _ = o.write(mut b,ink,rows[k],.Verdana,if k == 0 { x+(if rest.byte(0) == 32 { 4.0 } else { 0.0 }) } else { 18.0 },y,12.0,if s.radio { 0xffb000 } else { 0xffb41e },1.0)
+            }
+            y += 18.0
+        }
+        if scene.typing is .Some(t) {
+            // Con_DrawNotify: the mode, a colon and the end of the text, eight pixels in at the top.
+            let x = o.write(mut b,ink,if t.0 { "say_team" } else { "say" },.Verdana,8.0,top,12.0,0xffb41e,1.0)+3.0
+            x = o.write(mut b,ink,":",.Verdana,x,top,12.0,0xffb41e,1.0)+3.0
+            x = o.write(mut b,ink,tail(t.1,std.f32.max(8.0,(width-x-24.0)/10.0).to_u64()),.Verdana,x,top,12.0,0xffb41e,1.0)
+            if (blink*4.0).to_u64()%2 == 1 { sprite(mut b,0,x+1.0,top+16.0,8.0,2.0,0xffb41e,24.0,1.0) }
+        }
+    } else if scene.game == 0 {
+        // CG_Printf: notify letters, the name white and the words green, below what died before them.
+        for s in scene.speech {
+            let y = top
+            for n in scene.cs_notices { if wire.before(n.tick,s.tick) { y += 10.0 } }
+            for q in scene.speech { if q.tick == s.tick && q.from == s.from { break }; y += 10.0*chat_rows(q).to_f32() }
+            let rows = chat_wrap("${s.name}: ${s.text}",126)
+            for k in 0..rows.len() {
+                if plain(s.name) && plain(s.text) {
+                    for i in 0..rows[k].len() {
+                        let c = rows[k].byte(i).to_u32()
+                        if c != 32 { sprite(mut own,0xa0000000u32 | ((c%16)*16) | ((c/16)<<14),5.0+5.0*i.to_f32(),y,5.0,10.0,if k == 0 && i < s.name.len()+2 { 0xffffff } else { 0x00ff00 },1.0,1.0) }
+                    }
+                } else if k == 0 {
+                    let x = o.write(mut b,ink,"${s.name}: ",.Console,5.0,y-4.0,8.3,0xffffff,1.0)
+                    let cut = std.num.min(rows[0].len(),s.name.len()+2)
+                    let _ = o.write(mut b,ink,rows[0][cut..rows[0].len()],.Console,x,y-4.0,8.3,0x00ff00,1.0)
+                } else { let _ = o.write(mut b,ink,rows[k],.Console,5.0,y-4.0,8.3,0x00ff00,1.0) }
+                y += 10.0
+            }
+        }
+    } else if hud.words is .Some(words) {
+        // CG_DrawTeamInfo: nine to a line from the bottom up, each in a bar of the
+        // side's colour, all of it fading over eight seconds.
+        let y: f32 = -2.0-9.0*above.to_f32()
+        let axis = scene.player.skin > 5
+        for k in 0..scene.speech.len() {
+            let s = scene.speech[scene.speech.len()-1-k]
+            let alpha = 1.0-std.f32.min(1.0,(if wire.before(scene.tick,s.tick) { 0 } else { scene.tick.wrapping_sub(s.tick) }).to_f32()/1024.0)
+            let rows = chat_wrap("${s.name}: ${s.text}",70)
+            for n in 0..rows.len() {
+                let r = rows.len()-1-n
+                y -= 9.0
+                sprite(mut b,0,160.0,y,380.0,9.0,if axis { 0xff0000 } else { 0x0000ff },24.0,0.33*alpha)
+                let named = if r == 0 { std.num.min(rows[0].len(),s.name.len()+2) } else { 0 }
+                let (name,rest) = (rows[r][0..named].clone(),rows[r][named..rows[r].len()].clone())
+                if plain(rows[r]) {
+                    let x = words.write(mut own,name,161.0,y+8.0,0.2,alpha)
+                    let _ = words.write(mut own,rest,x,y+8.0,0.2,alpha,0x00ff00)
+                } else {
+                    let x = o.write(mut b,ink,name,.Verdana,161.0,y-3.5,8.0,0xffffff,alpha)
+                    let _ = o.write(mut b,ink,rest,.Verdana,x,y-3.5,8.0,0x00ff00,alpha)
+                }
+            }
+        }
+    }
+    if scene.game == 0 { if scene.typing is .Some(t) {
+        // Con_DrawNotify: big letters under the notify lines.
+        let y = top+10.0*std.num.min(4,scene.cs_notices.len()).to_f32()
+        for s in scene.speech { y += 10.0*chat_rows(s).to_f32() }
+        let prompt = if t.0 { "say_team:" } else { "say:" }
+        let field = 8.0+16.0*(prompt.len()+(if t.0 { 1 } else { 0 })).to_f32()
+        let shown = tail(t.1,std.f32.max(8.0,(width-field-32.0)/16.0).to_u64())
+        let letters = std.bytes.Bytes.with_capacity(1024)
+        letters.push_bytes(b.view_of()[0..32])
+        q3_type(mut letters,prompt,8.0,y,0xffffff,1.0)
+        let end = field+16.0*shown.len().to_f32()
+        if plain(shown) { q3_type(mut letters,shown,field,y,0xffffff,1.0) }
+        else { end = o.write(mut b,ink,shown,.Console,field,y-7.0,20.0,0xffffff,1.0) }
+        if (blink*4.0).to_u64()%2 == 0 { sprite(mut b,0,end,y+13.0,14.0,3.0,0xffffff,24.0,1.0) }
+        chat_batch(letters,hud.pipeline,hud,e,sheet ?? hud.atlas)
+    } }
+    if scene.game == 2 { if scene.typing is .Some(t) { if hud.words is .Some(words) {
+        // ui/ingame_messagemode.menu, 320 by 64 in the middle, 320 down.
+        let (x,y) = (width*0.5-160.0,top+320.0)
+        frame(mut b,x,y,320.0,64.0,0,0.85,0x808080,0.5)
+        sprite(mut b,0,x+2.0,y+2.0,316.0,12.0,0x29332b,24.0,0.8)
+        let _ = o.write(mut b,ink,"SEND MESSAGE",.Heavy,x+5.0,y-1.5,9.0,0x999999,1.0)
+        sprite(mut b,0,x+34.0,y+16.0,282.0,10.0,0x808080,24.0,0.2)
+        frame(mut b,x+6.0,y+40.0,151.0,18.0,0x4d4d4d,0.4,0x1a1a1a,0.5)
+        frame(mut b,x+163.0,y+40.0,151.0,18.0,0x4d4d4d,0.4,0x1a1a1a,0.5)
+        let _ = words.write(mut own,"To:",x+4.0,y+36.0,0.2,1.0,0x999999)
+        let _ = words.write(mut own,"CANCEL",x+81.5-words.span("CANCEL",0.3)*0.5,y+54.0,0.3,1.0,0x999999)
+        let _ = words.write(mut own,"SEND",x+238.5-words.span("SEND",0.3)*0.5,y+54.0,0.3,1.0,0x999999)
+        let _ = shaded(words,mut own,if t.0 { "Team" } else { "All" },x+12.0+words.span("To:",0.2),y+36.0)
+        let end = shaded(words,mut own,"Say:",x+4.0,y+24.0)+8.0
+        let shown = tail(t.1,54)
+        if plain(shown) { end = shaded(words,mut own,shown,end,y+24.0) } else { end = o.write(mut b,ink,shown,.Verdana,end,y+12.5,8.0,0x999999,1.0) }
+        if (blink*5.0).to_u64()%2 == 0 { let _ = shaded(words,mut own,"|",end,y+24.0) }
+    } } }
+    if o.pipeline is .Some(pipe) { chat_batch(b,pipe,hud,e,ink) }
+    if scene.game == 0 { if sheet is .Some(t) { chat_batch(own,hud.pipeline,hud,e,t) } }
+    if scene.game == 2 { if hud.words is .Some(words) { chat_batch(own,hud.pipeline,hud,e,words.sheet) } }
+}
+
+/// A filled box with its edge one wide.
+priv fn frame(mut b: std.bytes.Bytes, x: f32, y: f32, w: f32, h: f32, fill: u32, solid: f32, edge: u32, line: f32) {
+    sprite(mut b,0,x,y,w,h,fill,24.0,solid)
+    sprite(mut b,0,x,y,w,1.0,edge,24.0,line)
+    sprite(mut b,0,x,y+h-1.0,w,1.0,edge,24.0,line)
+    sprite(mut b,0,x,y,1.0,h,edge,24.0,line)
+    sprite(mut b,0,x+w-1.0,y,1.0,h,edge,24.0,line)
+}
+
+/// Menu letters over their shadow. Returns where they end.
+priv fn shaded(t: EtText, mut b: std.bytes.Bytes, text: str, x: f32, y: f32) -> f32 {
+    let _ = t.write(mut b,text,x+1.0,y+1.0,0.2,1.0,0)
+    t.write(mut b,text,x,y,0.2,1.0,0x999999)
+}
+
+/// SpectatorGUI: a dark bar above and one below, 66 of 480 lines each.
+fn chat_bars(mut o: ChatInk, mut b: std.bytes.Bytes, hud: Hud, device: mac.Obj, e: mac.Obj) needs { mac.Sys, Metal } {
+    let .Some(ink) = o.open(device,false) else { return }
+    let .Some(pipe) = o.pipeline else { return }
+    b.clear()
+    sprite(mut b,0,2.0,-2.0/480.0,0.0,0.0,0,1.0,0.0)
+    sprite(mut b,0,0.0,-480.0,1.0,66.0,0,24.0,0.769)
+    sprite(mut b,0,0.0,-66.0,1.0,66.0,0,24.0,0.769)
+    chat_batch(b,pipe,hud,e,ink)
+}
+
+/// The head and as many sprites as there are, 127 at a time.
+fn chat_batch(b: std.bytes.Bytes, pipe: mac.Obj, hud: Hud, e: mac.Obj, t: mac.Obj) needs { mac.Sys, Metal } {
+    if b.len() <= 32 { return }
+    mac.Sys.use_pipeline(e,pipe)
+    Metal.use_depth(e,hud.depth)
+    mac.Sys.use_texture(e,.Some(t),0)
+    // Metal takes 4096 bytes at once: the head and 127 letters.
+    let at = 32u64
+    while at < b.len() {
+        let end = std.num.min(b.len(),at+127*32)
+        let part = std.bytes.Bytes.with_capacity(4096)
+        part.push_bytes(b.view_of()[0..32])
+        part.push_bytes(b.view_of()[at..end])
+        mac.vertex_bytes(e,part,part.len(),0)
+        mac.Sys.draw(e,4,0,4,(end-at)/32,0)
+        at = end
+    }
+}
+
+test "a long line of speech is broken at words, or anywhere when it has none" {
+    assert chat_wrap("one two three",8) == ["one two","three"]
+    assert chat_wrap("界界界界",3) == ["界界界","界"]
+    assert chat_wrap("",3).is_empty() && chat_wrap("abc",3) == ["abc"]
+    assert chat_rows(Speech { name: "a", text: "b" }) == 1
+}

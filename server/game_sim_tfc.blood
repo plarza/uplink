@@ -1,0 +1,1079 @@
+namespace uplinkd
+
+struct Fortress {
+    feign: u8 = 0, metal: u16 = 0
+    killer: u16 = 0, fatal: u8 = 0
+    grenade: u8 = 0, fuse: u64 = 0, next: u64 = 0
+    disguise: u8 = 0, build: u8 = 0, timer: u64 = 640
+    planting: u64 = 0, spent: bool = false
+    // Ammunition this class cannot fire: nails, rockets and cells.
+    spare: [u16;3] = [0,0,0], daze: u64 = 0
+    concussion: u64 = 0, hit: u64 = 0, kill: u64 = 0
+    discard: bool = false, flames: u16 = 0, medic: u64 = 0, pain: u64 = 0, sides: u16 = 0
+    previous: u8 = 0, shells: u16 = 0, rockets: u16 = 0
+    // Wounds in the legs, the health they were last weighed at, and visions.
+    legs: f32 = 0.0, seen: u16 = 0, trip: u64 = 0
+    // Held in place by work in hand or by a teleporter, whose flash hides all.
+    rooted: u64 = 0, fade: u64 = 0
+    // A line of text owed to this player, the disguise it last knew of, the one
+    // being put on, a detpack set from the menu, and when touch last spoke.
+    word: u8 = 0, said: u16 = 0, worn: u8 = 0, guise: u8 = 0, going: u64 = 0, auto: bool = false, nag: u64 = 0, lying: bool = false
+}
+
+fn Fighter.tfc_spawn(mut f: Fighter) {
+    let role = f.p.role
+    // Fresh 2fort spawns, in role order. Pickup caps are independent.
+    let armor: [u16;10] = [25,25,100,50,50,150,50,25,25,0]
+    let primary: [u8;10] = [4,10,6,7,5,9,12,14,16,1]
+    let secondary: [u16;10] = [3,0,1,2,2,1,4,2,2,0]
+    let index = role.to_u64()-1
+    f.p.health = wire.tfc_limits(role).0
+    f.p.armor = armor[index]
+    for w in wire.tfc_slots(role) {
+        if w != 0 { f.equip(3,[w]) }
+    }
+    f.tf.shells = tfc_shells(role)
+    f.tf.spare = [0,0,match role { 1 => 50, 6 => 30, 8 => 10, _ => 0 }]
+    f.tf.rockets = if role == 3 { 6 } else if role == 4 { 14 } else { 0 }
+    match role {
+        2 => { f.tf.shells = 60; f.rounds[10] = 20; f.rounds[11] = 60 },
+        5 => f.rounds[5] = 50,
+        6 => { f.tf.shells = 176; f.rounds[9] = 176 },
+        7 => f.rounds[12] = 120,
+        8 => { f.rounds[4] = 24; f.rounds[14] = 24 },
+        9 => { f.rounds[16] = 25; f.tf.metal = 100 },
+        _ => {}
+    }
+    f.p.weapon = primary[index]
+    for j in 0..2u64 {
+        let w = wire.tfc_grenade(role,j == 1)
+        if w != 0 { f.rounds[w.to_u64()] = if j == 0 { 2 } else { secondary[index] } }
+    }
+}
+
+/// Upper inventory bits are display-only. The server only accepts slots 1..31.
+/// Counts, active fuse, charge and movement modifiers share the existing wide lane.
+fn Fighter.tfc_snapshot(f: Fighter, mut p: wire.GamePlayer, now: u64) {
+    // A corpse has no active reserve or grenades. Reuse that lane until spawn.
+    if p.health == 0 {
+        p.owned |= (f.tf.killer.to_u64()<<19) | (f.tf.fatal.to_u64()<<35)
+        return
+    }
+    if p.role == 2 && p.weapon == 10 { p.ammo = f.tf.shells }
+    if p.role == 8 && f.tf.disguise != 0 { p.skin = f.tf.disguise }
+    if p.role == 8 && f.tf.feign != 0 {
+        p.skin = 11
+        if f.tf.feign == 2 { p.owned |= 1u64<<27 }
+    }
+    if p.role == 8 && f.tf.going != 0 { p.owned |= 1u64<<28 }
+    if p.role == 9 {
+        if p.weapon == 17 { p.ammo = f.tf.metal }
+        if f.tf.metal >= 100 { p.owned |= 1u64<<27 }
+        if f.tf.metal >= 130 { p.owned |= 1u64<<28 }
+        if f.tf.metal >= 125 { p.owned |= 1u64<<61 }
+    }
+    if wire.tfc_tube(p.weapon) { p.owned |= f.tfc_reserve().to_u64()<<19 }
+    if f.tf.hit > now { p.owned |= 1u64<<62 }
+    if f.tf.kill > now { p.owned |= 1u64<<63 }
+    let a = wire.tfc_grenade(p.role,false)
+    let b = wire.tfc_grenade(p.role,true)
+    p.owned |= f.rounds[a.to_u64()].to_u64()<<32 | f.rounds[b.to_u64()].to_u64()<<36
+    if f.tf.fuse > now {
+        p.owned |= (f.tf.fuse-now)<<40
+        if f.tf.grenade == b { p.owned |= 1u64<<49 }
+    }
+    let progress: u64 = 0
+    if f.charge != 0 { progress = std.num.min(now-f.charge,896)*128/896 }
+    if f.spin != 0 { progress = if f.spin <= now { 128 } else { 128-(f.spin-now)*128/77 } }
+    if f.tf.planting > now { progress = 128-(f.tf.planting-now)/3; p.owned |= 1u64<<58 }
+    if f.tf.rooted > now { p.owned |= 1u64<<58 }
+    if f.tf.fade > now { p.flags |= 64 }
+    if f.slow > now { p.owned |= 1u64<<59 }
+    p.owned |= (f.tf.legs+0.5).to_u64()<<29
+    if f.tf.trip > now { p.owned |= 1 }
+    // A fresh blast drops the mark for one frame, so the client restarts.
+    if f.tf.concussion > now && now >= f.tf.daze+4 { p.owned |= 1u64<<60 }
+    if f.tf.spent { p.owned |= 1u64<<61 }
+    if f.tf.medic > now { p.flags |= 8 }
+    // Which way the last wound came from: front, right, rear and left.
+    if f.tf.pain > now { p.flags |= f.tf.sides }
+    p.owned |= progress<<50
+}
+
+fn Fighter.tfc_actions(mut f: Fighter, now: u64) {
+    let role = f.p.role
+    if f.pressed&8192 != 0 && f.tf.previous != 0 { f.requested = f.tf.previous }
+    if f.pressed&128 != 0 {
+        match role {
+            2 => if f.p.weapon == 10 { f.modes ^= 1u64<<10 },
+            3 => f.pressed |= 256,
+            5 => f.requested = 18,
+            6 => f.requested = 9,
+            7 => f.requested = 12,
+            8 => if f.p.weapon == 15 { f.requested = if f.tf.feign != 0 { 56 } else { 54 } },
+            _ => {}
+        }
+    }
+    // Menu requests use the same sequenced input as weapon switches.
+    let choice = f.requested
+    if choice == 58 { f.tf.discard = true }
+    // The voice line and the cross overhead last four seconds.
+    if choice == 57 && f.tf.medic <= now { f.tf.medic = now+512 }
+    if role == 4 && choice >= 32 && choice <= 34 && f.tf.planting == 0 {
+        f.tf.timer = if choice == 32 { 640 } else if choice == 33 { 2560 } else { 6400 }
+        f.tf.auto = true
+    }
+    if choice == 35 { f.tf.auto = false }
+    if role == 8 {
+        if choice == 56 { f.tf.feign = 0 }
+        if (choice == 54 || choice == 55) && !f.b.ground && f.tf.feign == 0 { f.tf.word = 48 }
+        if (choice == 54 || choice == 55) && f.b.ground && f.tf.grenade == 0 {
+            f.tf.feign = choice-53
+            f.invis = 0
+            f.b.vx = 0.0; f.b.vy = 0.0
+        }
+        if f.tf.feign != 0 {
+            if (f.cmd.buttons|f.pressed)&80 != 0 { f.tf.feign = 0; f.ready = now+64 }
+            f.requested = 0
+            return
+        }
+        // Changing clothes takes four seconds.
+        if choice == 40 && f.tf.disguise != 0 { f.tf.disguise = 0; f.tf.worn = 0; f.tf.word = 47 }
+        if choice == 40 { f.tf.going = 0 }
+        if choice > 40 && choice <= 49 && choice-40 != f.tf.disguise && (f.tf.going == 0 || choice-40 != f.tf.guise) {
+            f.tf.guise = choice-40; f.tf.going = now+512
+            f.tf.word = 43
+        }
+        if f.tf.going != 0 && f.tf.going <= now {
+            f.tf.going = 0; f.tf.disguise = f.tf.guise; f.tf.worn = f.tf.guise
+            f.tf.word = 44; f.tf.said = f.tf.guise.to_u16()
+        }
+        if f.cmd.buttons&64 != 0 || f.pressed&64 != 0 {
+            f.tf.disguise = 0
+            if f.tf.going != 0 { f.tf.going = 0; f.tf.word = 46 }
+        }
+    }
+    if role == 9 && ((choice >= 50 && choice <= 53) || (choice >= 20 && choice <= 30)) { f.tf.build = choice }
+    if f.requested >= 19 { f.requested = 0 }
+
+    let setting = f.cmd.buttons&4096 != 0 || f.tf.auto
+    if role == 4 && setting && !f.tf.spent && f.tf.planting == 0 && !f.b.ground && (f.tf.auto || f.pressed&4096 != 0) { f.tf.word = 39 }
+    if role == 4 && !f.tf.spent && setting && f.b.ground && f.tf.grenade == 0 {
+        if f.tf.planting == 0 { f.tf.planting = now+384; f.tf.word = 34; f.tf.said = (f.tf.timer/128).to_u16() }
+        f.b.vx = 0.0; f.b.vy = 0.0
+    } else {
+        if f.tf.planting > now { f.tf.word = 40 }
+        f.tf.planting = 0; f.tf.auto = false
+    }
+    if f.tf.planting != 0 || f.tf.grenade != 0 || f.tf.next > now || f.pressed&3072 == 0 { return }
+    let w = wire.tfc_grenade(role,f.pressed&1024 == 0)
+    if f.pressed&3072 == 3072 && (w == 0 || f.rounds[w.to_u64()] == 0) {
+        w = wire.tfc_grenade(role,true)
+    }
+    if w == 0 || f.rounds[w.to_u64()] == 0 { return }
+    f.rounds[w.to_u64()] -= 1
+    f.tf.grenade = w
+    f.tf.disguise = 0
+    if f.tf.going != 0 { f.tf.going = 0; f.tf.word = 46 }
+    f.tf.fuse = now+tfc_fuse(w)
+    f.invis = 0
+}
+
+/// Pin and fuse together: 3.8 seconds, or 1.3 for caltrops.
+fn tfc_fuse(w: u8) -> u64 { if w == 24 { 166 } else { 486 } }
+
+/// A lethal hit drops a live grenade with its original fuse. A release never
+/// interrupts the current weapon, its reload, or a charged sniper shot.
+fn Sim.tfc_throw(mut s: Sim, i: u64) {
+    let w = s.people[i].tf.grenade
+    if w == 0 { return }
+    let p = s.people[i].p
+    let cmd = s.people[i].cmd
+    let b = s.people[i].b
+    let button: u16 = if w == wire.tfc_grenade(p.role,false) { 1024 } else { 2048 }
+    let expires = s.people[i].tf.fuse
+    // The pin takes 0.8 seconds. A tap throws as soon as it is out.
+    let pinned = s.now < expires && expires-s.now > tfc_fuse(w)-102
+    if p.health != 0 && (pinned || cmd.buttons&button != 0) && s.now < expires { return }
+    let spec = gun(3,w)
+    let shot = wire.GameShot { id: p.id, weapon: w, x: b.x, y: b.y, z: b.z+if b.duck { 18.0 } else { 36.0 } }
+    if w == 24 { s.tfc_scatter(i,shot); return }
+    if p.health != 0 && s.now < expires {
+        let yaw = cmd.yaw.to_f64()*0.017453292519943295
+        let pitch = cmd.pitch.to_f64()*0.017453292519943295
+        let (cp,sp) = (std.f64.cos(pitch).to_f32(),std.f64.sin(pitch).to_f32())
+        let (cy,sy) = (std.f64.cos(yaw).to_f32(),std.f64.sin(yaw).to_f32())
+        // 600 ahead and 200 along the view's own up. The thrower's run adds nothing.
+        let along = spec.speed*cp-200.0*sp
+        shot.z = b.eye(3)
+        shot.vx = along*cy
+        shot.vy = along*sy
+        shot.vz = spec.speed*sp+200.0*cp
+    }
+    s.people[i].tf.grenade = 0; s.people[i].tf.fuse = 0
+    s.people[i].tf.next = s.now+64
+    s.people[i].invis = 0
+    s.missiles.push(Missile { shot, owner: s.people[i].score, expires, damage: spec.damage })
+}
+
+fn Sim.tfc_fire(mut s: Sim, i: u64) -> bool {
+    if s.people[i].tf.discard { s.people[i].tf.discard = false; s.tfc_discard(i) }
+    s.tfc_throw(i)
+    s.tfc_words(i)
+    if s.people[i].tf.feign != 0 { return true }
+    if s.people[i].tf.disguise != 0 { s.tfc_reveal(i) }
+    let build = s.people[i].tf.build
+    if build != 0 {
+        s.people[i].tf.build = 0
+        s.tfc_order(i,build)
+        return true
+    }
+    if s.people[i].tf.rooted > s.now { return true }
+    let until = s.people[i].tf.planting
+    if until == 0 { return false }
+    if until <= s.now {
+        let b = s.people[i].b
+        let shot = wire.GameShot { id: s.people[i].p.id, weapon: 27, x: b.x, y: b.y, z: b.z+4.0 }
+        s.missiles.push(Missile { shot, owner: s.people[i].score, expires: s.now+s.people[i].tf.timer, damage: gun(3,27).damage })
+        s.people[i].tf.spent = true
+        s.people[i].tf.planting = 0; s.people[i].tf.auto = false
+        s.tfc_say(s.people[i].score,35,0,0,0)
+    }
+    true
+}
+
+fn Sim.tfc_pipe(mut s: Sim, owner: u64) {
+    let count: u64 = 0
+    let first = s.missiles.len()
+    for j in 0..s.missiles.len() {
+        if s.missiles[j].owner == owner && s.missiles[j].shot.weapon == 8 {
+            if count == 0 { first = j }
+            count += 1
+        }
+    }
+    if count >= 8 { s.missiles[first].expires = s.now }
+}
+
+/// Stationary devices bypass gravity and player sweeps. The nail grenade rises
+/// once, then sweeps opposing rays through the same hull and BSP as gunfire.
+/// Percent of the shells an engineer's sentry holds, for their status line.
+fn Sim.tfc_feed(s: Sim, owner: u64) -> u64 {
+    for g in s.sentries {
+        if g.owner == owner && g.kind() == 17 && g.done == 0 { return g.shells.to_u64()*100/(match g.level { 1 => 100, 2 => 120, _ => 144 }) }
+    }
+    0
+}
+
+/// Building kinds go by the shapes they show: 17 sentry, 28 dispenser, 32 and
+/// 33 the two teleporters. Metal, ticks of work, what dismantling returns.
+fn tfc_works(kind: u8) -> (u16,u64,u16) {
+    match kind { 17 => (130,640,65), 28 => (100,256,50), _ => (125,512,62) }
+}
+fn Sentry.kind(g: Sentry) -> u8 { if g.gate != 0 { g.gate } else if g.dispenser { 28 } else { 17 } }
+fn Sentry.share(g: Sentry) -> u64 { std.num.min(127,(g.hp.to_u64()*100+g.whole().to_u64()-1)/g.whole().to_u64()) }
+/// The shape everyone sees: a bare base until the work is done.
+fn Sentry.shape(g: Sentry) -> u8 {
+    if g.gate != 0 { g.gate } else if g.dispenser { 28 } else if g.done != 0 { 31 } else if g.level == 1 { 17 } else { 27+g.level }
+}
+fn Sentry.whole(g: Sentry) -> u16 { if g.gate != 0 { 125 } else if g.level == 1 { 150 } else if g.level == 2 { 180 } else { 216 } }
+
+fn Sim.tfc_order(mut s: Sim, i: u64, order: u8) {
+    if order == 30 { if s.people[i].tf.rooted > s.now { s.people[i].tf.rooted = 0; s.tfc_abandon(i); s.tfc_say(s.people[i].score,9,0,0,0) }; return }
+    let kind: u8 = match order { 50 | 52 | 20 | 21 | 22 => 17, 51 | 53 | 23 => 28, 24 | 25 | 26 => 32, _ => 33 }
+    if order == 50 || order == 51 || order == 24 || order == 27 { s.tfc_raise(i,kind); return }
+    let owner = s.people[i].score
+    let b = s.people[i].b
+    for j in 0..s.sentries.len() {
+        let g = s.sentries[j]
+        if g.owner != owner || g.kind() != kind || g.done != 0 || g.hp == 0 { continue }
+        if order == 20 || order == 21 { s.sentries[j].front += if order == 20 { 180.0 } else { 45.0 }; s.tfc_say(owner,if order == 20 { 19 } else { 18 },0,0,0); return }
+        // Detonating it goes off like any other wreck.
+        if order == 22 || order == 23 || order == 26 || order == 29 { s.sentries[j].hp = 0; return }
+        // Taking it apart needs the engineer beside it.
+        let (x,y,z) = (g.pos.x-b.x,g.pos.y-b.y,g.pos.z-b.z-36.0)
+        if x*x+y*y+z*z > 16384.0 { s.tfc_say(owner,if kind == 17 { 20 } else if kind == 28 { 21 } else { 22 },0,0,0); return }
+        let (_,_,back) = tfc_works(kind)
+        s.people[i].tf.metal = std.num.min(200,s.people[i].tf.metal+back*(if kind == 17 { g.level.to_u16() } else { 1 }))
+        s.sentries.retain { gun => gun.owner != owner || gun.kind() != kind }
+        return
+    }
+}
+
+fn Sim.tfc_abandon(mut s: Sim, i: u64) {
+    let owner = s.people[i].score
+    s.sentries.retain { gun => gun.owner != owner || gun.done == 0 }
+}
+
+/// A word for one engineer or a list for one pair of hands, carried by the
+/// projectile stream for a moment: 35 what was picked up, 36 why not to build.
+fn Sim.tfc_tell(mut s: Sim, i: u64, code: u8, a: [u16;4]) {
+    let shot = wire.GameShot { id: s.people[i].p.id, weapon: code, x: a[0].to_f32(), y: a[1].to_f32(), z: a[2].to_f32(), vx: a[3].to_f32(), vz: (s.now%65536).to_f32() }
+    s.missiles.push(Missile { shot, owner: s.people[i].score, launch: s.now, expires: s.now+16, damage: 0 })
+}
+/// Whatever these pockets gained since `was`.
+fn Sim.tfc_gained(mut s: Sim, i: u64, was: [u16;4]) {
+    let now = s.people[i].tfc_pockets()
+    let more: [u16;4] = [0,0,0,0]
+    for k in 0..4u64 { more[k] = now[k]-std.num.min(now[k],was[k]) }
+    if more != [0u16,0,0,0] { s.tfc_tell(i,35,more) }
+}
+
+/// One line for one player, by the number the client keeps its words under.
+/// It waits with the submunitions, so any moment of the tick may speak.
+fn Sim.tfc_say(mut s: Sim, owner: u64, what: u8, a: u16, b: u16, c: u32) {
+    for f in s.people { if f.score == owner { s.tfc_post(f.p.id,what,a,b,c); return } }
+}
+fn Sim.tfc_post(mut s: Sim, id: u16, what: u8, a: u16, b: u16, c: u32) {
+    s.pending.push(Missile { shot: wire.GameShot { id, weapon: 36, x: what.to_f32(), y: a.to_f32(), z: b.to_f32(), vx: c.to_f32(), vz: (s.now%65536).to_f32() },
+        owner: 0, launch: s.now, expires: s.now+16, damage: 0 })
+}
+/// What touch says is said once a second.
+fn Sim.tfc_nag(mut s: Sim, owner: u64, what: u8) {
+    for f in mut s.people {
+        if f.score != owner { continue }
+        if f.tf.nag > s.now { return }
+        f.tf.nag = s.now+128
+        break
+    }
+    s.tfc_say(owner,what,0,0,0)
+}
+
+/// Lines a fighter earned by itself, and disguises that ended.
+fn Sim.tfc_words(mut s: Sim, i: u64) {
+    let now = s.now
+    let f = s.people[i]
+    let me = f.score
+    if f.slow != 0 && f.slow <= now { s.people[i].slow = 0; s.tfc_say(me,54,0,0,0) }
+    if f.tf.worn != 0 && f.tf.disguise == 0 { s.people[i].tf.worn = 0; s.tfc_say(me,45,0,0,0) }
+    if f.tf.feign != 0 && !f.tf.lying {
+        // Nobody drops dead at another player's feet.
+        for g in s.people {
+            if g.score == me || g.p.health == 0 { continue }
+            let (x,y,z) = (g.b.x-f.b.x,g.b.y-f.b.y,g.b.z-f.b.z)
+            if x*x+y*y+z*z < 4096.0 { s.people[i].tf.feign = 0; s.tfc_say(me,49,0,0,0); break }
+        }
+    }
+    s.people[i].tf.lying = s.people[i].tf.feign != 0
+    if f.tf.word == 0 { return }
+    s.people[i].tf.word = 0
+    if f.tf.word == 34 {
+        for g in s.people {
+            let (x,y,z) = (g.b.x-f.b.x,g.b.y-f.b.y,g.b.z-f.b.z)
+            if g.score != me && g.p.health != 0 && x*x+y*y+z*z < 4225.0 { s.tfc_unplant(i,73); return }
+        }
+        for g in s.sentries {
+            let (x,y,z) = (g.pos.x-f.b.x,g.pos.y-f.b.y,g.pos.z-24.0-f.b.z)
+            if g.hp != 0 && g.gate == 0 && x*x+y*y+z*z < 4225.0 { s.tfc_unplant(i,if g.dispenser { 75 } else { 74 }); return }
+        }
+    }
+    s.tfc_say(me,f.tf.word,f.tf.said,0,0)
+}
+fn Sim.tfc_unplant(mut s: Sim, i: u64, why: u8) {
+    s.people[i].tf.planting = 0; s.people[i].tf.auto = false
+    s.tfc_say(s.people[i].score,why,0,0,0)
+}
+
+/// A sick player gives it to anyone but a medic within 128 units, in sight.
+fn Sim.tfc_contagion(mut s: Sim, i: u64) {
+    if s.game != 3 { return }
+    let (b,medic) = (s.people[i].b,s.people[i].infector)
+    let caught: Vec<u64> = []
+    for j in 0..s.people.len() {
+        let f = s.people[j]
+        if j == i || f.p.health == 0 || f.p.role == 5 || f.infected { continue }
+        let (x,y,z) = (f.b.x-b.x,f.b.y-b.y,f.b.z-b.z)
+        if x*x+y*y+z*z < 16384.0 && s.terrain.ray(b.x,b.y,b.eye(3),x,y,f.b.eye(3)-b.eye(3)) == 1.0 { caught.push(j) }
+    }
+    for j in caught {
+        s.people[j].infected = true; s.people[j].infector = medic; s.people[j].fever = s.now+256
+        for f in s.people { if f.score == medic { s.tfc_say(s.people[j].score,51,f.p.id,0,0); break } }
+        s.tfc_say(medic,52,s.people[j].p.id,0,0)
+    }
+}
+
+/// EngineerUse, a spanner on one's own work. A sentry is upgraded while there
+/// is metal for it, else mended, else fed from the engineer's pockets. A
+/// dispenser is mended or filled, a teleporter only mended.
+fn Sim.tfc_service(mut s: Sim, j: u64, owner: u64) {
+    let i = s.people.len()
+    for k in 0..s.people.len() { if s.people[k].score == owner { i = k } }
+    if i == s.people.len() { return }
+    let g = s.sentries[j]
+    let metal = s.people[i].tf.metal
+    let kind = g.kind()
+    if kind == 17 && g.level < 3 && metal >= 130 {
+        s.people[i].tf.metal -= 130
+        s.sentries[j].level += 1
+        s.sentries[j].hp = s.sentries[j].whole()
+        s.tfc_say(owner,10,g.level.to_u16()+1,0,0)
+        return
+    }
+    let units = std.num.min(metal,(g.whole()-std.num.min(g.whole(),g.hp)+4)/5)
+    if kind == 28 { s.sentries[j].serve = s.now+384 }
+    if units != 0 {
+        s.people[i].tf.metal -= units
+        s.sentries[j].hp = std.num.min(g.whole(),g.hp+units*5)
+        s.tfc_say(owner,match kind { 17 => 11, 28 => 25, 32 => 28, _ => 29 },0,0,0)
+        return
+    }
+    if kind >= 32 { return }
+    let (shells,rockets) = (s.people[i].tf.shells,s.people[i].tf.spare[1])
+    if kind == 17 {
+        let most: u16 = match g.level { 1 => 100, 2 => 120, _ => 144 }
+        let a = std.num.min(std.num.min(shells,40),most-std.num.min(most,g.shells))
+        let b = if g.level == 3 { std.num.min(std.num.min(rockets,20),20-std.num.min(20,g.rockets)) } else { 0 }
+        s.people[i].tf.shells -= a; s.sentries[j].shells += a
+        s.people[i].tf.spare[1] -= b; s.sentries[j].rockets += b
+        if a != 0 { s.tfc_say(owner,12,0,0,0) }
+        if b != 0 { s.tfc_say(owner,13,0,0,0) }
+        return
+    }
+    let nails = s.people[i].rounds[16]
+    let a = std.num.min(std.num.min(shells,40),400-std.num.min(400,g.shells))
+    let b = std.num.min(std.num.min(nails,40),600-std.num.min(600,g.nails))
+    let c = std.num.min(std.num.min(rockets,10),300-std.num.min(300,g.rockets))
+    let d = std.num.min(std.num.min(metal,40),400-std.num.min(400,g.cells))
+    s.people[i].tf.shells -= a; s.sentries[j].shells += a
+    s.people[i].rounds[16] -= b; s.sentries[j].nails += b
+    s.people[i].tf.spare[1] -= c; s.sentries[j].rockets += c
+    s.people[i].tf.metal -= d; s.sentries[j].cells += d
+    s.tfc_say(owner,26,g.hp,g.rockets+c,g.armor.to_u32()*1024+(g.cells+d).to_u32())
+}
+
+/// CheckArea: 64 units ahead at the height of the hips, in sight, with room
+/// for a large hull, nothing solid within 48 and a floor within 64 below. The
+/// engineer stands still until it is done, and only then pays.
+fn Sim.tfc_raise(mut s: Sim, i: u64, kind: u8) {
+    let b = s.people[i].b
+    let (cost,time,_) = tfc_works(kind)
+    if s.people[i].p.role != 9 || s.people[i].tf.rooted > s.now { return }
+    let owner = s.people[i].score
+    if !b.ground { s.tfc_tell(i,36,[1,0,0,0]); return }
+    for gun in s.sentries { if gun.owner == owner && gun.kind() == kind && gun.hp != 0 { s.tfc_tell(i,36,[if kind == 17 { 5 } else if kind == 28 { 6 } else if kind == 32 { 7 } else { 8 },0,0,0]); return } }
+    if s.people[i].tf.metal < cost { s.tfc_tell(i,36,[2,0,0,0]); return }
+    // Everything an engineer builds looks back at them.
+    let facing = s.people[i].cmd.yaw+180.0
+    let yaw = s.people[i].cmd.yaw.to_f64()*0.017453292519943295
+    let x = std.f32.trunc(b.x+64.0*std.f64.cos(yaw).to_f32())
+    let y = std.f32.trunc(b.y+64.0*std.f64.sin(yaw).to_f32())
+    let z = b.z+if b.duck { 18.0 } else { 36.0 }
+    let eye = b.eye(3)
+    if s.terrain.ray(b.x,b.y,eye,x-b.x,y-b.y,z-eye) < 1.0 || !s.terrain.tfc_room(x,y,z) { s.tfc_tell(i,36,[3,0,0,0]); return }
+    if s.tfc_banned(x,y,z,true) { s.tfc_tell(i,36,[4,0,0,0]); return }
+    for gun in s.sentries {
+        let (dx,dy,dz) = (std.f32.max(0.0,std.f32.abs(gun.pos.x-x)-16.0),std.f32.max(0.0,std.f32.abs(gun.pos.y-y)-16.0),std.f32.max(0.0,std.f32.abs(gun.pos.z-z)-24.0))
+        if gun.hp != 0 && dx*dx+dy*dy+dz*dz < 2304.0 { s.tfc_tell(i,36,[3,0,0,0]); return }
+    }
+    for j in 0..s.people.len() {
+        let f = s.people[j]
+        if j == i || f.p.health == 0 { continue }
+        let tall: f32 = if f.b.duck { 18.0 } else { 36.0 }
+        let (dx,dy,dz) = (std.f32.max(0.0,std.f32.abs(f.b.x-x)-16.0),std.f32.max(0.0,std.f32.abs(f.b.y-y)-16.0),std.f32.max(0.0,std.f32.abs(f.b.z+tall-z)-tall))
+        if dx*dx+dy*dy+dz*dz < 2304.0 { s.tfc_tell(i,36,[3,0,0,0]); return }
+    }
+    let floor = s.terrain.ray(x,y,z,0.0,0.0,-64.0)
+    if floor == 1.0 { s.tfc_tell(i,36,[3,0,0,0]); return }
+    let gun = Sentry { dispenser: kind == 28, gate: if kind >= 32 { kind } else { 0 }, pos: wire.Body { x, y, z: z+24.0-floor*64.0 },
+        owner, id: s.people[i].p.id, next: s.now+time, done: s.now+time, front: facing, base: facing, yaw: facing }
+    if gun.gate != 0 { gun.hp = 125 }
+    s.sentries.push(gun)
+    s.people[i].tf.rooted = s.now+time
+    s.people[i].b.vx = 0.0; s.people[i].b.vy = 0.0; s.people[i].b.vz = 0.0
+}
+
+/// Work in hand ends with its engineer, and a building with no health left
+/// goes up: a sentry by the rockets in it, the rest mildly.
+fn Sim.tfc_works_on(mut s: Sim) {
+    let now = s.now
+    for j in 0..s.sentries.len() {
+        let g = s.sentries[j]
+        if g.done != 0 {
+            let held = false
+            for i in 0..s.people.len() {
+                if s.people[i].score != g.owner || s.people[i].p.health == 0 || s.people[i].p.role != 9 { continue }
+                held = now >= g.done || s.people[i].tf.rooted > now
+                if held && now >= g.done {
+                    let (cost,_,_) = tfc_works(g.kind())
+                    s.people[i].tf.metal -= std.num.min(cost,s.people[i].tf.metal)
+                    if g.dispenser { s.people[i].tfc_stock(mut s.sentries[j]) }
+                    s.sentries[j].done = 0; s.sentries[j].next = now+13; s.sentries[j].state = 1
+                }
+            }
+            if !held { s.sentries[j].hp = 0; s.sentries[j].done = 1 }
+        } else if g.hp == 0 {
+            let harm = if g.gate != 0 { 25.0f32 } else if g.dispenser { std.f32.min(250.0,25.0+g.rockets.to_f32()*1.5) } else { 75.0+g.rockets.to_f32()*8.0 }
+            s.missiles.push(Missile { shot: wire.GameShot { id: g.id, weapon: 34, x: g.pos.x, y: g.pos.y, z: g.pos.z }, owner: g.owner, launch: now, expires: now+8, damage: 0 })
+            for i in 0..s.people.len() {
+                if s.people[i].p.health == 0 { continue }
+                let b = s.people[i].b
+                let (x,y,z) = (b.x-g.pos.x,b.y-g.pos.y,b.z+36.0-g.pos.z)
+                let d = std.f32.sqrt(x*x+y*y+z*z)
+                if d >= harm*2.5 || s.terrain.ray(g.pos.x,g.pos.y,g.pos.z,x,y,z) < 1.0 { continue }
+                let hurt = (harm-d*0.4).to_u16()
+                s.tfc_push(i,g.owner,g.pos.x,g.pos.y,g.pos.z,hurt)
+                s.apply_damage(i,g.owner,hurt,28,false)
+            }
+        }
+    }
+}
+
+/// States of a teleporter: 1 alone, 2 ready, 3 sending, 4 awaiting, 5 letting
+/// go, 6 cooling for ten seconds. Everyone here plays for themselves, so only
+/// the engineer who built the pair may ride it, standing still on the entrance.
+fn Sim.tfc_gate(mut s: Sim, j: u64) {
+    let now = s.now
+    let g = s.sentries[j]
+    if now < g.serve { return }
+    let mate = s.sentries.len()
+    for k in 0..s.sentries.len() {
+        let m = s.sentries[k]
+        if m.owner == g.owner && m.gate == 65-g.gate && m.hp != 0 && m.done == 0 { mate = k }
+    }
+    let rider = s.people.len()
+    for i in 0..s.people.len() { if s.people[i].score == g.owner && s.people[i].p.health != 0 { rider = i } }
+    let (state,wait): (u8,u64) = match g.state {
+        3 | 4 | 5 => {
+            if rider == s.people.len() { (6,1280) }
+            else if g.state == 3 {
+                if mate == s.sentries.len() || s.sentries[mate].state != 2 { (6,1280) }
+                else {
+                    s.people[rider].tf.rooted = now+66; s.people[rider].tf.fade = now+64
+                    s.people[rider].b.vx = 0.0; s.people[rider].b.vy = 0.0
+                    s.sentries[mate].state = 4; s.sentries[mate].serve = now+32
+                    (6,1344)
+                }
+            } else if g.state == 4 {
+                // Whoever stands on the exit does not live to see it used.
+                for i in 0..s.people.len() {
+                    let b = s.people[i].b
+                    if i == rider || s.people[i].p.health == 0 || std.f32.abs(b.x-g.pos.x) >= 36.0 || std.f32.abs(b.y-g.pos.y) >= 36.0 ||
+                       std.f32.abs(b.z-g.pos.z+11.0) >= 76.0 { continue }
+                    s.apply_damage(i,g.owner,1000,28,false)
+                }
+                s.people[rider].b.x = g.pos.x; s.people[rider].b.y = g.pos.y; s.people[rider].b.z = g.pos.z-11.0
+                s.people[rider].b.vx = 0.0; s.people[rider].b.vy = 0.0; s.people[rider].b.vz = 0.0
+                (5,32)
+            } else { s.people[rider].tf.rooted = 0; (6,1280) }
+        }
+        6 => (2,13),
+        _ => {
+            let on = g.gate == 32 && g.state == 2 && mate != s.sentries.len() && rider != s.people.len() && s.sentries[mate].state == 2 && {
+                let b = s.people[rider].b
+                b.ground && b.vx == 0.0 && b.vy == 0.0 && std.f32.abs(b.x-g.pos.x) < 32.0 && std.f32.abs(b.y-g.pos.y) < 32.0 &&
+                    b.z >= g.pos.z-26.0 && b.z <= g.pos.z-8.0
+            }
+            // Standing on one says what is wrong with it, or who is there.
+            for f in s.people {
+                let b = f.b
+                if f.p.health == 0 || std.f32.abs(b.x-g.pos.x) >= 32.0 || std.f32.abs(b.y-g.pos.y) >= 32.0 || b.z < g.pos.z-26.0 || b.z > g.pos.z-8.0 { continue }
+                let way: u8 = if g.gate == 32 { 0 } else { 1 }
+                if f.score != g.owner { s.tfc_nag(g.owner,32+way) } else if mate == s.sentries.len() { s.tfc_nag(g.owner,30+way) }
+                break
+            }
+            if on { (3,13) } else if mate == s.sentries.len() { (1,13) } else { (2,if g.state == 2 { 1 } else { 13 }) }
+        }
+    }
+    s.sentries[j].state = state; s.sentries[j].serve = now+wait
+}
+
+/// The canister never leaves the hand: six spikes drop around the thrower and
+/// lie there for ten to fifteen seconds. The dead drop none.
+fn Sim.tfc_scatter(mut s: Sim, i: u64, at: wire.GameShot) {
+    s.people[i].tf.grenade = 0; s.people[i].tf.fuse = 0; s.people[i].tf.next = s.now+64
+    if s.people[i].p.health == 0 || s.tfc_banned(at.x,at.y,at.z,false) { return }
+    let seed = ((s.now&0xffffff)*7919+i*40503+1)&0x7fffffff
+    for _ in 0..6 {
+        let shot = at
+        let draws: [f32;4] = [0.0,0.0,0.0,0.0]
+        for k in 0..4u64 { seed = (seed*1103515245+12345)&0x7fffffff; draws[k] = (seed>>8).to_f32()/8388608.0 }
+        shot.vx = draws[0]*300.0-150.0; shot.vy = draws[1]*300.0-150.0; shot.vz = 150.0+draws[2]*50.0
+        s.missiles.push(Missile { shot, owner: s.people[i].score, launch: s.now, expires: s.now+1280+(draws[3]*640.0).to_u64(), damage: 0 })
+    }
+    s.tfc_say(s.people[i].score,59,0,0,0)
+}
+
+/// Thrown at half weight, still once it lands. The first foot on it takes ten
+/// damage and two leg wounds, the thrower's included, and the spike is gone.
+fn Sim.tfc_spike(mut s: Sim, mut m: Missile) {
+    let a = m.shot
+    if a.vx != 0.0 || a.vy != 0.0 || a.vz != 0.0 {
+        m.shot.vz -= 400.0/128.0
+        s.terrain.tfc_toss(mut m.shot)
+        return
+    }
+    for i in 0..s.people.len() {
+        let b = s.people[i].b
+        if s.people[i].p.health == 0 || !b.ground { continue }
+        if std.f32.abs(b.x-a.x) > 20.0 || std.f32.abs(b.y-a.y) > 20.0 { continue }
+        if b.z > a.z+4.0 || b.z+(if b.duck { 36.0 } else { 72.0 }) < a.z-8.0 { continue }
+        s.people[i].tfc_lame(2.0)
+        s.apply_damage(i,m.owner,10,24,false)
+        m.expires = s.now
+        return
+    }
+}
+
+fn Fighter.tfc_lame(mut f: Fighter, n: f32) { f.tf.legs = std.f32.min(6.0,f.tf.legs+n) }
+
+/// Any healing closes leg wounds, and nearly full health closes them all.
+fn Fighter.tfc_mend(mut f: Fighter) {
+    let hp = f.p.health
+    if hp > f.tf.seen && f.tf.legs > 0.0 {
+        f.tf.legs -= (hp+hp-f.tf.seen).to_f32()/20.0
+        if f.tf.legs < 1.0 || hp+5 >= wire.tfc_limits(f.p.role).0 { f.tf.legs = 0.0 }
+    }
+    f.tf.seen = hp
+}
+
+fn Sim.tfc_device(mut s: Sim, mut m: Missile) -> bool {
+    let a = m.shot
+    if a.weapon == 24 { s.tfc_spike(mut m); return true }
+    if a.weapon >= 34 { return true }
+    if a.weapon == 27 {
+        // The last five seconds are audible. Too small to move it.
+        m.shot.vz = if m.expires < s.now+768 { 1.0/65536.0 } else { 0.0 }
+        for f in s.people {
+            if f.p.health == 0 || f.p.role != 1 || f.score == m.owner { continue }
+            let (x,y,z) = (f.b.x-a.x,f.b.y-a.y,f.b.z+8.0-a.z)
+            if x*x+y*y+z*z <= 1024.0 && s.terrain.ray(a.x,a.y,a.z,x,y,z) == 1.0 {
+                m.damage = 0; m.expires = s.now
+                for g in s.people { if g.score == m.owner { s.tfc_post(65535,42,g.p.id,f.p.id,0); break } }
+                return true
+            }
+        }
+        // Its owner hears the last ten seconds counted, everyone the end.
+        let left = m.expires-std.num.min(m.expires,s.now)
+        if left != 0 && left <= 1280 && left%128 == 0 { s.tfc_say(m.owner,36,(left/128).to_u16(),0,0) }
+        if left == 0 && m.damage != 0 { s.tfc_post(65535,41,0,0,0) }
+        return s.now < m.expires
+    }
+    if a.weapon != 26 { return false }
+    if m.launch == 0 {
+        if s.now < m.expires || s.tfc_banned(a.x,a.y,a.z,false) { return false }
+        m.shot.z += 48.0*s.terrain.ray(a.x,a.y,a.z,0.0,0.0,48.0)
+        m.shot.vx = 0.0; m.shot.vy = 0.0; m.shot.vz = 0.0
+        m.launch = s.now; m.expires = s.now+384
+    }
+    if s.now >= m.expires { return false }
+    if (s.now-m.launch)%8 != 0 { return true }
+    let angle = (s.now-m.launch).to_f64()*0.14999770185804082
+    let ray = m.shot
+    ray.vx = std.f64.cos(angle).to_f32()*1024.0
+    ray.vy = std.f64.sin(angle).to_f32()*1024.0
+    for _ in 0..2 {
+        let (frac,hit) = s.trace(ray,m.owner,1.0)
+        if !s.hit_sentry(ray,m.owner,frac,18) && hit < s.people.len() { s.apply_damage(hit,m.owner,18,26,false) }
+        ray.vx = -ray.vx; ray.vy = -ray.vy
+    }
+    true
+}
+
+fn Fighter.tfc_supply(mut f: Fighter, a: WorldSupply) -> bool {
+    let changed = f.tfc_ammo(a)
+    for j in 0..2u64 {
+        let w = wire.tfc_grenade(f.p.role,j == 1)
+        if w == 0 { continue }
+        let count = if j == 0 { a.gren1 } else { a.gren2 }
+        let old = f.rounds[w.to_u64()]
+        let n = tfc_fill(old,count,gun(3,w).clip)
+        if old < n { f.rounds[w.to_u64()] = n; changed = true }
+    }
+    if f.tf.spent && a.detpack { f.tf.spent = false; changed = true }
+    changed
+}
+
+/// A scout or another spy can expose a hidden spy by making contact.
+fn Sim.tfc_reveal(mut s: Sim, i: u64) {
+    let b = s.people[i].b
+    for j in 0..s.people.len() {
+        if i == j || s.people[j].p.health == 0 { continue }
+        let role = s.people[j].p.role
+        if role != 1 && role != 8 { continue }
+        let p = s.people[j].b
+        let (x,y,z) = (p.x-b.x,p.y-b.y,p.z-b.z)
+        if x*x+y*y <= 1024.0 && std.f32.abs(z) <= 32.0 && s.terrain.ray(b.x,b.y,b.z+16.0,x,y,z) == 1.0 {
+            if s.people[i].tf.disguise != 0 { s.tfc_post(65535,76,s.people[j].p.id,0,0) }
+            s.people[i].tf.disguise = 0
+            s.people[i].invis = 0
+            return
+        }
+    }
+}
+
+/// How much of the nails, rockets and cells it cannot fire a class carries.
+priv fn tfc_spare(role: u8) -> [u16;3] {
+    match role {
+        1 => [0,25,100], 2 | 5 => [0,25,50], 8 => [0,15,30], 3 => [100,0,50], 4 => [50,0,50],
+        6 => [200,25,50], 7 => [50,0,0], 9 => [0,30,0], _ => [0,0,0],
+    }
+}
+
+/// TeamFortress_Discard. Everyone boxes up what their guns cannot use. An
+/// engineer spends metal: a shell, cell or rocket costs two, a nail one.
+fn Sim.tfc_discard(mut s: Sim, i: u64) {
+    let role = s.people[i].p.role
+    if role == 0 || role > 9 || s.people[i].p.health == 0 { return }
+    let (nails,rockets,cells) = (s.people[i].tf.spare[0],s.people[i].tf.spare[1],s.people[i].tf.spare[2])
+    let shells: u16 = 0
+    if role == 9 {
+        let metal = s.people[i].tf.metal
+        let n = metal/if rockets > 9 { 3 } else { 4 }
+        shells = std.num.min(20,n/2)
+        cells = std.num.min(10,n/2)
+        nails = std.num.min(20,n)
+        let made = if rockets > 9 { 0 } else { std.num.min(10-rockets,n/2) }
+        rockets += made
+        let last: u8 = if made != 0 { 62 } else if nails != 0 { 63 } else if cells != 0 { 61 } else { 60 }
+        if n != 0 { s.tfc_say(s.people[i].score,last,0,0,0) }
+        s.people[i].tf.metal = metal-std.num.min(metal,2*(shells+cells+made)+nails)
+    }
+    if shells+nails+rockets+cells == 0 { return }
+    s.people[i].tf.spare = [0,0,0]
+    // Thrown 400 ahead and 200 up along the view, then it lies for half a minute.
+    let b = s.people[i].b
+    let cmd = s.people[i].cmd
+    let (yaw,pitch) = (cmd.yaw.to_f64()*0.017453292519943295,cmd.pitch.to_f64()*0.017453292519943295)
+    let (cp,sp) = (std.f64.cos(pitch).to_f32(),std.f64.sin(pitch).to_f32())
+    let along = 400.0*cp-200.0*sp
+    let (vx,vy,vz) = (along*std.f64.cos(yaw).to_f32(),along*std.f64.sin(yaw).to_f32(),400.0*sp+200.0*cp)
+    let (x,y,z) = (b.x,b.y,b.z+36.0)
+    for _ in 0..128 {
+        vz -= 25.0
+        let f = s.terrain.ray(x,y,z,vx/32.0,vy/32.0,vz/32.0)
+        let k = std.f32.max(0.0,f-0.05)/32.0
+        x += vx*k; y += vy*k; z += vz*k
+        if f < 1.0 {
+            if vz < 0.0 && s.terrain.ray(x,y,z,0.0,0.0,-8.0) < 1.0 { break }
+            vx = 0.0; vy = 0.0
+        }
+    }
+    s.prizes.push(Prize { item: wire.GameItem { kind: 69, x, y, z: z+8.0 }, value: 0, ready: s.now+128, expires: s.now+3840,
+        supply: WorldSupply { shells, nails, rockets, cells } })
+}
+
+priv fn tfc_shells(role: u8) -> u16 {
+    match role { 1 => 50, 2 => 75, 3 => 100, 4 => 75, 5 => 75, 6 => 200, 7 => 40, 8 => 40, 9 => 50, _ => 0 }
+}
+priv fn tfc_rockets(role: u8) -> u16 {
+    match role { 3 => 50, 4 => 50, _ => 0 }
+}
+
+fn Fighter.tfc_reserve(f: Fighter) -> u16 {
+    if f.p.weapon <= 3 { f.tf.shells } else { f.tf.rockets }
+}
+
+fn Fighter.tfc_load(mut f: Fighter, spec: Gun) {
+    let i = f.p.weapon.to_u64()
+    if f.tfc_reserve() < spec.cost || f.rounds[i]+spec.cost > spec.clip { return }
+    if i <= 3 { f.tf.shells -= spec.cost } else { f.tf.rockets -= spec.cost }
+    f.rounds[i] += spec.cost
+    if f.p.role == 6 { f.rounds[9] = f.tf.shells }
+}
+
+/// Clamp the payload before adding it, even for a maximum-size map field.
+priv fn tfc_fill(old: u16, add: u16, limit: u16) -> u16 {
+    if old >= limit { return old }
+    old+std.num.min(add,limit-old)
+}
+
+/// The firing code consumes one displayed shot. Keep fractional rifle
+/// rounds in the shell pool so changing weapons never discards them.
+fn Fighter.tfc_spent_round(mut f: Fighter, w: u8) {
+    if f.p.role == 2 && (w == 10 || w == 11) {
+        f.tf.shells -= if w == 10 { 3 } else { 1 }
+        f.rounds[10] = f.tf.shells/3
+        f.rounds[11] = f.tf.shells
+    } else if f.p.role == 6 && w == 9 {
+        f.tf.shells = f.rounds[9]
+    } else if f.p.role == 8 && (w == 4 || w == 14) {
+        if w == 14 { f.rounds[4] -= 1 }
+        f.rounds[14] = f.rounds[4]
+    }
+}
+
+/// A backpack credits each resource once. The dart counter is a second
+/// view of the nail inventory, just as the rifles display different units.
+priv fn Fighter.tfc_ammo(mut f: Fighter, a: WorldSupply) -> bool {
+    let role = f.p.role
+    let stowed = false
+    let more = [a.nails,a.rockets,a.cells]
+    let room = tfc_spare(role)
+    for i in 0..3u64 {
+        let n = tfc_fill(f.tf.spare[i],more[i],room[i])
+        if n > f.tf.spare[i] { f.tf.spare[i] = n; stowed = true }
+    }
+    let shells = tfc_fill(f.tf.shells,a.shells,tfc_shells(role))
+    let rockets = tfc_fill(f.tf.rockets,a.rockets,tfc_rockets(role))
+    let changed = stowed || shells != f.tf.shells || rockets != f.tf.rockets
+    if role == 9 {
+        let metal = tfc_fill(f.tf.metal,a.cells,200)
+        if metal != f.tf.metal { changed = true; f.tf.metal = metal }
+    }
+    f.tf.shells = shells; f.tf.rockets = rockets
+    if role == 2 { f.rounds[10] = shells/3; f.rounds[11] = shells }
+    if role == 6 { f.rounds[9] = shells }
+    for w in wire.tfc_slots(role) {
+        let add = match w {
+            4 => a.nails, 5 => a.nails, 16 => a.nails,
+            12 => a.cells, 13 => a.rockets, _ => 0,
+        }
+        if add == 0 { continue }
+        let i = w.to_u64()
+        let n = tfc_fill(f.rounds[i],add,gun(3,w).clip)
+        if n > f.rounds[i] { f.rounds[i] = n; changed = true }
+    }
+    if role == 8 { f.rounds[14] = f.rounds[4] }
+    changed
+}
+
+/// Scores survive disconnects and are not indices into the live fighter list.
+fn Sim.tfc_confirm(mut s: Sim, owner: u64, lethal: bool) {
+    for f in mut s.people {
+        if f.score != owner { continue }
+        f.tf.hit = s.now+16
+        if lethal { f.tf.kill = s.now+32 }
+        return
+    }
+}
+
+/// Compare entry into the building hull with the first wall or player in
+/// this tick. A direct nail has no splash. Explosives detonate at contact.
+fn Sim.tfc_intercept(mut s: Sim, m: Missile, limit: f32) -> bool {
+    let a = m.shot
+    a.vx /= 128.0; a.vy /= 128.0; a.vz /= 128.0
+    let (fraction,index) = s.sentry_contact(a,m.owner,limit)
+    if index == s.sentries.len() { return false }
+    if gun(3,a.weapon).radius == 0.0 {
+        let hp = s.sentries[index].hp
+        s.sentries[index].hp = hp-std.num.min(hp,m.damage)
+    } else {
+        let hit = m
+        hit.shot.x += a.vx*fraction
+        hit.shot.y += a.vy*fraction
+        hit.shot.z += a.vz*fraction
+        s.blast(hit,s.people.len())
+    }
+    true
+}
+
+/// A new dispenser starts with a quarter of what its builder carries.
+fn Fighter.tfc_stock(mut f: Fighter, mut gun: Sentry) {
+    // Retail reads the dispenser's own quarter back, so the engineer is left
+    // with three quarters of that: 25 nails become 7 inside and 6 in hand.
+    gun.shells = (f.tf.shells+3)/4; f.tf.shells = (gun.shells*3+3)/4
+    gun.nails = (f.rounds[16]+3)/4; f.rounds[16] = (gun.nails*3+3)/4
+    gun.rockets = (f.tf.spare[1]+3)/4; f.tf.spare[1] = (gun.rockets*3+3)/4
+    gun.cells = (f.tf.metal+3)/4; f.tf.metal = (gun.cells*3+3)/4
+    gun.armor = (f.p.armor+3)/4; f.p.armor = (gun.armor*3+3)/4
+}
+
+/// Whoever touches a dispenser draws 20 shells, 20 nails, 10 rockets, 20
+/// armor and 10 cells, or 75 metal for an engineer, once a second. Every
+/// twelve seconds it makes some of each.
+fn Sim.tfc_distribute(mut s: Sim, j: u64) {
+    let b = s.sentries[j].pos
+    s.sentries[j].next = s.now+16
+    if s.now >= s.sentries[j].refill {
+        if s.sentries[j].refill != 0 {
+            s.sentries[j].shells = std.num.min(400,s.sentries[j].shells+20)
+            s.sentries[j].nails = std.num.min(600,s.sentries[j].nails+30)
+            s.sentries[j].rockets = std.num.min(300,s.sentries[j].rockets+15)
+            s.sentries[j].cells = std.num.min(400,s.sentries[j].cells+20)
+            s.sentries[j].armor = std.num.min(500,s.sentries[j].armor+50)
+        }
+        s.sentries[j].refill = s.now+1536
+    }
+    if s.now < s.sentries[j].serve { return }
+    let served: Option<(u64,[u16;4])> = .None
+    let (keeper,guest,bare) = (s.sentries[j].owner,false,false)
+    let at: u64 = 0
+    for f in mut s.people {
+        at += 1
+        let (dx,dy) = (std.f32.abs(f.b.x-b.x),std.f32.abs(f.b.y-b.y))
+        if f.p.health == 0 || dx > 36.0 || dy > 36.0 || std.f32.abs(f.b.z-b.z) > 80.0 { continue }
+        let gun = s.sentries[j]
+        if f.score != keeper { guest = true } else if gun.shells+gun.nails+gun.rockets+gun.cells+gun.armor == 0 { bare = true }
+        let most: u16 = if f.p.role == 9 { 75 } else { 10 }
+        let give = WorldSupply { shells: std.num.min(20,gun.shells), nails: std.num.min(20,gun.nails),
+            rockets: std.num.min(10,gun.rockets), cells: std.num.min(most,gun.cells) }
+        let was = f.tfc_pockets()
+        let _ = f.tfc_ammo(give)
+        let now = f.tfc_pockets()
+        s.sentries[j].shells -= now[0]-was[0]; s.sentries[j].nails -= std.num.min(gun.nails,now[1]-was[1])
+        s.sentries[j].rockets -= std.num.min(gun.rockets,now[2]-was[2]); s.sentries[j].cells -= std.num.min(gun.cells,now[3]-was[3])
+        let (_,cap) = wire.tfc_limits(f.p.role)
+        let vest = if f.p.armor < cap { std.num.min(20,std.num.min(gun.armor,cap-f.p.armor)) } else { 0 }
+        f.p.armor += vest; s.sentries[j].armor -= vest
+        if now != was || vest != 0 { s.sentries[j].serve = s.now+128; served = .Some((at-1,was)); break }
+    }
+    if served is .Some(who) { s.tfc_gained(who.0,who.1) }
+    if guest { s.tfc_nag(keeper,37) } else if bare { s.tfc_nag(keeper,27) }
+}
+
+/// Shells, nails, rockets and cells on a person, fireable or not.
+fn Fighter.tfc_pockets(f: Fighter) -> [u16;4] {
+    let nails = f.tf.spare[0]+match f.p.role { 5 => f.rounds[5], 9 => f.rounds[16], 1 | 2 | 8 => f.rounds[4], _ => 0 }
+    [f.tf.shells,nails,f.tf.rockets+f.tf.spare[1]+if f.p.role == 7 { f.rounds[13] } else { 0 },
+        f.tf.metal+f.tf.spare[2]+if f.p.role == 7 { f.rounds[12] } else { 0 }]
+}
+
+fn Sim.tfc_death(mut s: Sim, i: u64, owner: u64, weapon: u8) {
+    s.people[i].tf.fatal = weapon
+    for f in s.people {
+        if f.score == owner { s.people[i].tf.killer = f.p.id; return }
+    }
+}
+
+/// Damage shoves its victim away from where it came from: eight units of speed
+/// a point, eleven for light wounds from somebody else. A heavy feels a
+/// quarter, and nothing below fifty.
+fn Sim.tfc_push(mut s: Sim, i: u64, owner: u64, x: f32, y: f32, z: f32, raw: u16) {
+    if i >= s.people.len() || s.people[i].p.health == 0 { return }
+    let b = s.people[i].b
+    let (sx,sy) = (x-b.x,y-b.y)
+    let far = std.f32.sqrt(sx*sx+sy*sy)
+    let sides: u16 = 18176
+    if far > 50.0 {
+        let yaw = s.people[i].cmd.yaw.to_f64()*0.017453292519943295
+        let (c,d) = (std.f64.cos(yaw).to_f32(),std.f64.sin(yaw).to_f32())
+        let (ahead,right) = ((sx*c+sy*d)/far,(sx*d-sy*c)/far)
+        sides = (if ahead > 0.3 { 16384u16 } else if ahead < -0.3 { 512u16 } else { 0u16 }) |
+            (if right > 0.3 { 256u16 } else if right < -0.3 { 1024u16 } else { 0u16 })
+    }
+    s.people[i].tf.sides = sides
+    s.people[i].tf.pain = s.now+16
+    let damage = raw.to_f32()*0.9
+    if s.people[i].p.role == 6 { damage = if damage > 50.0 { damage*0.25 } else { 0.0 } }
+    if damage <= 0.0 { return }
+    let force = damage*if s.people[i].score != owner && damage < 60.0 { 11.0f32 } else { 8.0f32 }
+    let (dx,dy,dz) = (b.x-x,b.y-y,b.z+if b.duck { 18.0 } else { 36.0 }-z)
+    let length = std.f32.sqrt(dx*dx+dy*dy+dz*dz)
+    if length < 0.01 { dz = 1.0; length = 1.0 }
+    s.people[i].b.vx += dx/length*force
+    s.people[i].b.vy += dy/length*force
+    s.people[i].b.vz += dz/length*force
+    if s.people[i].b.vz > 0.0 { s.people[i].b.ground = false }
+}
+
+/// Every TFC explosion: full damage at the centre less half a point a unit,
+/// three quarters of that to whoever fired it.
+fn Sim.tfc_blast(mut s: Sim, m: Missile, direct: u64) {
+    let a = m.shot
+    let w = a.weapon
+    let radius = gun(3,w).radius
+    if radius == 0.0 {
+        if direct < s.people.len() {
+            s.tfc_push(direct,m.owner,a.x-a.vx,a.y-a.vy,a.z-a.vz,m.damage)
+            s.apply_damage(direct,m.owner,m.damage,w,false)
+            if w == 14 {
+                if s.people[direct].slow <= s.now { s.tfc_say(s.people[direct].score,53,0,0,0) }
+                s.people[direct].slow = s.now+1920
+            }
+        }
+        return
+    }
+    // The incendiary rocket burns whoever is near and only batters what it hits.
+    let base: f32 = if w == 13 { 15.0 } else { m.damage.to_f32() }
+    for gun in mut s.sentries {
+        let (x,y,z) = (gun.pos.x-a.x,gun.pos.y-a.y,gun.pos.z-a.z)
+        let d = std.f32.sqrt(x*x+y*y+z*z)
+        if d > radius || (d > 16.0 && s.terrain.ray(a.x,a.y,a.z,x,y,z) < 1.0) { continue }
+        let harm = std.f32.max(0.0,base-d*0.5)*if gun.owner == m.owner { 0.75f32 } else { 1.0f32 }
+        gun.hp -= std.num.min(gun.hp,harm.to_u16())
+    }
+    for i in 0..s.people.len() {
+        if s.people[i].p.health == 0 { continue }
+        let b = s.people[i].b
+        let (x,y,z) = (b.x-a.x,b.y-a.y,b.z+(if b.duck { 18.0 } else { 36.0 })-a.z)
+        let d = std.f32.sqrt(x*x+y*y+z*z)
+        if i != direct && (d >= radius || (d > 1.0 && s.terrain.ray(a.x,a.y,a.z,x,y,z) < 1.0)) { continue }
+        if w == 20 {
+            // In your own hand it multiplies the speed you already have.
+            let boost = (280.0-d*0.5)*0.03
+            if d < 16.0 {
+                s.people[i].b.vx *= 0.33*boost; s.people[i].b.vy *= 0.33*boost; s.people[i].b.vz *= 0.495*boost
+            } else {
+                s.people[i].b.vx = x*boost; s.people[i].b.vy = y*boost; s.people[i].b.vz = z*boost*1.5
+            }
+            s.people[i].b.ground = false
+            s.people[i].tf.concussion = s.now+if s.people[i].p.role == 5 { 896 } else { 1920 }
+            s.people[i].tf.daze = s.now
+            continue
+        }
+        let harm = if i == direct { m.damage.to_f32() } else { std.f32.max(0.0,base-d*0.5) }
+        if s.people[i].score == m.owner { harm *= 0.75 }
+        if (w == 13 || w == 22) && s.people[i].p.role != 7 {
+            s.people[i].tfc_ignite(m.owner,s.now)
+        }
+        if harm < 1.0 { continue }
+        s.tfc_push(i,m.owner,a.x,a.y,a.z,harm.to_u16())
+        s.apply_damage(i,m.owner,harm.to_u16(),w,false)
+    }
+}
+
+/// Each lick of fire adds a flame, four at most, and they all last five
+/// seconds from the latest. Every flame costs two points at once and each second.
+fn Fighter.tfc_ignite(mut f: Fighter, burner: u64, now: u64) {
+    if f.burn <= now { f.tf.flames = 0 }
+    f.tf.flames = std.num.min(4,f.tf.flames+1)
+    f.burn = now+640
+    f.burner = burner
+    f.tf.word = 55
+}
+
+/// PostThink: a sixtieth of any landing faster than 650, half for a scout and
+/// half again for heavy weapons. Water breaks the fall.
+fn Sim.tfc_land(mut s: Sim, i: u64, vz: f32) {
+    if vz > -650.0 || s.terrain.tfc_depth(s.people[i].b) != 0 { return }
+    let hurt = -vz/60.0*(match s.people[i].p.role { 1 => 0.5f32, 6 => 1.5, _ => 1.0 })
+    let owner = s.people[i].score
+    s.apply_damage(i,owner,hurt.to_u16(),0,true)
+}
+
+fn Sim.tfc_flames(mut s: Sim, i: u64) {
+    s.people[i].tfc_mend()
+    if s.people[i].burn <= s.now || (s.people[i].burn-s.now)%128 != 127 { return }
+    let burner = s.people[i].burner
+    let hurt = s.people[i].tf.flames*2
+    s.apply_damage(i,burner,hurt,12,false)
+}
+
+/// What a map hands everyone who arrives at a start: its "spawn stuff" goal.
+@derive(Copy)
+struct TfcGift { supply: WorldSupply = WorldSupply {}, first: i32 = 0, second: i32 = 0 }
+
+fn tfc_gift(entities: Vec<MapEntity>, goal: str) -> TfcGift {
+    if goal.is_empty() { return TfcGift {} }
+    for e in entities {
+        if e.goal_no != goal { continue }
+        let most: u64 = 400
+        return TfcGift {
+            supply: WorldSupply { shells: std.num.min(most,std.num.parse_u64(e.ammo_shells) ?? 0).to_u16(), nails: std.num.min(most,std.num.parse_u64(e.ammo_nails) ?? 0).to_u16(),
+                rockets: std.num.min(most,std.num.parse_u64(e.ammo_rockets) ?? 0).to_u16(), cells: std.num.min(most,std.num.parse_u64(e.ammo_cells) ?? 0).to_u16(),
+                health: std.num.min(most,std.num.parse_u64(e.health) ?? 0).to_u16(), armor: std.num.min(most,std.num.parse_u64(e.armorvalue) ?? 0).to_u16() },
+            first: (std.num.parse_i64(e.no_grenades_1) ?? 0).to_i32(), second: (std.num.parse_i64(e.no_grenades_2) ?? 0).to_i32()
+        }
+    }
+    TfcGift {}
+}
+
+fn Fighter.tfc_outfit(mut f: Fighter, g: TfcGift) {
+    if g.supply.shells+g.supply.nails+g.supply.rockets+g.supply.cells+g.supply.armor == 0 && g.first == 0 && g.second == 0 { return }
+    let _ = f.resupply(g.supply)
+    let _ = f.tfc_ammo(g.supply)
+    for (second,n) in [(false,g.first),(true,g.second)] {
+        let w = wire.tfc_grenade(f.p.role,second)
+        if w == 0 { continue }
+        f.rounds[w.to_u64()] = std.num.clamp(f.rounds[w.to_u64()].to_i32()+n,0,4).to_u16()
+    }
+}
+
+/// Rooms the map maker closed to grenades or to buildings. A grenade still
+/// bounces there and then simply goes out.
+struct TfcBan { lo: wire.Body, hi: wire.Body, build: bool }
+fn Sim.tfc_banned(s: Sim, x: f32, y: f32, z: f32, build: bool) -> bool {
+    for b in s.bans {
+        if b.build == build && x >= b.lo.x && x <= b.hi.x && y >= b.lo.y && y <= b.hi.y && z >= b.lo.z && z <= b.hi.z { return true }
+    }
+    false
+}

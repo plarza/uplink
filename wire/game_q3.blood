@@ -1,0 +1,154 @@
+namespace wire
+
+/// First character: sarge/default in games/q3models.py's roster.
+pub const Q3_SARGE: u8 = 70
+
+// The same 3D wish vector and friction are used during local replay and on
+// the server. Flight slides along walls without gravity or stair stepping.
+pub fn Terrain.q3_flight(t: Terrain, mut b: Body, cmd: GameInput, speed: f32) {
+    t.q3_free_move(mut b,cmd,speed,0,speed)
+}
+
+priv fn Terrain.q3_free_move(t: Terrain, mut b: Body, cmd: GameInput, speed: f32, depth: u32, full: f32) {
+    let buttons = cmd.buttons
+    let forward = q3_axis(buttons,1,2)
+    let side = q3_axis(buttons,8,4)
+    let up = q3_axis(buttons,16,32)
+    let drag = if depth == 0 { 3.0f32 } else { depth.to_f32() }
+    let v = xyz(b.vx,b.vy,b.vz).scale(1.0-drag/128.0)
+    let input = forward*forward+side*side+up*up
+    if input > 0.0 {
+        let yaw = cmd.yaw.to_f64()*0.017453292519943295
+        let pitch = cmd.pitch.to_f64()*0.017453292519943295
+        let (cy,sy) = (std.f64.cos(yaw).to_f32(),std.f64.sin(yaw).to_f32())
+        let (cp,sp) = (std.f64.cos(pitch).to_f32(),std.f64.sin(pitch).to_f32())
+        let wish = xyz(forward*cp*cy+side*sy,forward*cp*sy-side*cy,forward*sp+up)
+        let length = std.f32.sqrt(wish.dot(wish))
+        if length > 0.00001 {
+            let dir = wish.scale(1.0/length)
+            let target = speed*length/std.f32.sqrt(input)
+            if depth > 0 { target = std.f32.min(target,full*0.5) }
+            let gain = if depth == 0 { 8.0f32 } else { 4.0f32 }
+            if target > v.dot(dir) { v = v.along(dir,std.f32.min(target-v.dot(dir),target*gain/128.0)) }
+        }
+    }
+    if depth > 0 && input == 0.0 && v.z > -60.0 { v.z = std.f32.max(-60.0,v.z-240.0/128.0) }
+    let p = xyz(b.x,b.y,b.z)
+    if b.duck && !t.sweep(p,xyz(0.0,0.0,0.0),15.0,56.0).inside { b.duck = false }
+    let m = t.slide(p,v,15.0,if b.duck { 40.0 } else { 56.0 },1.0/128.0)
+    b.ground = false; b.held = buttons&16 != 0
+    b.x = m.p.x; b.y = m.p.y; b.z = m.p.z
+    b.vx = m.v.x; b.vy = m.v.y; b.vz = m.v.z
+}
+
+// Called only after the swept projectile trace reports world contact.
+// Reflect the velocity at impact about the actual brush plane, including ramps.
+pub fn Terrain.q3_bounce(t: Terrain, mut a: GameShot, start: GameShot, dt: f32) {
+    let h = t.sweep(xyz(start.x,start.y,start.z),xyz(start.vx,start.vy,start.vz).scale(dt),0.0,0.0)
+    let v = xyz(a.vx,a.vy,a.vz)
+    let out = v.along(h.n,-2.0*v.dot(h.n)).scale(0.65)
+    if h.n.z > 0.2 && out.dot(out) < 1600.0 {
+        a.vx = 0.0; a.vy = 0.0; a.vz = 0.0
+    } else {
+        a.x += h.n.x; a.y += h.n.y; a.z += h.n.z
+        a.vx = out.x; a.vy = out.y; a.vz = out.z
+    }
+}
+
+/// FinishSpawningItem: an item falls as a thirty-unit box and rests on the
+/// first floor below. None when it starts inside something or has no floor.
+pub fn Terrain.q3_drop(t: Terrain, x: f32, y: f32, z: f32) -> Option<f32> {
+    let h = t.sweep(xyz(x,y,z-15.0),xyz(0.0,0.0,-4096.0),15.0,30.0,STOPS_SHOT)
+    if h.inside || h.f == 1.0 { .None } else { .Some(z-4096.0*h.f) }
+}
+
+// Overhealth and excess armor decay together. A frame can include both that
+// pulse and a hit. Keep the damage cue whenever either stat lost more than
+// its scheduled point. Bit 13 is unused by Q3 weapons (no charge or spin).
+pub fn q3_decay(old: GamePlayer, p: GamePlayer) -> bool {
+    if p.flags&8192 == 0 { return false }
+    let hp = old.health > 100 && p.flags&1024 == 0
+    let armor = old.armor > 100
+    (p.health >= old.health || (hp && p.health == old.health-1)) &&
+        (p.armor >= old.armor || (armor && p.armor == old.armor-1))
+}
+
+// Keep opposite keys neutral. Q3 walk sends a 64/127 usercmd and suppresses
+// running footsteps. Vertical input participates in PM_CmdScale on takeoff.
+priv fn q3_axis(buttons: u16, positive: u16, negative: u16) -> f32 {
+    let pair = buttons&(positive|negative)
+    if pair == positive { 1.0 } else if pair == negative { -1.0 } else { 0.0 }
+}
+
+// PM_CheckWaterJump: a wall thirty units ahead whose top is within reach.
+fn Terrain.q3_ledge(t: Terrain, b: Body, yaw: f32) -> bool {
+    if b.q3_impulse > 0 { return false }
+    let a = yaw.to_f64()*0.017453292519943295
+    let x = b.x+std.f64.cos(a).to_f32()*30.0
+    let y = b.y+std.f64.sin(a).to_f32()*30.0
+    if t.ray(x,y,b.z+28.0,0.0,0.0,0.0625) != 0.0 { return false }
+    t.ray(x,y,b.z+44.0,0.0,0.0,0.0625) != 0.0 && t.q3_contents(xyz(x,y,b.z+44.0)) == 0
+}
+
+pub fn Terrain.q3_move(t: Terrain, mut b: Body, cmd: GameInput, speed: f32, flight: bool) {
+    defer { if b.q3_impulse > 0 { b.q3_impulse -= 1 } }
+    let keys = cmd.buttons
+    let forward = q3_axis(keys,1,2)
+    let side = q3_axis(keys,8,4)
+    let up = q3_axis(keys,16,32)
+    let pace = if keys&512 != 0 { speed*64.0/127.0 } else { speed }
+    if flight { t.q3_flight(mut b,cmd,pace); return }
+    let (depth,_) = t.q3_depth(b)
+    if depth == 2 {
+        // Out of the water: ballistic until the push is spent.
+        if b.q3_impulse > 0 && b.vz > 100.0 { t.run_body(mut b,0,cmd.yaw,0.0,0.0,false,false,1.0/128.0,0.0); return }
+        if t.q3_ledge(b,cmd.yaw) {
+            let yaw = cmd.yaw.to_f64()*0.017453292519943295
+            let pitch = std.f64.cos(cmd.pitch.to_f64()*0.017453292519943295).to_f32()
+            b.vx = std.f64.cos(yaw).to_f32()*pitch*200.0; b.vy = std.f64.sin(yaw).to_f32()*pitch*200.0; b.vz = 350.0
+            b.ground = false; b.q3_impulse = 31
+            t.run_body(mut b,0,cmd.yaw,0.0,0.0,false,false,1.0/128.0,0.0)
+            return
+        }
+    }
+    if depth >= 2 { t.q3_free_move(mut b,cmd,pace,depth,speed); return }
+    let horizontal = forward*forward+side*side
+    let scale = if horizontal > 0.0 && ((up > 0.0 && !b.held) || (up < 0.0 && !b.ground)) {
+        std.f32.sqrt(horizontal/(horizontal+1.0))
+    } else { 1.0 }
+    // The ground duck cap is a fraction of full speed, independent of
+    // walk. Air control still uses the reduced command magnitude.
+    let wish = if up < 0.0 && b.ground { speed } else { pace*scale }
+    if depth == 1 && b.ground { wish = std.f32.min(wish,speed*(5.0/6.0)) }
+    t.run_body(mut b,0,cmd.yaw,forward,side,up > 0.0,up < 0.0,1.0/128.0,wish)
+}
+
+// Q3 uses inventory bits 1..9. The snapshot carries empty guns in 10..17,
+// confirmed hits in 18..22, impulse low bits in 23..25, selection ticks in 26..33 and six 5-bit clocks.
+pub fn q3_empty(p: GamePlayer, w: u64) -> bool {
+    w >= 2 && w <= 9 && p.owned&(1u64<<(8+w)) != 0
+}
+pub fn q3_hits(p: GamePlayer) -> u64 { (p.owned>>18)&31 }
+pub fn q3_impulse(p: GamePlayer) -> u8 {
+    ((p.owned>>23)&7).to_u8() | ((p.flags&128)>>4).to_u8() | ((p.flags&4096)>>8).to_u8()
+}
+pub fn q3_select_left(p: GamePlayer) -> u64 { (p.owned>>26)&255 }
+pub fn q3_cycle(p: GamePlayer, next: bool) -> u8 {
+    for i in 1..9u64 {
+        let w = 2+(p.weapon.to_u64()+6+if next { i } else { 8-i })%8
+        if w != p.weapon.to_u64() && p.owned&(1u64<<w) != 0 && !q3_empty(p,w) { return w.to_u8() }
+    }
+    0
+}
+
+/// Fraction and surface normal of a point trace, for impacts and debris.
+pub fn Terrain.q3_ray(t: Terrain, a: [f32; 3], d: [f32; 3]) -> (f32,[f32; 3]) {
+    let h = t.sweep(xyz(a[0],a[1],a[2]),xyz(d[0],d[1],d[2]),0.0,0.0)
+    if h.inside { return (0.0,[0.0,0.0,1.0]) }
+    (h.f,[h.n.x,h.n.y,h.n.z])
+}
+
+/// Liquid bits at a point: 8 lava, 16 slime, 32 water.
+pub fn Terrain.q3_wet(t: Terrain, p: [f32; 3]) -> u32 {
+    if t.liquids.is_empty() { 0 } else { t.q3_contents(xyz(p[0],p[1],p[2])) }
+}

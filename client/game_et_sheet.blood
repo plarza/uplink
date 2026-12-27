@@ -1,0 +1,157 @@
+/// CG_GameStatsDraw and CG_TopShotsDraw: your own statistics from the top while
+/// Alt is down, and the best shot with each weapon from the bottom with Control.
+namespace gamerender
+
+/// The lines the server sent, and how far each panel is out, from none to all.
+pub struct EtSheets {
+    pub own: Vec<wire.GameShot> = [], pub best: Vec<(wire.GameShot,str)> = []
+    pub out: [f32;2] = [0.0;2], pub down: [bool;2] = [false;2], pub asked: [u64;2] = [0;2], pub then: u64 = 0
+}
+
+/// Both keys, once a frame. What to ask the server for, if anything.
+pub fn EtSheets.hold(mut s: EtSheets, own: bool, best: bool, now: u64) -> u8 {
+    let step = (now-std.num.min(now,s.then)).to_f32()*0.000000005
+    if s.then == 0 || step > 1.0 { step = 1.0 }
+    s.then = now
+    let ask: u8 = 0
+    for k in 0..2u64 {
+        let want = if k == 0 { own } else { best }
+        s.out[k] = std.f32.clamp(s.out[k]+(if want { step } else { 0.0-step }),0.0,1.0)
+        if want && !s.down[k] && (s.asked[k] == 0 || now-s.asked[k] >= 2000000000) && ask == 0 {
+            s.asked[k] = now
+            ask = if k == 0 { wire.ET_ASK_TALLY } else { wire.ET_ASK_BEST }
+        }
+        s.down[k] = want
+    }
+    ask
+}
+
+pub fn EtSheets.shown(s: EtSheets) -> bool { s.out[0] > 0.0 || s.out[1] > 0.0 }
+
+priv const ET_WEAPONS: [str;22] = ["Knife","Luger","Colt","MP-40","Thompson","Sten","FG-42","Panzer","F.Thrower","Grenade","Mortar","Dynamite",
+    "Airstrike","Artillery","Syringe","SmokeScrn","Satchel","G.Launchr","Landmine","MG-42 Gun","Garand","K43 Rifle"]
+priv const ET_STEPS: [u32;5] = [0,20,50,90,140]
+
+priv fn pad(text: str, n: u64) -> str { let out = text.clone(); while out.len() < n { out = "$out " }; move out }
+priv fn lead(text: str, n: u64) -> str { let out = text.clone(); while out.len() < n { out = " $out" }; move out }
+
+/// "%5.1f %4d/%-4d"
+priv fn et_share(hits: u32, shots: u32) -> str {
+    let tenths = if shots == 0 { 0 } else { (hits.to_f32()*1000.0/shots.to_f32()+0.5).to_u32() }
+    "${lead("${tenths/10}.${tenths%10}",5)} ${lead("$hits",4)}/${pad("$shots",4)}"
+}
+
+struct EtPage { weapons: Vec<str> = [], extra: Vec<str> = [], rank: str = "", skills: Vec<str> = [] }
+
+/// CG_parseWeaponStatsGS_cmd.
+fn et_page(rows: [wire.GameShot], rank: u8, axis: bool) -> EtPage {
+    let page = EtPage {}
+    let xp: f32 = 0.0
+    for a in rows {
+        let k = a.x.to_u64()%32
+        let (y,z) = (a.y.to_u32(),a.z.to_u32())
+        if k < 22 {
+            let bare = y == 0
+            let kills = a.x.to_u32()/32
+            // aWeaponInfo: whether a head counts.
+            let heads = (k >= 1 && k <= 8) || k >= 19
+            page.weapons.push("${pad(ET_WEAPONS[k],12)}  ${if bare { "               " } else { et_share(y%4096,y/4096) }} ${lead("$kills",5)} ${lead("${z%4096}",6)}${if heads { " ${lead("${z/4096}",9)}" } else { "" }}")
+        } else if k >= 24 && k < 31 {
+            xp += a.y
+            let level: u64 = if a.y >= 140.0 { 4 } else if a.y >= 90.0 { 3 } else if a.y >= 50.0 { 2 } else if a.y >= 20.0 { 1 } else { 0 }
+            page.skills.push("${pad(ET_SKILLS[k-24],15)} ${lead("$level",3)} ${if level < 4 { "${lead("$y",4)}/${pad("${ET_STEPS[level+1]}",4)}" } else { "$y" }}")
+        } else if k == 31 { page.extra.push("Damage Given: ${pad("$y",6)}  Team Damage: 0"); page.extra.push("Damage Recvd: $z") }
+    }
+    let title = if rank == 0 { if axis { "Schutze" } else { "Private" } } else { ET_RANKS[(rank-1).to_u64()+(if axis { 10 } else { 0 })] }
+    page.rank = "${pad(title,13)} ${xp.to_u32()}"
+    move page
+}
+
+priv fn et_frame(mut b: std.bytes.Bytes, x: f32, y: f32, w: f32, h: f32, alpha: f32, title: bool) {
+    let (ink,edge) = if title { (0.8*alpha,0.2*alpha) } else { (0.6*alpha,0.5*alpha) }
+    let line: u32 = if title { 0x1a1a1a } else { 0x808080 }
+    sprite(mut b,63,x,y,w,h,if title { 0x29332b } else { 0 },1.0,ink)
+    for (dx,dy,dw,dh) in [(0.0f32,0.0f32,w,1.0f32),(0.0,h-1.0,w,1.0),(0.0,1.0,1.0,h-2.0),(w-1.0,1.0,1.0,h-2.0)] { sprite(mut b,63,x+dx,y+dy,dw,dh,line,1.0,edge) }
+}
+
+/// Frames go to `b`, letters to `c`, which has the other sheet.
+fn et_sheets(t: EtText, heads: [EtText;2], mut b: std.bytes.Bytes, mut c: std.bytes.Bytes, s: EtSheets, width: f32, height: f32, rank: u8, axis: bool) {
+    let a = s.out[0]
+    if a > 0.0 {
+        let page = et_page(s.own,rank,axis)
+        let rows = std.num.max(1,page.weapons.len()).to_f32()
+        let more: f32 = if page.weapons.is_empty() { 0.0 } else { 3.0 }
+        let h = 85.0+9.0*(rows+more+std.num.max(1,page.skills.len()).to_f32())
+        let left = (width-308.0)*0.5
+        let y = 10.0-height-h*(1.0-a)
+        let x = left+4.0
+        et_frame(mut b,left,y,308.0,h,a,false)
+        et_frame(mut b,left,y,308.0,13.0,a,true)
+        heads[0].plain(mut c,"PLAYER STATS",x,y+10.0,0.16,0.21,a,0x999999,true)
+        y += 17.0
+        et_frame(mut b,left,y,308.0,12.0,a,true)
+        y += 10.0
+        for (dx,name) in [(0.0f32,"Weapon"),(66.0,"Accuracy"),(119.0,"Hits / Shots"),(181.0,"Kills"),(210.0,"Deaths"),(250.0,"Headshots")] { heads[1].plain(mut c,name,x+dx,y,0.16,0.2,a,0x999999,false) }
+        y += 3.0
+        if page.weapons.is_empty() { y += 9.0; t.plain(mut c,"No weapon info available.",x,y,0.19,0.19,a,0x9f9f99,true) }
+        else {
+            for w in page.weapons { y += 9.0; t.plain(mut c,w,x,y,0.19,0.19,a,0x9f9f99,true) }
+            y += 9.0
+            for w in page.extra { y += 9.0; t.plain(mut c,w,x,y,0.19,0.19,a,0x9f9f99,true) }
+        }
+        y += 11.0
+        et_frame(mut b,left,y,308.0,12.0,a,true)
+        y += 10.0
+        heads[1].plain(mut c,"Rank",x,y,0.16,0.2,a,0x999999,false)
+        heads[1].plain(mut c,"XP",x+82.0,y,0.16,0.2,a,0x999999,false)
+        y += 10.0
+        t.plain(mut c,page.rank,x,y,0.19,0.19,a,0x9f9f99,true)
+        y += 11.0
+        et_frame(mut b,left,y,308.0,12.0,a,true)
+        y += 10.0
+        for (dx,name) in [(0.0f32,"Skills"),(84.0,"Level"),(124.0,"XP / Next Level")] { heads[1].plain(mut c,name,x+dx,y,0.16,0.2,a,0x999999,false) }
+        y += 1.0
+        if page.skills.is_empty() { t.plain(mut c,"No skills acquired!",x,y+9.0,0.19,0.19,a,0x9f9f99,true) }
+        for w in page.skills { y += 9.0; t.plain(mut c,w,x,y,0.19,0.19,a,0x9f9f99,true) }
+    }
+    let a = s.out[1]
+    if a > 0.0 {
+        let h = 30.0+9.0*std.num.max(1,s.best.len()).to_f32()
+        let left = width-328.0
+        let y = 0.0-(60.0+h)*a
+        et_frame(mut b,left,y,308.0,h,a,false)
+        et_frame(mut b,left,y,308.0,13.0,a,true)
+        let x = left+4.0
+        heads[0].plain(mut c,"\"TOPSHOT\" ACCURACIES",x,y+10.0,0.16,0.21,a,0x999999,true)
+        y += 16.0
+        et_frame(mut b,left,y,308.0,12.0,a,true)
+        y += 10.0
+        for (dx,name) in [(0.0f32,"Weapon"),(60.0,"Accuracy"),(113.0,"Hits / Shots"),(175.0,"Kills"),(207.0,"Player")] { heads[1].plain(mut c,name,x+dx,y,0.16,0.2,a,0x999999,false) }
+        y += 1.0
+        if s.best.is_empty() { t.plain(mut c,"No qualifying weapon info available.",x,y+9.0,0.19,0.19,a,0x9f9f99,true) }
+        for (r,name) in s.best {
+            y += 9.0
+            let n = r.y.to_u32()
+            t.plain(mut c,"${pad(ET_WEAPONS[r.x.to_u64()%32%22],12)} ${et_share(n%4096,n/4096)} ${lead("${r.x.to_u32()/32}",5)}  ${name[0..std.num.min(16,name.len())]}",x,y,0.19,0.19,a,0x9f9f99,true)
+        }
+    }
+}
+
+/// CG_Text_Paint_Ext with a height of its own, and ITEM_TEXTSTYLE_SHADOWED.
+priv fn EtText.plain(t: EtText, mut b: std.bytes.Bytes, text: str, x: f32, y: f32, wide: f32, high: f32, alpha: f32, ink: u32, shadow: bool) {
+    if shadow { let _ = t.write(mut b,text,x+1.0,y+1.0,wide,alpha,0,high) }
+    let _ = t.write(mut b,text,x,y,wide,alpha,ink,high)
+}
+
+test "ET statistics read as the original's columns do" {
+    assert et_share(12,40) == " 30.0   12/40  " && et_share(0,0) == "  0.0    0/0   "
+    let page = et_page([wire.GameShot { x: 36.0, y: 163842.0, z: 4099.0 },wire.GameShot { x: 9.0, z: 2.0 },wire.GameShot { x: 28.0, y: 26.0 },wire.GameShot { x: 31.0, y: 220.0, z: 7.0 }],0,true)
+    assert page.weapons[0] == "Thompson        5.0    2/40       1      3         1"
+    assert page.weapons[1] == "Grenade                           0      2"
+    assert page.skills[0] == "Light Weapons     1   26/50  " && page.rank == "Schutze       26" && page.extra[0] == "Damage Given: 220     Team Damage: 0"
+    let s = EtSheets {}
+    assert s.hold(false,false,1000000000) == 0 && s.hold(true,false,1008000000) == wire.ET_ASK_TALLY && s.shown()
+    assert s.hold(true,false,1108000000) == 0 && std.f32.abs(s.out[0]-0.54) < 0.01
+    // Let go half way, it goes back the way it came, and asks again only after two seconds.
+    assert s.hold(false,false,1158000000) == 0 && std.f32.abs(s.out[0]-0.29) < 0.01 && s.hold(true,false,1166000000) == 0
+}

@@ -1,0 +1,64 @@
+namespace uplink
+
+// PM_Weapon's recoil. Unlike the kick of the view, this moves the aim itself
+// and leaves it there: pistols a little, scoped rifles a lot, and an MG42
+// fired from the hip climbs for as long as it is held.
+struct EtClimb { ammo: u16 = 0, weapon: u8 = 0, start: u64 = 0, span: f32 = 0.0, up: f32 = 0.0, side: f32 = 0.0, done: f32 = 0.0, seed: u64 = 1 }
+
+priv fn EtClimb.roll(mut c: EtClimb) -> f32 {
+    c.seed = (c.seed*1664525+1013904223)%4294967296
+    (c.seed>>8).to_f32()/16777216.0
+}
+
+/// Degrees up and left since the last call.
+fn EtClimb.push(mut c: EtClimb, p: wire.GamePlayer, buttons: u16, now: u64, light: bool = false, covert: bool = false) -> (f32,f32) {
+    let fired = p.weapon == c.weapon && p.ammo < c.ammo && p.health > 0
+    c.weapon = p.weapon; c.ammo = p.ammo
+    if fired {
+        let scoped = buttons&128 != 0 && wire.et_zoom(p.weapon) > 1.0
+        let low = p.flags&2 != 0 || p.armor&1 != 0
+        let (r,s) = (c.roll(),c.roll()*2.0-1.0)
+        let (span,up,side): (f32,f32,f32) = match p.weapon {
+            2 | 14 => if light { (70.0,0.0375*r,0.0) } else { (100.0,0.0675*r,0.0) },
+            6 => if wire.et_braced(6,buttons) && p.flags&1 != 0 { (0.0,0.0,0.0) } else if low { (200.0,0.0675*r,0.5*s) } else { (200.0,0.15*r,0.25*s) },
+            10 | 13 => if scoped { (300.0,if covert { 0.25 } else { 0.5 },0.5*s) } else { (0.0,0.0,0.0) },
+            11 => if scoped { (100.0,(if covert { 0.03375 } else { 0.0675 })*r,0.0) } else { (0.0,0.0,0.0) },
+            _ => (0.0,0.0,0.0),
+        }
+        c.span = span; c.up = up; c.side = side; c.start = now; c.done = 0.0
+    }
+    if c.span == 0.0 { return (0.0,0.0) }
+    let at = std.f32.min(c.span,(now-std.num.min(now,c.start)).to_f32()*0.000001)
+    let (pitch,yaw): (f32,f32) = (0.0,0.0)
+    while c.done < at {
+        let t = c.done/c.span
+        if c.up > 0.0 { pitch += 2.0*c.up*std.f64.cos(2.5*t.to_f64()).to_f32()+0.25*c.roll()*(1.0-t) }
+        if c.side > 0.0 { yaw += 0.5*c.side*std.f64.cos(1.0-3.0*t.to_f64()).to_f32()+0.5*(c.roll()*2.0-1.0)*(1.0-t) }
+        c.done += 15.0
+    }
+    if at >= c.span { c.span = 0.0 }
+    (pitch,yaw)
+}
+
+priv fn et_climb(w: u8, buttons: u16, rounds: u64, gap: u64) -> f32 {
+    let c = EtClimb {}
+    let p = wire.GamePlayer { id: 1, health: 100, weapon: w, ammo: 100, flags: 1 }
+    let (total,now) = (0.0f32,1000000000u64)
+    let _ = c.push(p,buttons,now)
+    for _ in 0..rounds {
+        p.ammo -= 1
+        for _ in 0..gap/8 { now += 8000000; total += c.push(p,buttons,now).0 }
+    }
+    total
+}
+
+test "ET aim climbs with scoped rifles and a loose MG42 and holds still for the rest" {
+    let scoped = et_climb(10,128,1,400)
+    assert scoped > 4.0 && scoped < 9.0
+    assert et_climb(10,0,1,400) == 0.0 && et_climb(3,0,8,96) == 0.0
+    // Five steps between rounds: 9.4*up + 0.53, and up runs from 0 to 0.15.
+    let loose = et_climb(6,0,16,64)
+    assert loose > 8.5 && loose < 31.0
+    let pistol = et_climb(2,0,1,400)
+    assert pistol > 0.05 && pistol < 1.5
+}

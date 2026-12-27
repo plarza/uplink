@@ -1,0 +1,14 @@
+namespace gamerender
+
+test "CS placed models loop without a pause and bad lists are refused" {
+    assert cs_prop_frame(100,30.0,0.0) == (0u64,0.0f32)
+    let (frame,part) = cs_prop_frame(100,30.0,1.05)
+    assert frame == 31 && std.f32.abs(part-0.5) < 0.001
+    assert cs_prop_frame(100,30.0,3.3).0 == 0
+    assert !cs_props_valid([1u8,2,3])
+    let d = std.bytes.Bytes.new()
+    for v in [0x31505343u32,1,1,64,1,2,56,0x41f00000,0,0,0,0,0,0] { d.push_u32_le(v) }
+    assert !cs_props_valid(d.view_of())
+    for _ in 0..24u64 { d.push_u32_le(0) }
+    assert cs_props_valid(d.view_of())
+}

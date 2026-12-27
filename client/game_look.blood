@@ -1,0 +1,47 @@
+namespace uplink
+
+/// CL_AdjustAngles: turning with the keys in all four titles. `since` is when
+/// the last frame was taken.
+struct KeyLook { since: u64 = 0 }
+
+/// Degrees to turn left and up in this frame.
+fn KeyLook.turn(mut k: KeyLook, game: u8, input: game_host.Input, now: u64) -> (f32,f32) {
+    // A frame that comes late does not throw the view around.
+    let passed = std.num.min(now-std.num.min(now,k.since),125000000).to_f32()/1000000000.0
+    k.since = now
+    if !input.captured { return (0.0,0.0) }
+    let gold = game == 1 || game == 3
+    let hold = if input.down(56) { if gold { 0.67 } else if game == 0 { 1.5 } else { 1.0 } } else { 1.0f32 }
+    let time = passed*hold
+    let left = if key_strafe(game,input) { 0.0 } else { (held(input,123)-held(input,124))*(if gold { 210.0 } else { 140.0 }) }
+    // Page up and down, delete and page down in Quake III. Insert makes the arrows look.
+    let up = if gold { (held(input,116)-held(input,121)+(if input.down(114) { held(input,126)-held(input,125) } else { 0.0 }))*225.0 } else if game == 0 { (held(input,121)-held(input,117))*140.0 } else { 0.0 }
+    (left*time,up*time)
+}
+
+priv fn held(input: game_host.Input, code: u16) -> f32 { if input.down(code) { 1.0 } else { 0.0 } }
+
+/// Option turns turning into stepping aside, but shows the statistics in Enemy Territory.
+fn key_strafe(game: u8, input: game_host.Input) -> bool { game != 2 && input.down(58) }
+
+test "arrows turn as fast as each original turns and step aside with option" {
+    let k = KeyLook { since: 1000000000 }
+    let i = game_host.Input { captured: true }
+    i.high = 1u64<<59
+    let (left,up) = k.turn(1,i,1100000000)
+    assert std.f32.abs(left-21.0) < 0.01 && up == 0.0
+    let (left,_) = k.turn(0,i,1200000000)
+    assert std.f32.abs(left-14.0) < 0.01
+    i.keys = 1u64<<56
+    let (left,_) = k.turn(3,i,1300000000)
+    assert std.f32.abs(left-14.07) < 0.01
+    i.keys = 1u64<<58
+    let (left,_) = k.turn(1,i,1400000000)
+    assert left == 0.0 && key_strafe(1,i) && !key_strafe(2,i)
+    i.high = 1u64<<52
+    let (_,up) = k.turn(1,i,1500000000)
+    assert std.f32.abs(up-22.5) < 0.01
+    // Half a second late is an eighth.
+    let (_,up) = k.turn(1,i,2000000000)
+    assert std.f32.abs(up-28.125) < 0.01
+}

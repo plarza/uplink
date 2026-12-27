@@ -1,0 +1,125 @@
+namespace uplinkd
+
+/// Delay and reload are in 128 Hz ticks. Speed zero is hitscan.
+@derive(Copy)
+struct Gun {
+    damage: u16, delay: u32, clip: u16
+    reach: f32 = 16384.0, spread: f32 = 0.0, pellets: u8 = 1
+    speed: f32 = 0.0, radius: f32 = 0.0, gravity: f32 = 0.0
+    // cycle_us retains sub-tick cadence. reload is time to first shell or magazine.
+    reload: u32 = 256, shell: u32 = 0, cycle_us: u32 = 0, cost: u16 = 1
+}
+
+fn gun(game: u8, w: u8) -> Gun {
+    match game.to_u16() * 256 + w.to_u16() {
+        1 => Gun { damage: 50, delay: 51, clip: 0, reach: 32.0, cycle_us: 400000 }, // Gauntlet
+        2 => Gun { damage: 7, delay: 13, clip: 100, spread: 0.024, cycle_us: 100000 }, // Machinegun
+        3 => Gun { damage: 10, delay: 128, clip: 10, spread: 0.087, pellets: 11 }, // Shotgun
+        4 => Gun { damage: 100, delay: 102, clip: 10, speed: 700.0, radius: 150.0, gravity: 800.0, cycle_us: 800000 }, // Grenade Launcher
+        5 => Gun { damage: 100, delay: 102, clip: 10, speed: 900.0, radius: 120.0, cycle_us: 800000 }, // Rocket Launcher
+        6 => Gun { damage: 8, delay: 6, clip: 100, reach: 768.0, cycle_us: 50000 }, // Lightning Gun
+        7 => Gun { damage: 100, delay: 192, clip: 10 }, // Railgun
+        8 => Gun { damage: 20, delay: 13, clip: 50, speed: 2000.0, radius: 20.0, cycle_us: 100000 }, // Plasma Gun
+        9 => Gun { damage: 100, delay: 26, clip: 20, speed: 2000.0, radius: 120.0, cycle_us: 200000 }, // BFG10K
+        257 => Gun { damage: 20, delay: 45, clip: 0, reach: 48.0, cycle_us: 350000 }, // Knife
+        258 => Gun { damage: 34, delay: 19, clip: 12, spread: 0.009, cycle_us: 150000, reload: 346 }, // USP
+        259 => Gun { damage: 36, delay: 12, clip: 30, spread: 0.012, cycle_us: 95500, reload: 314 }, // AK-47
+        260 => Gun { damage: 32, delay: 11, clip: 30, spread: 0.009, cycle_us: 87500, reload: 390 }, // M4A1
+        261 => Gun { damage: 115, delay: 186, clip: 10, cycle_us: 1450000, reload: 320 }, // AWP
+        262 => Gun { damage: 54, delay: 29, clip: 7, spread: 0.01, cycle_us: 225000, reload: 282 }, // Desert Eagle
+        263 => Gun { damage: 26, delay: 10, clip: 30, spread: 0.018, cycle_us: 75000, reload: 337 }, // MP5
+        264 => Gun { damage: 20, delay: 112, clip: 8, spread: 0.067, pellets: 9, reload: 128, shell: 58 }, // M3
+        265 => Gun { damage: 100, delay: 128, clip: 1, speed: 750.0, radius: 350.0, gravity: 440.0, reload: 256 }, // HE Grenade
+        266 => Gun { damage: 25, delay: 19, clip: 20, cycle_us: 150000, reload: 282 }, // Glock 18
+        267 => Gun { damage: 32, delay: 19, clip: 13, cycle_us: 150000, reload: 346 }, // P228
+        268 => Gun { damage: 20, delay: 19, clip: 20, cycle_us: 150000, reload: 346 }, // Five-SeveN
+        269 => Gun { damage: 36, delay: 10, clip: 30, cycle_us: 75000, reload: 576 }, // Dual Elites
+        270 => Gun { damage: 29, delay: 9, clip: 30, spread: 0.025, cycle_us: 70000, reload: 403 }, // MAC-10
+        271 => Gun { damage: 20, delay: 9, clip: 30, spread: 0.02, cycle_us: 70000, reload: 271 }, // TMP
+        272 => Gun { damage: 21, delay: 8, clip: 50, spread: 0.018, cycle_us: 66000, reload: 435 }, // P90
+        273 => Gun { damage: 30, delay: 13, clip: 25, spread: 0.015, cycle_us: 100000, reload: 448 }, // UMP45
+        274 => Gun { damage: 20, delay: 32, clip: 7, spread: 0.067, pellets: 6, reload: 109, shell: 38 }, // XM1014
+        275 => Gun { damage: 30, delay: 11, clip: 35, spread: 0.013, cycle_us: 87500, reload: 314 }, // Galil
+        276 => Gun { damage: 30, delay: 11, clip: 25, spread: 0.01, cycle_us: 82500, reload: 422 }, // FAMAS
+        277 => Gun { damage: 75, delay: 160, clip: 10, reload: 256 }, // Scout
+        278 => Gun { damage: 33, delay: 11, clip: 30, spread: 0.009, cycle_us: 82500, reload: 384 }, // SG 552
+        279 => Gun { damage: 32, delay: 11, clip: 30, spread: 0.009, cycle_us: 82500, reload: 422 }, // AUG
+        280 => Gun { damage: 80, delay: 32, clip: 20, reload: 448 }, // G3SG1
+        281 => Gun { damage: 70, delay: 32, clip: 30, reload: 429 }, // SG 550
+        282 => Gun { damage: 32, delay: 13, clip: 100, spread: 0.026, cycle_us: 100000, reload: 602 }, // M249
+        283 => Gun { damage: 0, delay: 128, clip: 2, speed: 750.0, radius: 1500.0, gravity: 400.0 }, // Flashbang
+        284 => Gun { damage: 0, delay: 128, clip: 1, speed: 750.0, radius: 256.0, gravity: 400.0 }, // Smoke Grenade
+        513 => Gun { damage: 10, delay: 26, clip: 0, reach: 48.0, cycle_us: 200000 }, // Knife
+        514 => Gun { damage: 18, delay: 51, clip: 8, cycle_us: 400000, reload: 192, spread: 0.07324 }, // Luger
+        515 => Gun { damage: 18, delay: 19, clip: 30, spread: 0.04883, cycle_us: 150000, reload: 307 }, // MP 40
+        516 => Gun { damage: 18, delay: 19, clip: 30, spread: 0.04883, cycle_us: 150000, reload: 307 }, // Thompson
+        517 => Gun { damage: 400, delay: 256, clip: 4, speed: 2500.0, radius: 300.0, reload: 128 }, // Panzerfaust
+        518 => Gun { damage: 18, delay: 8, clip: 150, spread: 0.30518, cycle_us: 66000, reload: 384 }, // Mobile MG42
+        519 => Gun { damage: 5, delay: 6, clip: 200, reach: 384.0, spread: 0.08, cycle_us: 50000, reload: 128 }, // Flamethrower
+        520 => Gun { damage: 400, delay: 179, clip: 12, speed: 1200.0, radius: 400.0, gravity: 800.0, cycle_us: 1400000, reload: 256 }, // Mortar
+        521 => Gun { damage: 250, delay: 205, clip: 4, speed: 900.0, radius: 250.0, gravity: 800.0, cycle_us: 1600000, reload: 128 }, // Grenade
+        522 => Gun { damage: 34, delay: 51, clip: 10, cycle_us: 400000, reload: 320, spread: 0.03052 }, // K43
+        523 => Gun { damage: 15, delay: 13, clip: 20, spread: 0.06104, cycle_us: 100000, reload: 256 }, // FG 42
+        524 => Gun { damage: 14, delay: 19, clip: 32, spread: 0.02441, cycle_us: 150000, reload: 397 }, // Sten
+        525 => Gun { damage: 34, delay: 51, clip: 8, cycle_us: 400000, reload: 192, spread: 0.03052 }, // Garand
+        526 => Gun { damage: 18, delay: 51, clip: 8, cycle_us: 400000, reload: 192, spread: 0.07324 }, // Colt
+        527 => Gun { damage: 34, delay: 51, clip: 10, cycle_us: 400000, reload: 320, spread: 0.03052 }, // Kar98
+        528 => Gun { damage: 34, delay: 51, clip: 8, cycle_us: 400000, reload: 192, spread: 0.03052 }, // Carbine
+        529 => Gun { damage: 400, delay: 205, clip: 1, speed: 400.0, radius: 400.0, gravity: 800.0, cycle_us: 1600000, reload: 128 }, // Dynamite
+        530 => Gun { damage: 250, delay: 128, clip: 4, speed: 400.0, radius: 250.0, gravity: 800.0, reload: 256 }, // Landmine
+        531 => Gun { damage: 250, delay: 256, clip: 1, speed: 400.0, radius: 250.0, gravity: 800.0, reload: 384 }, // Satchel
+        532 => Gun { damage: 10, delay: 128, clip: 10, reach: 64.0, reload: 192 }, // Syringe
+        533 => Gun { damage: 0, delay: 128, clip: 4, reload: 384 }, // Med Pack
+        534 => Gun { damage: 0, delay: 128, clip: 4, reload: 384 }, // Ammo Pack
+        535 => Gun { damage: 140, delay: 1024, clip: 1, speed: 900.0, radius: 140.0, gravity: 800.0, reload: 256 }, // Airstrike marker
+        536 => Gun { damage: 250, delay: 51, clip: 4, speed: 2000.0, radius: 250.0, gravity: 800.0, cycle_us: 400000, reload: 384 }, // Rifle Grenade
+        538 => Gun { damage: 400, delay: 128, clip: 0, radius: 400.0 }, // Air strike bomb, and the pliers' number
+        539 => Gun { damage: 400, delay: 128, clip: 0, radius: 400.0 }, // Artillery shell
+        540 => Gun { damage: 0, delay: 205, clip: 1, speed: 900.0, gravity: 800.0, cycle_us: 1600000, reload: 128 }, // Smoke Grenade
+        769 => Gun { damage: 18, delay: 51, clip: 0, reach: 48.0, cycle_us: 400000 }, // Crowbar
+        770 => Gun { damage: 4, delay: 64, clip: 8, reach: 2048.0, spread: 0.04, pellets: 6, reload: 45, shell: 32 }, // Shotgun
+        771 => Gun { damage: 4, delay: 90, clip: 16, reach: 2048.0, spread: 0.04, pellets: 14, cycle_us: 700000, reload: 61, shell: 48, cost: 2 }, // Super Shotgun
+        772 => Gun { damage: 9, delay: 13, clip: 100, speed: 1000.0, cycle_us: 100000 }, // Nailgun
+        773 => Gun { damage: 13, delay: 13, clip: 150, speed: 1000.0, cycle_us: 100000, cost: 2 }, // Super Nailgun
+        774 => Gun { damage: 102, delay: 102, clip: 4, speed: 900.0, radius: 142.0, cycle_us: 800000, reload: 173, shell: 160 }, // Rocket Launcher
+        775 => Gun { damage: 120, delay: 77, clip: 6, speed: 600.0, radius: 160.0, gravity: 800.0, cycle_us: 600000, reload: 98, shell: 85 }, // Grenade Launcher
+        776 => Gun { damage: 120, delay: 77, clip: 6, speed: 600.0, radius: 160.0, gravity: 800.0, cycle_us: 600000, reload: 98, shell: 85 }, // Pipebomb Launcher
+        777 => Gun { damage: 7, delay: 13, clip: 200, spread: 0.1, pellets: 5, cycle_us: 100000 }, // Assault Cannon
+        778 => Gun { damage: 120, delay: 192, clip: 25 }, // Sniper Rifle
+        779 => Gun { damage: 8, delay: 13, clip: 75, cycle_us: 100000 }, // Auto Rifle
+        780 => Gun { damage: 15, delay: 19, clip: 200, reach: 600.0, cycle_us: 150000 }, // Flamethrower
+        781 => Gun { damage: 50, delay: 154, clip: 20, speed: 600.0, radius: 180.0, cycle_us: 1200000 }, // Incendiary Cannon
+        782 => Gun { damage: 20, delay: 192, clip: 40, speed: 1500.0 }, // Tranquilizer
+        783 => Gun { damage: 40, delay: 51, clip: 0, reach: 48.0, cycle_us: 400000 }, // Knife
+        784 => Gun { damage: 23, delay: 51, clip: 50, speed: 1500.0, cycle_us: 400000 }, // Railgun
+        785 => Gun { damage: 20, delay: 51, clip: 0, reach: 48.0, cycle_us: 400000 }, // Spanner
+        786 => Gun { damage: 10, delay: 51, clip: 0, reach: 48.0, cycle_us: 400000 }, // Medikit
+        787 => Gun { damage: 180, delay: 128, clip: 4, speed: 600.0, radius: 180.0, gravity: 648.0 }, // Hand Grenade
+        788 => Gun { damage: 0, delay: 128, clip: 4, speed: 600.0, radius: 280.0, gravity: 648.0 }, // Concussion Grenade
+        789 => Gun { damage: 180, delay: 128, clip: 2, speed: 600.0, radius: 180.0, gravity: 648.0 }, // MIRV
+        790 => Gun { damage: 20, delay: 128, clip: 4, speed: 600.0, radius: 180.0, gravity: 648.0 }, // Napalm Grenade
+        791 => Gun { damage: 160, delay: 128, clip: 4, speed: 600.0, radius: 240.0, gravity: 648.0 }, // EMP Grenade
+        792 => Gun { damage: 30, delay: 128, clip: 4, speed: 600.0, radius: 80.0, gravity: 648.0 }, // Caltrops
+        793 => Gun { damage: 10, delay: 128, clip: 4, speed: 600.0, radius: 240.0, gravity: 648.0 }, // Gas Grenade
+        794 => Gun { damage: 180, delay: 128, clip: 2, speed: 600.0, radius: 180.0, gravity: 648.0 }, // Nail grenade
+        795 => Gun { damage: 700, delay: 128, clip: 1, radius: 700.0 }, // Detpack
+        _ => Gun { damage: 0, delay: 128, clip: 0 },
+    }
+}
+
+/// Aim-dependent values must be evaluated from the same input as the shot.
+fn firing_gun(game: u8, w: u8, buttons: u16) -> Gun {
+    let spec = gun(game,w)
+    if buttons&128 == 0 { return spec }
+    if game == 1 && w == 1 {
+        spec.reach = 32.0
+        spec.damage = 65
+    }
+    if game == 2 && (w == 10 || w == 11 || w == 13) {
+        spec.damage = if w == 11 { 30 } else { 50 }
+        spec.spread = if w == 11 { 0.01221 } else { 0.0 }
+        spec.delay = 51
+        spec.cycle_us = 400000
+    }
+    spec
+}

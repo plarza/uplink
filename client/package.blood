@@ -6,7 +6,7 @@ Package {
     ffi: Ffi {
         symbols: ["*", "@indirect", "_Block_copy"]
         macos: Link {
-            frameworks: ["AppKit", "AudioToolbox", "AVFoundation", "Carbon", "CoreAudio", "CoreGraphics", "CoreMedia", "CoreText", "CoreVideo", "Metal", "QuartzCore", "ScreenCaptureKit", "VideoToolbox"]
+            frameworks: ["AppKit", "AudioToolbox", "AVFoundation", "Carbon", "CoreAudio", "CoreGraphics", "CoreMedia", "CoreText", "CoreVideo", "GameController", "ImageIO", "Metal", "QuartzCore", "ScreenCaptureKit", "VideoToolbox"]
             libs: ["opus", "compression"]
             lib_dirs: ["lib"]
         }

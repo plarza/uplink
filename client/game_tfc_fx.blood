@@ -1,0 +1,904 @@
+namespace gamerender
+
+// Placement, sizes, lifetimes and frame rates below are the retail client's
+// event handlers. Every picture is an untouched sprite or decal frame.
+const TFC_FX_SHADER: str = r#"
+#include <metal_stdlib>
+using namespace metal;
+namespace fortress {
+struct View { float4 eye, right, up, forward; };
+struct Instance { float4 start, end, paint, rect; };
+struct Varying {
+    float4 clip [[position]];
+    float2 uv;
+    float4 paint [[flat]];
+    float4 rect [[flat]];
+    uint kind [[flat]];
+    float nearPlane [[clip_distance]];
+};
+}
+vertex fortress::Varying tfc_combat(uint v [[vertex_id]], uint i [[instance_id]],
+                      constant fortress::Instance *instances [[buffer(0)]],
+                      constant fortress::View &c [[buffer(1)]]) {
+    fortress::Instance b = instances[i];
+    fortress::Varying o = {};
+    float2 q = float2(v&1,(v>>1)&1)*2-1;
+    o.kind = uint(b.end.w);
+    o.paint = b.paint;
+    o.rect = b.rect;
+    o.uv = b.rect.xy+(q*float2(.5f,-.5f)+.5f)*b.rect.zw;
+    o.nearPlane = 1;
+    if (o.kind == 7 || o.kind == 8) {
+        o.uv = q;
+        o.clip = float4(q,1,1);
+        return o;
+    }
+    if (o.kind == 6) {
+        float s = sin(b.end.z), k = cos(b.end.z);
+        q = float2(q.x*k-q.y*s,q.x*s+q.y*k)*b.start.w+b.end.xy;
+        // The gun owns depths above .625, the world those below a half.
+        o.clip = float4(q*float2(c.eye.w,1)*(4.f/3.f),.6f,1);
+        return o;
+    }
+    if (o.kind == 12) {
+        // Screen pictures are laid out on the 768 line HUD grid.
+        o.clip = float4((b.end.xy+q*b.start.xy)*float2(c.eye.w,1)/384.f,1,1);
+        return o;
+    }
+    float3 a = b.start.xyz;
+    if (o.kind == 9 || o.kind == 10) {
+        // Casings are small enough to be true cylinders: six sides, two caps.
+        float3 axis = b.end.xyz;
+        float3 side = normalize(cross(axis,abs(axis.z)>.9f ? float3(1,0,0) : float3(0,0,1)));
+        float3 rise = cross(axis,side);
+        float r = o.kind == 9 ? .8f : .7f, tall = o.kind == 9 ? 3.51f : 3;
+        uint face = uint(b.paint.w);
+        float3 n;
+        if (face < 6) {
+            float turn = (face+q.x*.5f+.5f)*(M_PI_F/3), mid = (face+.5f)*(M_PI_F/3);
+            n = side*cos(mid)+rise*sin(mid);
+            a += (side*cos(turn)+rise*sin(turn))*r+axis*tall*(q.y*.5f+.5f);
+            o.uv = b.rect.xy+float2((face+q.x*.5f+.5f)/6,q.y*.5f+.5f)*b.rect.zw;
+        } else {
+            n = face == 6 ? -axis : axis;
+            a += (side*q.x+rise*q.y)*r+(face == 6 ? 0 : tall)*axis;
+            o.kind = 11;
+        }
+        if (dot(n,c.eye.xyz-a) <= 0) { o.clip = float4(0,0,-1,1); return o; }
+        o.paint = float4(float3(.62f+.38f*n.z),1);
+    } else if (o.kind == 13) {
+        // A board: two broad faces with the picture, four thin edges.
+        float3 axis = b.end.xyz;
+        float3 side = normalize(cross(axis,abs(axis.z)>.9f ? float3(1,0,0) : float3(0,0,1)));
+        float3 rise = cross(axis,side);
+        float s = b.start.w;
+        uint face = uint(b.paint.w);
+        float3 n = face < 2 ? rise : face < 4 ? side : axis;
+        if (face & 1) n = -n;
+        float3 half3x = float3(s,s*.75f,s*.12f);
+        if (face < 2) a += axis*q.x*half3x.x+side*q.y*half3x.y+n*half3x.z;
+        else if (face < 4) a += axis*q.x*half3x.x+rise*q.y*half3x.z+n*half3x.y;
+        else a += side*q.x*half3x.y+rise*q.y*half3x.z+n*half3x.x;
+        if (dot(n,c.eye.xyz-a) <= 0) { o.clip = float4(0,0,-1,1); return o; }
+        o.paint = float4(float3((face < 2 ? .8f : .45f)*(.7f+.3f*n.z)),1);
+    } else if (o.kind == 3) {
+        float3 d = b.end.xyz-a;
+        float3 axis = cross(d,a-c.eye.xyz);
+        float l2 = dot(axis,axis);
+        axis = l2 < 1e-8f ? normalize(c.right.xyz) : axis*rsqrt(l2);
+        a += (q.y*.5f+.5f)*d+axis*b.start.w*q.x;
+    } else if (o.kind == 2) {
+        float3 n = b.end.xyz;
+        float3 axis = normalize(cross(n,abs(n.z)>.95f ? float3(1,0,0) : float3(0,0,1)));
+        a += axis*q.x*b.rect.z*.5f+cross(axis,n)*q.y*b.rect.w*.5f;
+    } else if (o.kind == 5) {
+        // A 48-segment cone band, its lower lip one width ahead of the upper.
+        float turn = (b.end.y+q.x*.5f+.5f)*(2*M_PI_F/48);
+        float reach = b.end.x*(b.end.z+(q.y < 0 ? b.start.w : 0));
+        a += float3(sin(turn)*reach,cos(turn)*reach,q.y*b.start.w);
+        float turns = 6*(b.end.y+q.x*.5f+.5f)/48;
+        o.uv = float2(q.y*.5f+.5f,turns);
+    } else {
+        float2 size = float2(b.start.w,b.end.y);
+        if (o.kind == 4) size *= 1+.004f*distance(a,c.eye.xyz);
+        float s = sin(b.end.x), k = cos(b.end.x);
+        q *= size;
+        q = float2(q.x*k-q.y*s,q.x*s+q.y*k);
+        a += normalize(c.right.xyz)*q.x+normalize(c.up.xyz)*q.y;
+    }
+    float3 delta = a-c.eye.xyz;
+    float z = dot(delta,c.forward.xyz);
+    // Decals sit on the wall. Pull them toward the eye by a thousandth.
+    o.clip = float4(dot(delta,c.right.xyz),dot(delta,c.up.xyz),o.kind == 2 ? .5005f : .5f,z);
+    // The retail near plane.
+    o.nearPlane = z-4;
+    return o;
+}
+// Light, decals and specks. Nothing here cuts holes, so the GPU can drop what
+// is hidden before it is shaded.
+fragment float4 tfc_radiance(fortress::Varying o [[stage_in]], texture2d<float> art [[texture(0)]]) {
+    constexpr sampler smooth(address::clamp_to_edge,filter::linear);
+    if (o.kind == 7 || o.kind == 8) {
+        float alpha = o.kind == 7 ? saturate(dot(o.uv,o.uv)*.52f)*o.paint.w : o.paint.w;
+        return float4(o.paint.rgb*alpha,alpha);
+    }
+    if (o.kind == 4) {
+        float r = length((o.uv-o.rect.xy)/o.rect.zw*2-1);
+        float alpha = saturate((1-r)/max(fwidth(r),1e-4f)+.5f)*o.paint.w;
+        return float4(o.paint.rgb*alpha,alpha);
+    }
+    float2 uv = o.uv;
+    if (o.kind == 5) uv = o.rect.xy+float2(uv.x,fract(uv.y))*o.rect.zw;
+    uv = clamp(uv,o.rect.xy+.5f,o.rect.xy+o.rect.zw-.5f);
+    float4 c = art.sample(smooth,uv/float2(1024,512));
+    if (o.kind == 2) return c*o.paint.w;
+    return float4(c.rgb*o.paint.rgb*o.paint.w,0);
+}
+// Flames, blood and casings: solid, with holes.
+fragment float4 tfc_cutout(fortress::Varying o [[stage_in]], texture2d<float> art [[texture(0)]]) {
+    constexpr sampler smooth(address::clamp_to_edge,filter::linear);
+    if (o.kind == 11 && length_squared((o.uv-o.rect.xy)/o.rect.zw*2-1) > 1) discard_fragment();
+    float4 c = art.sample(smooth,clamp(o.uv,o.rect.xy+.5f,o.rect.xy+o.rect.zw-.5f)/float2(1024,512));
+    if (o.kind == 0) {
+        if (c.a < .5f) discard_fragment();
+        return float4(c.rgb/c.a*o.paint.rgb*o.paint.w,1);
+    }
+    return float4(c.rgb*o.paint.rgb,1);
+}
+"#
+
+const TFC_SPRITE: u8 = 0   // colour-keyed, opaque
+const TFC_GLOW: u8 = 1     // additive
+const TFC_MARK: u8 = 2     // decal lying on a surface
+const TFC_TRAIL: u8 = 3    // additive ribbon from start to end
+const TFC_DOT: u8 = 4      // one engine particle
+const TFC_RING: u8 = 5     // expanding shockwave band
+const TFC_FLASH: u8 = 6    // muzzle flash on the first-person weapon
+const TFC_SHOTSHELL: u8 = 9  // shotgunshell.mdl
+const TFC_SHARD: u8 = 13   // a flat piece of a wreck
+const TFC_BRASS: u8 = 10     // shell.mdl
+const TFC_PAIN: u8 = 12      // 640_pain, one of four sides
+
+@derive(Copy)
+struct TfcPuff {
+    kind: u8 = 0, first: bool = false
+    x: f32 = 0.0, y: f32 = 0.0, z: f32 = 0.0
+    vx: f32 = 0.0, vy: f32 = 0.0, vz: f32 = 0.0
+    fall: f32 = 0.0, w: f32 = 1.0, h: f32 = 1.0
+    turn: f32 = 0.0, spin: f32 = 0.0, alpha: f32 = 1.0, fade: bool = false
+    color: u32 = 0xffffff
+    // First frame's rectangle in the atlas. Later frames follow to the right.
+    u: f32 = 0.0, v: f32 = 0.0, tw: f32 = 1.0, th: f32 = 1.0
+    frames: u64 = 1, rate: f32 = 0.0
+    rider: u16 = 0
+    born: u64 = 0, life: u64 = 0
+}
+
+/// One line of the pickup list: atlas cell, amount, when, and how bright now.
+@derive(Copy) struct TfcPick { cell: u8 = 0, n: u16 = 0, at: u64 = 0, light: f32 = 0.0 }
+
+struct TfcFx {
+    seed: u32 = 0x9e3779b9
+    order: Vec<(f32,u64)> = [], puffs: Vec<TfcPuff> = [], marks: Vec<TfcPuff> = [], mark: u64 = 0
+    rounds: u32 = 0
+    // When health, armor, ammunition and grenades last changed.
+    changed: [u64;4] = [0,0,0,0]
+    // Atlas cells in the status column, in the order they came on, and when
+    // fire, plague, spikes, a dart or gas last hurt.
+    column: [u8;4] = [0,0,0,0], tiles: [u64;5] = [0,0,0,0,0]
+    // Ammunition picked up lately: kind, count and when. A list restarts once empty.
+    picks: [TfcPick;12] = [TfcPick {};12], pick: u64 = 0
+}
+
+const TFC_SECOND: u64 = 1000000000
+// Measured on the running original, frame by frame.
+const TFC_FLASH_TIME: u64 = 100000000
+const TFC_MARKS: u64 = 512
+
+fn TfcFx.roll(mut f: TfcFx, lo: f32, hi: f32) -> f32 {
+    f.seed ^= f.seed<<13
+    f.seed ^= f.seed>>17
+    f.seed ^= f.seed<<5
+    lo+(hi-lo)*((f.seed>>8).to_f32()/16777216.0)
+}
+fn TfcFx.pick(mut f: TfcFx, n: u64) -> u64 { std.num.min(n-1,f.roll(0.0,n.to_f32()).to_u64()) }
+
+fn tfc_seconds(s: f32) -> u64 { (s*1000000000.0).to_u64() }
+
+fn TfcFx.add(mut f: TfcFx, p: TfcPuff) { if f.puffs.len() < 2048 { f.puffs.push(p) } }
+
+fn tfc_fx_texture(device: mac.Obj, dir: str) -> Option<mac.Obj> needs { mac.Sys, Metal } {
+    let .Some(data) = uplink.atlas_bytes("$dir/../hud/tfc_fx.rgba",2097152) else { return .None }
+    let desc = mac.Sys.describe_texture(mac.Sys.c_texture(),70,1024,512,false)
+    let .Some(t) = mac.Sys.texture(device,desc) else { return .None }
+    mac.Sys.fill(t,mac.Region { x: 0,y: 0,z: 0,w: 1024,h: 512,d: 1 },0,data,4096)
+    .Some(t)
+}
+
+/// Where a ray meets the map: point and normal, or nothing.
+fn History.tfc_hit(h: History, x: f32, y: f32, z: f32, dx: f32, dy: f32, dz: f32) -> Option<wire.GameShot> {
+    let .Some(t) = h.cs_world else { return .None }
+    t.cs_surface(wire.GameShot { x, y, z, vx: dx, vy: dy, vz: dz })
+}
+
+/// Lay a decal on the surface, cropped where the wall ends.
+fn History.tfc_mark(mut h: History, hit: wire.GameShot, u: f32, v: f32, w: f32, th: f32, now: u64) {
+    let steep = std.f32.abs(hit.vz) > 0.95
+    // The same axes as the shader: across, then up the picture.
+    let (rx,ry,rz): (f32,f32,f32) = if steep { (0.0,hit.vz,-hit.vy) } else { (hit.vy,-hit.vx,0.0) }
+    let l = std.f32.sqrt(rx*rx+ry*ry+rz*rz)
+    if l < 0.001 { return }
+    let (rx,ry,rz) = (rx/l,ry/l,rz/l)
+    let (ux,uy,uz) = (ry*hit.vz-rz*hit.vy,rz*hit.vx-rx*hit.vz,rx*hit.vy-ry*hit.vx)
+    let reach: [f32;4] = [w*0.5,w*0.5,th*0.5,th*0.5]
+    if w > 16.0 {
+        for side in 0..4u64 {
+            let sign: f32 = if side%2 == 0 { -1.0 } else { 1.0 }
+            let (ax,ay,az) = if side < 2 { (rx*sign,ry*sign,rz*sign) } else { (ux*sign,uy*sign,uz*sign) }
+            let far = reach[side]
+            for _ in 0..4 {
+                let d = reach[side]
+                let on = h.tfc_hit(hit.x+ax*d+hit.vx,hit.y+ay*d+hit.vy,hit.z+az*d+hit.vz,-hit.vx*4.0,-hit.vy*4.0,-hit.vz*4.0)
+                if on is .Some(_) { break }
+                reach[side] = d-far*0.25
+            }
+        }
+    }
+    let across = reach[0]+reach[1]
+    let tall = reach[2]+reach[3]
+    if across < 1.0 || tall < 1.0 { return }
+    let (sx,sy) = ((reach[1]-reach[0])*0.5,(reach[3]-reach[2])*0.5)
+    let p = TfcPuff { kind: TFC_MARK, x: hit.x+rx*sx+ux*sy, y: hit.y+ry*sx+uy*sy, z: hit.z+rz*sx+uz*sy,
+        vx: hit.vx, vy: hit.vy, vz: hit.vz, u: u+w*0.5-reach[0], v: v+th*0.5-reach[3], tw: across, th: tall, born: now }
+    if h.tfc.marks.len() < TFC_MARKS { h.tfc.marks.push(p) }
+    else { h.tfc.marks[h.tfc.mark%TFC_MARKS] = p }
+    h.tfc.mark += 1
+}
+
+/// R_BulletImpactParticles followed by one of the five {shot decals.
+fn History.tfc_chip(mut h: History, hit: wire.GameShot, now: u64) {
+    let n = h.tfc.pick(5)
+    h.tfc_mark(hit,(n*16).to_f32(),272.0,16.0,16.0,now)
+    let eye = h.tfc_eye()
+    let (x,y,z) = (hit.x-eye.0,hit.y-eye.1,hit.z-eye.2)
+    let far = std.f32.min(1000.0,std.f32.sqrt(x*x+y*y+z*z))
+    let quantity = std.f32.max(1.0,(1000.0-far)/100.0)
+    let shade: u32 = if quantity >= 7.0 { 0x101010 } else if quantity >= 4.0 { 0x1f1f1f } else { 0x2f2f2f }
+    for _ in 0..(quantity*4.0).to_u64() {
+        let speed = h.tfc.roll(50.0,100.0)
+        let (a,b,c) = (h.tfc.roll(-1.0,1.0)*speed,h.tfc.roll(-1.0,1.0)*speed,h.tfc.roll(-1.0,1.0)*speed)
+        let life = tfc_seconds(h.tfc.roll(0.25,0.75))
+        h.tfc.add(TfcPuff { kind: TFC_DOT, x: hit.x, y: hit.y, z: hit.z, vx: a+hit.vx*24.0, vy: b+hit.vy*24.0, vz: c+hit.vz*24.0,
+            fall: 400.0, w: 0.25, h: 0.25, color: shade, born: now, life })
+    }
+    for _ in 0..2 {
+        let (a,b,c) = (h.tfc.roll(-200.0,200.0),h.tfc.roll(-200.0,200.0),h.tfc.roll(-200.0,200.0))
+        let life = tfc_seconds(h.tfc.roll(0.1,0.5))
+        h.tfc.add(TfcPuff { kind: TFC_TRAIL, first: true, x: hit.x, y: hit.y, z: hit.z, vx: a, vy: b, vz: c,
+            w: 0.25, h: 0.05, color: 0xffb040, u: 400.0, v: 212.0, tw: 8.0, th: 8.0, born: now, life })
+    }
+}
+
+fn History.tfc_eye(h: History) -> (f32,f32,f32) {
+    for p in h.players {
+        if p.id == h.local { return (p.x,p.y,wire.Body { x: p.x, y: p.y, z: p.z, duck: p.flags&2 != 0 }.eye(3)) }
+    }
+    (0.0,0.0,0.0)
+}
+
+/// explode01 at 15 frames a second. The retail offset lifts the fireball off
+/// the surface by six tenths of the damage beyond 24.
+fn History.tfc_explode(mut h: History, a: wire.GameShot, damage: f32, scale: f32, reach: f32, now: u64) {
+    let speed = std.f32.sqrt(a.vx*a.vx+a.vy*a.vy+a.vz*a.vz)
+    let hit: Option<wire.GameShot> = .None
+    if speed > 1.0 { hit = h.tfc_hit(a.x,a.y,a.z,a.vx*reach,a.vy*reach,a.vz*reach) }
+    if hit is .None { hit = h.tfc_hit(a.x,a.y,a.z+8.0,0.0,0.0,-40.0) }
+    let at = (a.x,a.y,a.z)
+    if hit is .Some(s) {
+        let off = (if damage < 24.0 { damage } else { damage-24.0 })*0.6
+        at = (s.x+s.vx*off,s.y+s.vy*off,s.z+s.vz*off)
+        let which = h.tfc.pick(2).to_f32()*96.0
+        h.tfc_mark(s,400.0+which,272.0,96.0,96.0,now)
+    }
+    h.tfc.add(TfcPuff { kind: TFC_SPRITE, x: at.0, y: at.1, z: at.2+10.0, vz: 8.0, w: 32.0*scale, h: 32.0*scale,
+        u: 0.0, v: 0.0, tw: 64.0, th: 64.0, frames: 15, rate: 15.0, born: now, life: TFC_SECOND })
+    // R_FlickerParticles
+    for _ in 0..15 {
+        let (x,y,z) = (h.tfc.roll(-32.0,32.0),h.tfc.roll(-32.0,32.0),h.tfc.roll(-32.0,32.0))
+        let vz = h.tfc.roll(80.0,143.0)
+        h.tfc.add(TfcPuff { kind: TFC_DOT, x: at.0+x, y: at.1+y, z: at.2+z, vz, fall: 200.0, w: 0.25, h: 0.25,
+            color: 0xffe89c, born: now, life: 2*TFC_SECOND })
+    }
+}
+
+/// R_BloodSprite: one spray and fourteen falling drops, tinted palette 247.
+fn History.tfc_blood(mut h: History, x: f32, y: f32, z: f32, damage: f32, now: u64) {
+    let amount = std.f32.clamp(std.f32.floor(damage*0.2),3.0,16.0)
+    let red: u32 = 0x670000
+    let spray = h.tfc.roll(amount/35.0,amount/25.0)*32.0
+    let turn = h.tfc.roll(0.0,6.2831855)
+    h.tfc.add(TfcPuff { kind: TFC_SPRITE, x, y, z, w: spray, h: spray, turn, color: red, u: 0.0, v: 64.0, tw: 64.0, th: 64.0,
+        frames: 10, rate: 40.0, born: now, life: TFC_SECOND/4 })
+    for _ in 0..14 {
+        let size = h.tfc.roll(amount/25.0,amount/15.0)*8.0
+        let (vx,vy,vz) = (h.tfc.roll(-96.0,95.0),h.tfc.roll(-96.0,95.0),h.tfc.roll(-32.0,95.0))
+        let frame = 1+h.tfc.pick(8)
+        let life = tfc_seconds(h.tfc.roll(1.0,3.0))
+        h.tfc.add(TfcPuff { kind: TFC_SPRITE, x, y, z, vx, vy, vz, fall: 400.0, w: size, h: size, spin: -4.46, color: red,
+            u: 640.0+frame.to_f32()*16.0, v: 64.0, tw: 16.0, th: 16.0, born: now, life })
+    }
+}
+
+/// The four counters glow for five seconds after they change.
+/// CHudStatusIcons: four places, and each icon keeps the one it took.
+fn TfcFx.light(mut f: TfcFx, cell: u8, on: bool) {
+    let free: u64 = 4
+    for i in 0..4u64 {
+        if f.column[i] == cell { if !on { f.column[i] = 0 }; return }
+        if free == 4 && f.column[i] == 0 { free = i }
+    }
+    if on && free < 4 { f.column[free] = cell }
+}
+
+fn History.tfc_status(mut h: History, old: wire.GamePlayer, p: wire.GamePlayer, now: u64) needs { Metal } {
+    // A corpse reuses these bits for its killer.
+    let own = if p.health == 0 { 0u64 } else { p.owned }
+    let fuse = (own>>40)&511 != 0
+    for second in [false,true] {
+        let w = wire.tfc_grenade(p.role,second)
+        if w != 0 { h.tfc.light(if w == 19 { 34 } else if w == 24 { 16 } else { 16+w },fuse && ((own>>49)&1 == 1) == second) }
+    }
+    h.tfc.light(40,(own>>29)&7 != 0)
+    h.tfc.light(43,own&(1u64<<59) != 0)
+    h.tfc.light(60,own&1 != 0)
+    h.tfc.light(59,own&(1u64<<60) != 0)
+    if p.health == 0 { h.tfc.tiles = [0,0,0,0,0]; return }
+    if old.health != 0 && (p.health < old.health || p.armor < old.armor) {
+        if p.flags&128 != 0 { h.tfc.tiles[0] = now }
+        if p.flags&32768 != 0 { h.tfc.tiles[1] = now }
+        if (own>>29)&7 > (old.owned>>29)&7 { h.tfc.tiles[2] = now }
+        if own&(1u64<<59) != 0 && old.owned&(1u64<<59) == 0 { h.tfc.tiles[3] = now }
+        if own&1 != 0 { h.tfc.tiles[4] = now }
+    }
+    if own&1 != 0 { h.tfc_dream(wire.tfc_vision(old.seq,p.seq),p,now) }
+}
+
+/// Timer_Hallucination, the part that is seen: a blast that is not there,
+/// flames around the body, and a volley into the walls.
+fn History.tfc_dream(mut h: History, what: u32, p: wire.GamePlayer, now: u64) needs { Metal } {
+    let (fx,fy) = (Metal.cos(p.yaw*DEG),Metal.sin(p.yaw*DEG))
+    if what == 2 {
+        let (ahead,side) = (h.tfc.roll(100.0,300.0),h.tfc.roll(-100.0,100.0))
+        h.tfc.add(TfcPuff { kind: TFC_SPRITE, x: p.x+fx*ahead+fy*side, y: p.y+fy*ahead-fx*side, z: p.z+36.0, w: 64.0, h: 64.0,
+            u: 0.0, v: 0.0, tw: 64.0, th: 64.0, frames: 15, rate: 12.0, born: now, life: tfc_seconds(1.25) })
+    } else if what == 4 {
+        for _ in 0..5 {
+            let (x,y,z) = (h.tfc.roll(-10.0,10.0),h.tfc.roll(-10.0,10.0),h.tfc.roll(16.0,72.0))
+            h.tfc.add(TfcPuff { kind: TFC_SPRITE, x: p.x+x, y: p.y+y, z: p.z+z, w: 8.0, h: 24.0,
+                u: 768.0, v: 128.0, tw: 16.0, th: 48.0, frames: 12, rate: 10.0, born: now, life: tfc_seconds(0.35+h.tfc.roll(0.0,0.25)) })
+        }
+    } else if what == 6 {
+        let eye = h.tfc_eye()
+        for _ in 0..6 {
+            let (x,y,z) = (h.tfc.roll(-2048.0,2048.0),h.tfc.roll(-2048.0,2048.0),h.tfc.roll(-512.0,512.0))
+            if h.tfc_hit(eye.0,eye.1,eye.2,x,y,z) is .Some(hit) { h.tfc_chip(hit,now) }
+        }
+    }
+}
+
+fn History.tfc_counters(mut h: History, old: wire.GamePlayer, p: wire.GamePlayer, now: u64) needs { Metal } {
+    h.tfc_status(old,p,now)
+    if old.health != p.health { h.tfc.changed[0] = now }
+    if old.armor != p.armor { h.tfc.changed[1] = now }
+    if p.health != 0 && old.health != 0 && (p.health < old.health || p.armor < old.armor) {
+        // DrawPain: each struck side starts bright, fades at two a second and
+        // vanishes below four tenths.
+        let color: u32 = if p.health > 25 { 0xffa000 } else { 0xfa0000 }
+        let sides = if p.flags&18176 == 0 { 16384u16 } else { p.flags }
+        let spots: [(u16,f32,f32,f32,f32,f32);4] = [(16384,0.0,120.0,64.0,24.0,0.0),(256,120.0,0.0,24.0,64.0,256.0),(512,0.0,-120.0,64.0,24.0,128.0),(1024,-120.0,0.0,24.0,64.0,304.0)]
+        for s in spots {
+            if sides&s.0 == 0 { continue }
+            h.tfc.add(TfcPuff { kind: TFC_PAIN, x: s.3, y: s.4, vx: s.1, vy: s.2, color, fade: true,
+                u: s.5, v: 368.0, tw: s.3*2.0, th: s.4*2.0, born: now, life: TFC_SECOND/2 })
+        }
+    }
+    if old.ammo != p.ammo || old.weapon != p.weapon || (old.owned^p.owned)&(255u64<<19) != 0 { h.tfc.changed[2] = now }
+    if (old.owned^p.owned)&(255u64<<32) != 0 { h.tfc.changed[3] = now }
+}
+
+/// Retail strength: 100 of 255 at rest, another 128 fresh after a change.
+/// What the HUD needs from the past: how bright each number is, the status
+/// column and the pulsing damage tiles, newest first.
+@derive(Copy)
+pub struct TfcLamp { glow: [f32;4] = [1.0,1.0,1.0,1.0], column: [u8;4] = [0,0,0,0], tiles: [u8;5] = [0,0,0,0,0], pulse: f32 = 0.0, picks: [TfcPick;12] = [TfcPick {};12] }
+
+pub fn tfc_glow(fx: Effects) -> TfcLamp {
+    let now = std.perf.now_ns()
+    let out: [f32;4] = [0.0,0.0,0.0,0.0]
+    let pulse = std.f32.abs(std.f64.sin((now%3141592653589).to_f64()*0.000000002).to_f32())
+    let tiles: [u8;5] = [0,0,0,0,0]
+    let bound = now+1
+    for i in 0..5u64 {
+        let (best,which): (u64,u8) = (0,0)
+        for j in 0..5u64 {
+            let at = fx.history.tfc.tiles[j]
+            // Two seconds, then out at the next dark point of the pulse.
+            let lit = at != 0 && (now-at < 2*TFC_SECOND || (now-at < 3*TFC_SECOND && pulse > 0.157))
+            if lit && at < bound && at > best { best = at; which = match j { 0 => 14, 1 => 15, 2 => 40, 3 => 43, _ => 60 } }
+        }
+        tiles[i] = which; bound = best
+    }
+    for i in 0..4u64 {
+        let at = fx.history.tfc.changed[i]
+        let fresh = if at == 0 || now-at >= 5000000000 { 0.0f32 } else { 1.0-(now-at).to_f32()/5000000000.0 }
+        out[i] = (100.0+fresh*128.0)/255.0
+    }
+    // HistoryResource: five seconds, full until the last three.
+    let picks = fx.history.tfc.picks
+    for i in 0..12u64 {
+        let old = if picks[i].at == 0 { 5*TFC_SECOND } else { std.num.min(5*TFC_SECOND,now-picks[i].at) }
+        picks[i].light = std.f32.min(1.0,(5*TFC_SECOND-old).to_f32()*0.00000008/255.0)
+    }
+    TfcLamp { glow: out, column: fx.history.tfc.column, tiles, pulse, picks }
+}
+
+/// Confirmed damage draws the blood, so a prediction can never invent a hit.
+/// Hidden spies stay hidden. Respawns and resupply never count.
+fn History.tfc_impact(mut h: History, old: wire.GamePlayer, p: wire.GamePlayer, now: u64) {
+    if p.health != 0 && p.flags&128 != 0 && (h.tick/24 != (h.tick+4)/24 || old.flags&128 == 0) {
+        for _ in 0..5 {
+            let (x,y,z) = (h.tfc.roll(-10.0,10.0),h.tfc.roll(-10.0,10.0),h.tfc.roll(16.0,72.0))
+            h.tfc.add(TfcPuff { kind: TFC_SPRITE, x, y, z, rider: p.id, w: 8.0, h: 24.0,
+                u: 768.0, v: 128.0, tw: 16.0, th: 48.0, frames: 12, rate: 10.0, born: now, life: 1200000000 })
+        }
+    }
+    if p.flags&8 != 0 && old.flags&8 == 0 && p.id != h.local {
+        h.tfc.add(TfcPuff { kind: TFC_SPRITE, z: 86.0, rider: p.id, w: 8.0, h: 8.0, u: 272.0, v: 208.0, tw: 16.0, th: 16.0,
+            frames: 2, rate: 4.0, born: now, life: 4*TFC_SECOND })
+    }
+    if p.id == h.local || p.flags&32 != 0 || old.health == 0 || p.health >= old.health { return }
+    let z = p.z+if p.flags&2 != 0 { 22.0 } else { 48.0 }
+    let eye = h.tfc_eye()
+    let (dx,dy) = (eye.0-p.x,eye.1-p.y)
+    let l = std.f32.max(1.0,std.f32.sqrt(dx*dx+dy*dy))
+    let loss = (old.health-p.health).to_f32()
+    h.tfc_blood(p.x+dx/l*17.0,p.y+dy/l*17.0,z,loss,now)
+    // TraceBleed: wounds spatter whatever stands within 172 units behind.
+    let (count,noise): (u64,f32) = if loss < 10.0 { (1,0.1) } else if loss < 25.0 { (2,0.2) } else { (4,0.3) }
+    for _ in 0..count {
+        let (a,b,c) = (h.tfc.roll(-noise,noise),h.tfc.roll(-noise,noise),h.tfc.roll(-noise,noise))
+        if h.tfc_hit(p.x,p.y,z,(-dx/l+a)*172.0,(-dy/l+b)*172.0,(c-0.2)*172.0) is .Some(hit) {
+            let n = h.tfc.pick(6)
+            let u: [f32;6] = [80.0,128.0,176.0,224.0,272.0,336.0]
+            let size: f32 = if n == 4 { 64.0 } else { 48.0 }
+            h.tfc_mark(hit,u[n],272.0,size,size,now)
+        }
+    }
+}
+
+/// What the retail event for each weapon draws. Shots that hit a person leave
+/// no hole behind them.
+fn History.tfc_fire(mut h: History, p: wire.GamePlayer, now: u64) needs { Metal } {
+    let w = p.weapon
+    if w <= 1 || w == 15 || w >= 17 || w == 0 { return }
+    let (cx,sy) = (Metal.cos(p.yaw*DEG),Metal.sin(p.yaw*DEG))
+    let (cp,sp) = (Metal.cos(p.pitch*DEG),Metal.sin(p.pitch*DEG))
+    let z = wire.Body { x: p.x, y: p.y, z: p.z, duck: p.flags&2 != 0 }.eye(3)
+    let (fx,fy,fz) = (cx*cp,sy*cp,sp)
+    let (rx,ry) = (sy,-cx)
+    let (ux,uy,uz) = (-cx*sp,-sy*sp,cp)
+    let mine = p.id == h.local
+    // Attachment 0 on the first firing frame of each view model, and the size
+    // and picture its muzzle event names.
+    let (mx,my,depth,scale,row): (f32,f32,f32,f32,u64) = match w {
+        2 => (0.249,-0.097,29.0,0.3,1), 3 => (0.249,-0.097,29.0,0.3,1),
+        4 => (0.136,-0.234,32.0,0.2,0), 5 => (0.136,-0.234,32.0,0.2,0),
+        9 => (0.203,-0.295,51.8,0.5,1), 10 => (0.049,-0.075,43.6,0.2,0), 11 => (0.07,-0.101,41.7,0.4,0),
+        14 => (0.151,-0.215,23.0,0.1,1), 16 => (0.151,-0.215,23.0,0.1,1),
+        _ => (0.0,0.0,1.0,0.0,0),
+    }
+    if scale > 0.0 {
+        let frame = h.tfc.pick(2).to_f32()*64.0
+        let turn = if row == 0 { h.tfc.roll(0.0,0.35) } else { h.tfc.roll(0.0,6.2831855) }
+        let u: f32 = if row == 0 { 864.0 } else { 0.0 }
+        let v: f32 = if row == 0 { 64.0 } else { 208.0 }
+        if mine {
+            h.tfc.add(TfcPuff { kind: TFC_FLASH, x: 0.0, y: 0.0, z: 0.0, vx: mx, vy: my, turn, w: 32.0*scale/depth,
+                u: u+frame, v, tw: 64.0, th: 64.0, born: now, life: TFC_FLASH_TIME })
+        } else {
+            h.tfc.add(TfcPuff { kind: TFC_GLOW, x: p.x+fx*28.0+rx*4.0, y: p.y+fy*28.0+ry*4.0, z: z+fz*28.0-8.0, turn,
+                w: 32.0*scale, h: 32.0*scale, u: u+frame, v, tw: 64.0, th: 64.0, born: now, life: TFC_FLASH_TIME })
+        }
+    }
+    if w == 12 {
+        // fthrow flies at 600 for a second and dies on the first thing it meets.
+        let (x,y,lift) = (p.x+fx*16.0+rx*8.0-ux*8.0,p.y+fy*16.0+ry*8.0-uy*8.0,z+fz*16.0-uz*8.0)
+        let life = TFC_SECOND
+        if h.cs_world is .Some(t) { life = tfc_seconds(t.ray(x,y,lift,fx*600.0,fy*600.0,fz*600.0)) }
+        h.tfc.add(TfcPuff { kind: TFC_SPRITE, x, y, z: lift, vx: fx*600.0, vy: fy*600.0, vz: fz*600.0, w: 24.0, h: 40.0,
+            u: 0.0, v: 128.0, tw: 48.0, th: 80.0, frames: 16, rate: 16.0, born: now, life })
+        return
+    }
+    if w == 2 || w == 3 || w == 9 {
+        let (ahead,below,out): (f32,f32,f32) = if w == 9 { (15.0,20.0,6.0) } else { (20.0,7.0,4.0) }
+        let (sx,sy2,sz) = (p.x+fx*ahead-ux*below+rx*out,p.y+fy*ahead-uy*below+ry*out,z+fz*ahead-uz*below)
+        let (lift,push) = (h.tfc.roll(100.0,150.0),h.tfc.roll(50.0,70.0))
+        let v = (fx*25.0+ux*lift+rx*push+p.vx,fy*25.0+uy*lift+ry*push+p.vy,fz*25.0+uz*lift+p.vz)
+        let floor = sz-64.0
+        if h.cs_world is .Some(t) { floor = sz-t.ray(sx+v.0*0.4,sy2+v.1*0.4,sz,0.0,0.0,-512.0)*512.0 }
+        let brass = w == 9
+        h.tfc.add(TfcPuff { kind: if brass { TFC_BRASS } else { TFC_SHOTSHELL }, x: sx, y: sy2, z: sz, vx: v.0, vy: v.1, vz: v.2,
+            fall: 800.0, h: floor+0.8, turn: p.yaw*DEG, spin: h.tfc.roll(-4.4,4.4), w: h.tfc.roll(-4.4,4.4),
+            u: if brass { 760.0 } else { 700.0 }, v: 272.0, born: now, life: 2500000000 })
+    }
+    let (count,cone,range): (u64,f32,f32) = match w {
+        2 => (6,0.04,2048.0), 3 => (14,0.04,2048.0), 9 => (5,0.1,8192.0), 10 => (1,0.0,8192.0), 11 => (1,0.0,8192.0),
+        _ => (0,0.0,0.0),
+    }
+    for _ in 0..count {
+        let (a,b): (f32,f32) = (h.tfc.roll(-0.5,0.5)+h.tfc.roll(-0.5,0.5),h.tfc.roll(-0.5,0.5)+h.tfc.roll(-0.5,0.5))
+        let (dx,dy,dz) = (fx+(rx*a+ux*b)*cone,fy+(ry*a+uy*b)*cone,fz+uz*b*cone)
+        let end: f32 = 1.0
+        if h.cs_world is .Some(t) { end = t.ray(p.x,p.y,z,dx*range,dy*range,dz*range) }
+        let blocked = false
+        for q in h.players {
+            if q.id == p.id || q.health == 0 { continue }
+            let (x,y,lift) = (q.x-p.x,q.y-p.y,q.z+36.0-z)
+            let along = x*dx+y*dy+lift*dz
+            if along <= 0.0 || along > end*range { continue }
+            let (ex,ey,ez) = (x-dx*along,y-dy*along,lift-dz*along)
+            if ex*ex+ey*ey < 256.0 && std.f32.abs(ez) < 36.0 { blocked = true; break }
+        }
+        h.tfc.rounds += 1
+        if w == 9 && h.tfc.rounds%8 == 0 {
+            // Every eighth cannon round is a tracer.
+            let (x,y,lift) = (p.x+fx*16.0+rx*2.0-ux*4.0,p.y+fy*16.0+ry*2.0-uy*4.0,z+fz*16.0-uz*4.0)
+            h.tfc.add(TfcPuff { kind: TFC_TRAIL, first: true, x, y, z: lift, vx: dx*6000.0, vy: dy*6000.0, vz: dz*6000.0,
+                w: 1.5, h: 0.02, alpha: 0.7, color: 0xffffb0, u: 400.0, v: 212.0, tw: 8.0, th: 8.0, born: now,
+                life: tfc_seconds(std.f32.max(0.02,end*range/6000.0)) })
+            continue
+        }
+        if blocked || end >= 1.0 { continue }
+        if h.tfc_hit(p.x,p.y,z,dx*range,dy*range,dz*range) is .Some(hit) { h.tfc_chip(hit,now) }
+    }
+}
+
+/// One projectile between two snapshots: the smoke ribbon it leaves.
+fn History.tfc_trail(mut h: History, a: wire.GameShot, b: wire.GameShot, now: u64) {
+    let (life,color,alpha): (f32,u32,f32) = match a.weapon {
+        6 => (1.0,0xe0e0ff,0.502), 7 => (1.5,0xe0e0ff,0.314), 8 => (1.0,0xe0e0ff,0.314),
+        13 => (3.0,0xe02020,0.784), _ => (0.0,0,0.0),
+    }
+    if life > 0.0 {
+        h.tfc.add(TfcPuff { kind: TFC_TRAIL, x: a.x, y: a.y, z: a.z, vx: b.x, vy: b.y, vz: b.z, w: 5.0, alpha, fade: true, color,
+            u: 320.0, v: 208.0, tw: 32.0, th: 64.0, born: now, life: tfc_seconds(life) })
+    } else if a.weapon == 16 {
+        h.tfc.add(TfcPuff { kind: TFC_TRAIL, x: a.x, y: a.y, z: a.z, vx: b.x, vy: b.y, vz: b.z, w: 1.0, alpha: 1.0, fade: true,
+            color: 0x4060ff, u: 400.0, v: 212.0, tw: 8.0, th: 8.0, born: now, life: 64000000 })
+    }
+}
+
+/// A projectile left the world. Settled hazards simply expire.
+fn History.tfc_burst(mut h: History, a: wire.GameShot, now: u64) {
+    let w = a.weapon
+    let still = a.vx == 0.0 && a.vy == 0.0 && a.vz == 0.0
+    if w == 4 || w == 5 || w == 14 || w == 16 {
+        for q in h.players {
+            let (x,y) = (q.x-a.x-a.vx*0.016,q.y-a.y-a.vy*0.016)
+            if q.id != a.id && x*x+y*y < 1024.0 && std.f32.abs(q.z+36.0-a.z) < 48.0 { return }
+        }
+        if h.tfc_hit(a.x-a.vx*0.016,a.y-a.vy*0.016,a.z-a.vz*0.016,a.vx*0.064,a.vy*0.064,a.vz*0.064) is .Some(hit) { h.tfc_chip(hit,now) }
+    } else if w == 6 || w == 7 || w == 8 { h.tfc_explode(a,120.0,4.2,0.048,now) }
+    else if w == 13 { h.tfc_explode(a,20.0,3.0,0.048,now) }
+    else if w == 19 || w == 21 || w == 26 { h.tfc_explode(a,180.0,7.8,0.048,now) }
+    else if w == 22 { if !still { h.tfc_explode(a,20.0,3.0,0.048,now) } }
+    else if w == 27 { h.tfc_explode(a,512.0,25.0,0.048,now) }
+    else if w == 34 {
+        h.tfc_explode(a,24.0,3.0,0.048,now)
+        // TE_EXPLODEMODEL: fifteen boards and cases thrown at 400, for two and a half seconds.
+        for _ in 0..15 {
+            let (dx,dy,vz) = (h.tfc.roll(-250.0,250.0),h.tfc.roll(-250.0,250.0),h.tfc.roll(50.0,350.0))
+            let floor = a.z-24.0
+            if h.cs_world is .Some(t) { floor = a.z-t.ray(a.x+dx*0.4,a.y+dy*0.4,a.z,0.0,0.0,-512.0)*512.0 }
+            let part = h.tfc.pick(4)
+            let (u,tw,th): (f32,f32,f32) = match part { 0 => (450.0,64.0,48.0), 1 => (516.0,48.0,24.0), 2 => (566.0,32.0,32.0), _ => (600.0,32.0,24.0) }
+            h.tfc.add(TfcPuff { kind: TFC_SHARD, x: a.x, y: a.y, z: a.z, vx: dx, vy: dy, vz, fall: 800.0, h: floor+0.5, turn: h.tfc.roll(0.0,6.2831855),
+                spin: h.tfc.roll(-9.0,9.0), w: h.tfc.roll(-9.0,9.0), alpha: h.tfc.roll(2.0,5.0), u, v: 372.0, tw, th, born: now, life: 5*TFC_SECOND/2 })
+        }
+    }
+    else if w == 20 || w == 23 {
+        for i in 0..48u64 {
+            h.tfc.add(TfcPuff { kind: TFC_RING, x: a.x, y: a.y, z: a.z+16.0, w: 35.0, alpha: 0.6, h: i.to_f32(), vz: 600.0,
+                color: if w == 20 { 0xffffff } else { 0xffff00 }, u: 800.0, v: 64.0, tw: 64.0, th: 64.0, born: now, life: TFC_SECOND/5 })
+        }
+    }
+}
+
+/// A list of what these hands just took, one line a kind.
+fn History.tfc_took(mut h: History, a: wire.GameShot, now: u64) {
+    if a.id != h.local { return }
+    for b in h.shots { if b.weapon == 35 && b.id == a.id && b.vz == a.vz { return } }
+    let empty = true
+    for p in h.tfc.picks { if p.at != 0 && now-p.at < 5*TFC_SECOND { empty = false } }
+    if empty { h.tfc.pick = 0 }
+    for (kind,n) in [(18u8,a.x),(20,a.y),(22,a.z),(28,a.vx)] {
+        if n < 0.5 { continue }
+        h.tfc.picks[h.tfc.pick] = TfcPick { cell: kind, n: (n+0.5).to_u16(), at: now }
+        h.tfc.pick = (h.tfc.pick+1)%12
+    }
+}
+
+/// Rings run down an entrance and up an exit ten times a second, and coloured
+/// specks rise from an entrance that is ready.
+fn History.tfc_portal(mut h: History, a: wire.GameShot, step: f32, now: u64) {
+    let state = wire.tfc_low(a.vz,8)
+    if state < 2 { return }
+    let z = a.z-24.0+if a.weapon == 32 { 98.0-step } else { 14.0+step }
+    for i in 0..48u64 {
+        h.tfc.add(TfcPuff { kind: TFC_RING, x: a.x, y: a.y, z, w: 5.0, h: i.to_f32(), vz: 125.0, color: if a.id == h.local { 0x0000ff } else { 0xff0000 },
+            u: 800.0, v: 64.0, tw: 64.0, th: 64.0, born: now, life: TFC_SECOND/5 })
+    }
+    if a.weapon != 32 || state != 2 { return }
+    for _ in 0..10+h.tfc.pick(6) {
+        let (x,y,vz) = (h.tfc.roll(-15.0,15.0),h.tfc.roll(-15.0,15.0),h.tfc.roll(25.0,125.0))
+        let color = (h.tfc.pick(256)<<16 | h.tfc.pick(256)<<8 | h.tfc.pick(256)).to_u32()
+        h.tfc.add(TfcPuff { kind: TFC_DOT, x: a.x+x, y: a.y+y, z: a.z-12.0, vz, w: 1.5, h: 1.5, fade: true, color, born: now, life: 3*TFC_SECOND/4 })
+    }
+}
+
+/// Fields that stay: burning ground and the drifting hallucination gas.
+fn History.tfc_hazards(mut h: History, frame: wire.GameFrame, now: u64) {
+    let turn = h.tick/64 != frame.tick/64
+    let beat = h.tick/13 != frame.tick/13
+    for a in frame.shots {
+        if a.weapon == 35 { h.tfc_took(a,now); continue }
+        if beat && (a.weapon == 32 || a.weapon == 33) { h.tfc_portal(a,(frame.tick/13%7).to_f32()*14.0,now) }
+        if a.vx != 0.0 || a.vy != 0.0 || a.vz != 0.0 { continue }
+        if a.weapon == 22 && turn {
+            for _ in 0..12 {
+                let (x,y) = (h.tfc.roll(-100.0,100.0),h.tfc.roll(-100.0,100.0))
+                let size = h.tfc.roll(0.75,1.25)
+                let frame = h.tfc.pick(12)
+                h.tfc.add(TfcPuff { kind: TFC_SPRITE, first: true, x: a.x+x, y: a.y+y, z: a.z+24.0*size, w: 8.0*size, h: 24.0*size,
+                    turn: 0.0, u: 768.0, v: 128.0, tw: 16.0, th: 48.0, frames: 12, rate: 10.0,
+                    born: now-frame*100000000, life: tfc_seconds(0.8+h.tfc.roll(-0.25,0.5))+frame*100000000 })
+            }
+        }
+        if a.weapon == 25 && turn {
+            for _ in 0..128 {
+                let angle = h.tfc.roll(0.0,6.2831855).to_f64()
+                let speed = h.tfc.roll(16.0,120.0)
+                let vz = h.tfc.roll(-16.0,32.0)
+                let life = tfc_seconds(h.tfc.roll(1.0,2.0))
+                h.tfc.add(TfcPuff { kind: TFC_DOT, x: a.x, y: a.y, z: a.z+16.0, vx: std.f64.cos(angle).to_f32()*speed,
+                    vy: std.f64.sin(angle).to_f32()*speed, vz, w: 0.35, h: 0.35, color: 0xcbb70f, born: now, life })
+            }
+        }
+    }
+}
+
+/// Buildings stand on the floor by their own origins, which the converter
+/// moved to the middle of each mesh. A sentry turns on a base of its own.
+/// The eighth of a turn an item faces, kept in the last bits of its x.
+pub fn tfc_faces(x: f32) -> f32 { (((x-std.f32.floor(x))*1024.0+0.5).to_u32()%8).to_f32()*45.0 }
+
+/// Half the height of a kit, a vest and a backpack.
+pub fn tfc_lift(kind: u8) -> f32 { match kind { 64 | 70 => 3.5, 65 | 71 => 19.1, 69 => 14.1, _ => 0.0 } }
+
+/// Your own wear blue, everyone else's red.
+pub fn tfc_stand(mut out: Vec<Pose>, a: wire.GameShot, mine: bool) -> bool {
+    let mid: (f32,f32,f32) = match a.weapon {
+        17 => (3.9,-1.9,35.9), 29 => (4.0,0.3,38.8), 30 => (-1.4,-0.1,43.1), 28 => (0.0,0.1,25.2),
+        31 => (-4.7,0.1,10.8), 32 | 33 => (1.9,0.0,5.7), 34 | 35 | 36 => return true, 50 | 51 | 52 | 53 | 54 => (0.0,0.0,24.0), _ => return false
+    }
+    let yaw = tfc_heading(a)
+    let turn = yaw.to_f64()*0.017453292519943295
+    let (c,s) = (std.f64.cos(turn).to_f32(),std.f64.sin(turn).to_f32())
+    let role = if !mine { a.weapon } else { match a.weapon { 17 => 40u8, 29 => 41, 30 => 42, 32 => 43, 33 => 44, w => w } }
+    // What a gassed player imagines looks like the real thing.
+    match role { 50 => { role = 19 }, 51 => { role = 21 }, 52 => { role = 22 }, 53 => { role = 26 }, 54 => { role = 4 }, _ => {} }
+    out.push(Pose { x: a.x+mid.0*c-mid.1*s, y: a.y+mid.0*s+mid.1*c, z: a.z-24.0+mid.2, yaw, pitch: 0.0, kind: 2, color: 0xff9c24, role })
+    if a.weapon == 17 || a.weapon == 29 || a.weapon == 30 {
+        // The tripod stands as it was built while the gun turns on it.
+        let base = wire.tfc_base(a.vx)
+        let way = base.to_f64()*0.017453292519943295
+        let (c,s) = (std.f64.cos(way).to_f32(),std.f64.sin(way).to_f32())
+        out.push(Pose { x: a.x-4.7*c-0.1*s, y: a.y-4.7*s+0.1*c, z: a.z-13.2, yaw: base, pitch: 0.0, kind: 2, color: 0xff9c24, role: 31 })
+    }
+    true
+}
+
+/// Projectiles point where they fly. A sentry's aim rides in its velocity.
+pub fn tfc_heading(a: wire.GameShot) -> f32 {
+    if a.weapon == 17 || (a.weapon >= 28 && a.weapon < 50) { return wire.tfc_aim(a.vx) }
+    if a.vx == 0.0 && a.vy == 0.0 { return 0.0 }
+    (std.f64.atan2(a.vy.to_f64(),a.vx.to_f64())*57.29577951308232).to_f32()
+}
+
+/// A sentry's shot count rose: flash at the barrels and a tracer to the wall.
+fn History.tfc_guns(mut h: History, frame: wire.GameFrame, now: u64) needs { Metal } {
+    for a in frame.shots {
+        if a.weapon != 17 && a.weapon != 29 && a.weapon != 30 { continue }
+        let fired = false
+        for b in h.shots { if b.id == a.id && b.weapon == a.weapon { fired = wire.tfc_low(b.vy,256) != wire.tfc_low(a.vy,256); break } }
+        if !fired { continue }
+        let (yaw,pitch) = (wire.tfc_aim(a.vx),a.vz*65536.0)
+        let (fx,fy,fz) = (Metal.cos(yaw*DEG)*Metal.cos(pitch*DEG),Metal.sin(yaw*DEG)*Metal.cos(pitch*DEG),Metal.sin(pitch*DEG))
+        let side: f32 = if h.tfc.rounds%2 == 0 { 6.0 } else { -6.0 }
+        h.tfc.rounds += 1
+        let (x,y,z) = (a.x+fx*22.0+fy*side,a.y+fy*22.0-fx*side,a.z+12.0+fz*22.0)
+        h.tfc.add(TfcPuff { kind: TFC_GLOW, x, y, z, turn: h.tfc.roll(0.0,6.2831855), w: 10.0, h: 10.0,
+            u: h.tfc.pick(2).to_f32()*64.0, v: 208.0, tw: 64.0, th: 64.0, born: now, life: 32000000 })
+        let end: f32 = 1.0
+        if h.cs_world is .Some(t) { end = t.ray(x,y,z,fx*2048.0,fy*2048.0,fz*2048.0) }
+        for q in h.players {
+            if q.health == 0 { continue }
+            let (dx,dy,dz) = (q.x-x,q.y-y,q.z+36.0-z)
+            let along = dx*fx+dy*fy+dz*fz
+            if along > 0.0 && along < end*2048.0 && dx*dx+dy*dy+dz*dz-along*along < 1024.0 { end = along/2048.0 }
+        }
+        h.tfc.add(TfcPuff { kind: TFC_TRAIL, first: true, x, y, z, vx: fx*6000.0, vy: fy*6000.0, vz: fz*6000.0,
+            w: 1.5, h: 0.02, alpha: 0.7, color: 0xffffb0, u: 400.0, v: 212.0, tw: 8.0, th: 8.0, born: now,
+            life: tfc_seconds(std.f32.max(0.02,end*2048.0/6000.0)) })
+    }
+}
+
+/// A casing falls, hops once at half speed and lies where it stops.
+priv fn tfc_casing(mut b: std.bytes.Bytes, e: mac.Obj, p: TfcPuff, now: u64) needs { mac.Sys, Metal } {
+    let t = (now-p.born).to_f32()*0.000000001
+    // Seven of ten flashes on the original show no shell yet.
+    if t < 0.064 && p.kind != TFC_SHARD { return }
+    let first = (p.vz+std.f32.sqrt(std.f32.max(0.0,p.vz*p.vz+2.0*p.fall*(p.z-p.h))))/p.fall
+    let rebound = std.f32.max(0.0,(p.fall*first-p.vz)*0.4)
+    let second = 2.0*rebound/p.fall
+    let hop = std.f32.min(second,std.f32.max(0.0,t-first))
+    let air = std.f32.min(t,first)
+    let x = p.x+p.vx*(air+hop*0.5)
+    let y = p.y+p.vy*(air+hop*0.5)
+    let z = if t < first { p.z+p.vz*t-p.fall*0.5*t*t } else { p.h+rebound*hop-p.fall*0.5*hop*hop }
+    let turn = p.turn+p.spin*(air+hop)
+    let pitch = if t < first+second { p.w*(air+hop) } else { 0.0 }
+    let axis = (Metal.cos(turn)*Metal.cos(pitch),Metal.sin(turn)*Metal.cos(pitch),Metal.sin(pitch))
+    if p.kind == TFC_SHARD {
+        for face in 0..6u64 {
+            vector(mut b,x,y,z,p.alpha)
+            vector(mut b,axis.0,axis.1,axis.2,p.kind.to_f32())
+            vector(mut b,1.0,1.0,1.0,face.to_f32())
+            vector(mut b,p.u,p.v,p.tw,p.th)
+            if b.len() == 4096 { flush_fx(mut b,e) }
+        }
+        return
+    }
+    let brass = p.kind == TFC_BRASS
+    for face in 0..8u64 {
+        let (u,v,w,h): (f32,f32,f32,f32) = if face < 6 { if brass { (0.0,0.0,64.0,64.0) } else { (0.0,29.0,48.0,50.0) } }
+            else if brass { (0.0,68.0,12.0,12.0) } else if face == 6 { (1.0,1.0,26.0,26.0) } else { (28.0,2.0,18.0,18.0) }
+        vector(mut b,x,y,z,1.0)
+        vector(mut b,axis.0,axis.1,axis.2,p.kind.to_f32())
+        vector(mut b,1.0,1.0,1.0,face.to_f32())
+        vector(mut b,p.u+u,p.v+v,w,h)
+        if b.len() == 4096 { flush_fx(mut b,e) }
+    }
+}
+
+priv fn tfc_put(mut b: std.bytes.Bytes, e: mac.Obj, p: TfcPuff, now: u64, players: Vec<wire.GamePlayer>) needs { mac.Sys } {
+    let t = (now-p.born).to_f32()*0.000000001
+    let age = if p.life == 0 { 0.0f32 } else { t/(p.life.to_f32()*0.000000001) }
+    let (x,y,z) = (p.x,p.y,p.z)
+    let (ex,ey,ez) = (p.turn+p.spin*t,p.h,0.0f32)
+    let alpha = if p.fade { p.alpha*(1.0-age) } else { p.alpha }
+    if p.kind == TFC_MARK { ex = p.vx; ey = p.vy; ez = p.vz }
+    else if p.kind == TFC_FLASH || p.kind == TFC_PAIN { ex = p.vx; ey = p.vy; ez = p.turn }
+    else if p.kind == TFC_RING { ex = t; ey = p.h; ez = p.vz }
+    else if p.kind == TFC_TRAIL {
+        ex = p.vx; ey = p.vy; ez = p.vz
+        if p.first {
+            // A tracer is a short streak in flight, not the whole path.
+            x = p.x+p.vx*t; y = p.y+p.vy*t; z = p.z+p.vz*t
+            ex = x+p.vx*p.h; ey = y+p.vy*p.h; ez = z+p.vz*p.h
+        }
+    } else {
+        x += p.vx*t; y += p.vy*t; z += p.vz*t-p.fall*0.5*t*t
+        if p.rider != 0 {
+            for q in players { if q.id == p.rider { x += q.x; y += q.y; z += q.z; break } }
+        }
+    }
+    let n = std.num.min(p.frames-1,(t*p.rate).to_u64()%std.num.max(1u64,p.frames))
+    vector(mut b,x,y,z,p.w)
+    vector(mut b,ex,ey,ez,p.kind.to_f32())
+    vector(mut b,(p.color>>16&255).to_f32()/255.0,(p.color>>8&255).to_f32()/255.0,(p.color&255).to_f32()/255.0,alpha)
+    vector(mut b,p.u+n.to_f32()*p.tw,p.v,p.tw,p.th)
+    if b.len() == 4096 { flush_fx(mut b,e) }
+}
+
+/// Marks, then solid pictures from near to far with depth, so whatever a
+/// fireball hides is never shaded. Light is added last and needs no order.
+fn tfc_draw(mut fx: Effects, e: mac.Obj, eye: Pose, now: u64) needs { mac.Sys, Metal } {
+    let (cx,sy) = (Metal.cos(eye.yaw*DEG),Metal.sin(eye.yaw*DEG))
+    let (cp,sp) = (Metal.cos(eye.pitch*DEG),Metal.sin(eye.pitch*DEG))
+    let (fx1,fy1,fz1) = (cx*cp,sy*cp,sp)
+    for m in fx.history.tfc.marks {
+        if (m.x-eye.x)*fx1+(m.y-eye.y)*fy1+(m.z-eye.z)*fz1 < -64.0 { continue }
+        if (eye.x-m.x)*m.vx+(eye.y-m.y)*m.vy+(eye.z-m.z)*m.vz <= 0.0 { continue }
+        tfc_put(mut fx.bytes,e,m,now,fx.history.players)
+    }
+    flush_fx(mut fx.bytes,e)
+    fx.history.tfc.puffs.retain { p => now < p.born+(if p.kind == TFC_PAIN { p.life*3/5 } else { p.life }) }
+    // Solid pictures first, near to far, each hiding what lies behind it.
+    if fx.solid is .Some(z) { Metal.use_depth(e,z) }
+    if fx.cutout is .Some(pipe) { mac.Sys.use_pipeline(e,pipe) }
+    let near = std.mem.replace(mut fx.history.tfc.order,[])
+    near.clear()
+    for i in 0..fx.history.tfc.puffs.len() {
+        let p = fx.history.tfc.puffs[i]
+        if p.kind != TFC_SPRITE && p.kind != TFC_SHOTSHELL && p.kind != TFC_BRASS && p.kind != TFC_SHARD { continue }
+        let t = (now-p.born).to_f32()*0.000000001
+        let (x,y,z) = (p.x+p.vx*t-eye.x,p.y+p.vy*t-eye.y,p.z+p.vz*t-p.fall*0.5*t*t-eye.z)
+        if p.rider != 0 { for q in fx.history.players { if q.id == p.rider { x += q.x; y += q.y; z += q.z; break } } }
+        let ahead = x*fx1+y*fy1+z*fz1
+        if p.kind == TFC_SPRITE {
+            if ahead > -p.w-p.h { near.push((x*x+y*y+z*z,i)) }
+        } else { tfc_casing(mut fx.bytes,e,p,now) }
+    }
+    near.sort_by { a,b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    for n in near { tfc_put(mut fx.bytes,e,fx.history.tfc.puffs[n.1],now,fx.history.players) }
+    fx.history.tfc.order = move near
+    flush_fx(mut fx.bytes,e)
+    Metal.use_depth(e,fx.depth)
+    mac.Sys.use_pipeline(e,fx.pipeline)
+    // Everyone sees where a charging rifle points.
+    for q in fx.history.players {
+        if q.id == fx.history.local || q.health == 0 || q.weapon != 10 || q.flags&8192 == 0 { continue }
+        let (qc,qs) = (Metal.cos(q.yaw*DEG),Metal.sin(q.yaw*DEG))
+        let (pc,ps) = (Metal.cos(q.pitch*DEG),Metal.sin(q.pitch*DEG))
+        let z = wire.Body { x: q.x, y: q.y, z: q.z, duck: q.flags&2 != 0 }.eye(3)
+        if fx.history.tfc_hit(q.x,q.y,z,qc*pc*4096.0,qs*pc*4096.0,ps*4096.0) is .Some(hit) {
+            tfc_put(mut fx.bytes,e,TfcPuff { kind: TFC_GLOW, x: hit.x, y: hit.y, z: hit.z, w: 4.0, h: 4.0, color: 0xff0000,
+                u: 256.0, v: 208.0, tw: 16.0, th: 16.0, born: now, life: 1 },now,fx.history.players)
+        }
+    }
+    for p in fx.history.tfc.puffs {
+        if p.kind == TFC_SPRITE || p.kind == TFC_SHOTSHELL || p.kind == TFC_BRASS || p.kind == TFC_SHARD { continue }
+        if p.kind == TFC_DOT {
+            // A particle beyond this is less than a pixel.
+            let t = (now-p.born).to_f32()*0.000000001
+            let ahead = (p.x+p.vx*t-eye.x)*fx1+(p.y+p.vy*t-eye.y)*fy1+(p.z+p.vz*t-p.fall*0.5*t*t-eye.z)*fz1
+            if ahead <= 0.0 || ahead >= 1536.0 { continue }
+        }
+        tfc_put(mut fx.bytes,e,p,now,fx.history.players)
+    }
+    flush_fx(mut fx.bytes,e)
+}
+
+test "TFC blood follows confirmed health loss once and never exposes a hidden spy" {
+    provide { Metal } {
+        let h = History {}
+        let frame = wire.GameFrame { tick: 4, players: [wire.GamePlayer { id: 2, health: 90, armor: 50 }] }
+        h.sample(3,1,frame,0)
+        frame.tick = 8; frame.players[0].armor = 32
+        h.sample(3,1,frame,1)
+        assert h.tfc.puffs.is_empty()
+        frame.tick = 12; frame.players[0].health = 80
+        h.sample(3,1,frame,2)
+        h.sample(3,1,frame,3)
+        assert h.tfc.puffs.len() == 15
+        frame.tick = 16; frame.players[0].flags = 32; frame.players[0].health = 64
+        h.sample(3,1,frame,4)
+        assert h.tfc.puffs.len() == 15
+    }
+}
+
+test "TFC rockets leave smoke and end in one retail fireball" {
+    provide { Metal } {
+        let h = History {}
+        let frame = wire.GameFrame { tick: 4, shots: [wire.GameShot { id: 2, weapon: 6, vx: 900.0 }] }
+        h.sample(3,1,frame,0)
+        frame.tick = 8; frame.shots[0].x = 28.0
+        h.sample(3,1,frame,1)
+        assert h.tfc.puffs.len() == 1 && h.tfc.puffs[0].kind == TFC_TRAIL
+        frame.tick = 12; frame.shots.clear()
+        h.sample(3,1,frame,2)
+        assert h.tfc.puffs.len() == 17 && h.events.is_empty()
+        assert h.tfc.puffs[1].kind == TFC_SPRITE && h.tfc.puffs[1].frames == 15 && h.tfc.puffs[1].w == 32.0*4.2
+    }
+}

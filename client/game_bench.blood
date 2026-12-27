@@ -1,0 +1,159 @@
+/// Hidden trials only. The worker owns all Metal objects. There is no view,
+/// window, input monitor, drawable presentation or main-queue work.
+namespace gamerender
+
+pub shareable extern service Timing {
+    fn display() -> u32 = "CGMainDisplayID";
+    fn mode(display: u32) -> Option<mac.Obj> = "CGDisplayCopyDisplayMode";
+    fn refresh(mode: mac.Obj) -> f64 = "CGDisplayModeGetRefreshRate";
+    fn release(mode: mac.Obj) = "CGDisplayModeRelease";
+    fn hurry(class: u32, rel: i32) -> i32 = "pthread_set_qos_class_self_np";
+    /// Clock 16: what this thread has really worked, without waiting for a core.
+    fn worked(clock: i32) -> u64 = "clock_gettime_nsec_np";
+    @objc("status") fn status(cmd: mac.Obj) -> u64;
+    @objc("GPUStartTime") fn begin(cmd: mac.Obj) -> f64;
+    @objc("GPUEndTime") fn end(cmd: mac.Obj) -> f64;
+}
+
+priv fn rate() -> f64 needs { Timing, std.sys.Env } {
+    let hz = std.num.parse_f64(std.sys.Env.var("UPLINK_BENCH_HZ") ?? "") ?? 0.0
+    if hz > 0.0 { return hz }
+    if Timing.mode(Timing.display()) is .Some(mode) {
+        let native = Timing.refresh(mode)
+        Timing.release(mode)
+        if native > 0.0 { return native }
+    }
+    // Variable-rate displays can report zero.
+    60.0
+}
+
+@derive(Copy) pub struct TrialSize { w: u64, h: u64, hz: f64, trace: bool = false }
+
+pub fn trial_size() -> TrialSize needs { std.sys.Env, Timing } {
+    if std.sys.Env.var("UPLINK_BENCH_RENDER") != .Some("1") { return TrialSize { w: 0, h: 0, hz: 0.0 } }
+    // 720 x 820 default window, 320 x 371 game panel, Retina backing.
+    let w = std.num.parse_u64(std.sys.Env.var("UPLINK_BENCH_WIDTH") ?? "") ?? 640
+    let h = std.num.parse_u64(std.sys.Env.var("UPLINK_BENCH_HEIGHT") ?? "") ?? 742
+    TrialSize { w, h, hz: rate(), trace: std.sys.Env.var("UPLINK_TEST_TRACE") == .Some("1") }
+}
+
+priv fn spread(mut v: Vec<u64>) -> str {
+    if v.is_empty() { return "none" }
+    v.sort()
+    let n = v.len()
+    let line = "p50 ${v[n/2]} p99 ${v[n*99/100]} max ${v[n-1]}"
+    v.clear()
+    line
+}
+
+pub fn benchmark(size: TrialSize, once: bool) needs { std.sys.Clock, std.sys.Stdio, mac.Sys, Metal, Timing } {
+    let TrialSize { w, h, hz, trace } = size
+    if hz == 0.0 { return }
+    // The class the visible game thread runs in.
+    let _ = Timing.hurry(0x21,0)
+    let pool = mac.Sys.pool_push()
+    defer mac.Sys.pool_pop(pool)
+    let period = std.num.max((1000000000.0 / hz).to_u64(), 1)
+    let .Some(device) = mac.Sys.gpu() else { std.sys.Stdio.eprintln("render: no device"); return }
+    defer mac.Sys.release(device)
+    let desc = mac.Sys.describe_texture(mac.Sys.c_texture(), 80, w, h, false)
+    mac.Sys.set_usage(desc, 4)
+    mac.Sys.set_storage(desc, 2)
+    let .Some(target) = mac.Sys.texture(device, desc) else { std.sys.Stdio.eprintln("render: no target"); return }
+    defer mac.Sys.release(target)
+    let camera = game_host.Camera {}
+    let dir = ""
+    let current: Option<Renderer> = .None
+    let next = std.sys.Clock.now()
+    let (frames, skipped, gpu, start) = (0u64, 0u64, 0u64, next)
+    let missed = false
+    // Microseconds from reading the mouse to finished pixels, and how far each frame began from its due time.
+    let (delay,drift): (Vec<u64>,Vec<u64>) = ([],[])
+    let (coding,drawing): (Vec<u64>,Vec<u64>) = ([],[])
+    // The same without the rest of the machine: work done on the processor, and a slow picture drawn again.
+    let (own,again,alone): (Vec<u64>,Vec<u64>,Vec<u64>) = ([],[],[])
+    loop {
+        let now = std.sys.Clock.now()
+        if now < next { std.sys.Clock.sleep(std.time.nanos(next - now)) }
+        let frame = mac.Sys.pool_push()
+        defer mac.Sys.pool_pop(frame)
+        let began = std.sys.Clock.now()
+        let .Some(scene) = uplink.game_frame(game_host.Input { captured: true, keys: 8192, buttons: 1, dx: 4.0 }) else {
+            // A momentarily busy snapshot slot also returns None.
+            if frames > 0 && !missed { missed = true; next += period; skipped += 1; continue }
+            if frames > 0 {
+                skipped -= 1
+                std.sys.Stdio.eprintln("render: $frames completed, $skipped skipped, ${w}x$h at $hz Hz, ${(std.sys.Clock.now() - start) / 1000000} ms elapsed, ${gpu / frames} us GPU/frame")
+                std.sys.Stdio.eprintln("pace: input to pixels ${spread(mut delay)} us, off schedule ${spread(mut drift)} us, processor ${spread(mut coding)} us, graphics ${spread(mut drawing)} us")
+                std.sys.Stdio.eprintln("ours: processor ${spread(mut own)} us, graphics ${spread(mut again)} us, undisturbed ${spread(mut alone)} us")
+                let old = std.mem.replace(mut current, .None)
+                if move old is .Some(r) { close(move r) }
+                if once { return }
+                dir = ""
+                frames = 0
+                skipped = 0
+                gpu = 0
+            }
+            next = std.sys.Clock.now() + period
+            continue
+        }
+        missed = false
+        if scene.dir != dir {
+            let old = std.mem.replace(mut current, .None)
+            if move old is .Some(r) { close(move r) }
+            dir = scene.dir.clone()
+            let r = open(device, dir) catch { wire.Bad { why } => { std.sys.Stdio.eprintln("render: $why"); return } }
+            current = .Some(move r)
+        }
+        if frames == 0 { std.sys.Stdio.eprintln("opened ${std.sys.Clock.now()/1000}") }
+        if frames == 0 { start = std.sys.Clock.now(); next = start }
+        let old = std.mem.replace(mut current, .None)
+        let .Some(r) = move old else { return }
+        let busy = Timing.worked(16)
+        let eye = camera.predict(mut scene)
+        if trace {
+            for m in scene.snapshot.movers {
+                std.sys.Stdio.eprintln("ride ${scene.tick} ${m.id} ${m.phase} ${scene.player.z} ${eye.z}")
+            }
+            std.sys.Stdio.eprintln("prediction ${scene.cmd.seq} ${scene.tick} ${camera.correction()}")
+        }
+        let .Some(cmd) = encode(mut r, target, eye, scene) else {
+            close(move r)
+            std.sys.Stdio.eprintln("render: encode failed")
+            return
+        }
+        let coded = std.sys.Clock.now()
+        busy = (Timing.worked(16)-busy)/1000
+        mac.Sys.commit(cmd)
+        mac.Sys.wait_done(cmd)
+        if Timing.status(cmd) != 4 { std.sys.Stdio.eprintln("render: GPU failure"); return }
+        gpu += ((Timing.end(cmd) - Timing.begin(cmd)) * 1000000.0).to_u64()
+        let done = std.sys.Clock.now()
+        let took = ((Timing.end(cmd)-Timing.begin(cmd))*1000000.0).to_u64()
+        let least = took
+        // A long frame, and whose fault it was: the same picture again, right away.
+        // And one in 32 eight times over: the best of those is what it costs with the chip to itself.
+        let sample = frames%32 == 31
+        if frames > 0 && (sample || done-began > 8192000) {
+            for _ in 0..(if sample { 8u64 } else { 2 }) {
+                let .Some(c) = encode(mut r,target,eye,scene) else { break }
+                mac.Sys.commit(c); mac.Sys.wait_done(c)
+                least = std.num.min(least,((Timing.end(c)-Timing.begin(c))*1000000.0).to_u64())
+            }
+            if done-began > 16000000 { std.sys.Stdio.eprintln("slow: frame $frames at ${(began-start)/1000000} ms, encoding ${(coded-began)/1000} us of which working $busy, drawing $took us, again $least us") }
+        }
+        if sample { alone.push(least) }
+        current = .Some(move r)
+        if frames > 0 { own.push(busy); again.push(least) }
+        if frames > 0 { coding.push((coded-began)/1000); drawing.push(((Timing.end(cmd)-Timing.begin(cmd))*1000000.0).to_u64()) }
+        if frames > 0 { delay.push((done-began)/1000); drift.push((if began > next { began-next } else { next-began })/1000) }
+        frames += 1
+        if frames == 1 { std.sys.Stdio.eprintln("first $dir ${std.sys.Clock.now()/1000}") }
+        next += period
+        if done > next {
+            let late = (done - next) / period + 1
+            next += late * period
+            skipped += late
+        }
+    }
+}

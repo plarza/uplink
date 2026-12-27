@@ -1,0 +1,522 @@
+/// Shared prediction and authoritative movement. Origin is the bottom center of the hull.
+namespace wire
+
+@derive(Copy)
+pub struct Body {
+    pub x: f32, pub y: f32, pub z: f32
+    pub vx: f32 = 0.0, pub vy: f32 = 0.0, pub vz: f32 = 0.0
+    pub q3_impulse: u8 = 0
+    pub cs_fatigue: u8 = 0
+    pub et_jump: u8 = 0, pub et_prone: bool = false, pub et_lock: u8 = 0, pub et_lean: f32 = 0.0, pub et_push: u8 = 0
+    pub ground: bool = false, pub duck: bool = false, pub held: bool = false
+}
+
+@derive(Copy)
+struct Axis3 { x: f32, y: f32, z: f32 }
+fn xyz(x: f32, y: f32, z: f32) -> Axis3 { Axis3 { x, y, z } }
+fn Axis3.dot(a: Axis3, b: Axis3) -> f32 { a.x*b.x + a.y*b.y + a.z*b.z }
+fn Axis3.along(a: Axis3, b: Axis3, f: f32) -> Axis3 { xyz(a.x+b.x*f, a.y+b.y*f, a.z+b.z*f) }
+fn Axis3.scale(a: Axis3, f: f32) -> Axis3 { xyz(a.x*f,a.y*f,a.z*f) }
+fn Axis3.low(a: Axis3, b: Axis3) -> Axis3 { xyz(std.f32.min(a.x,b.x),std.f32.min(a.y,b.y),std.f32.min(a.z,b.z)) }
+fn Axis3.high(a: Axis3, b: Axis3) -> Axis3 { xyz(std.f32.max(a.x,b.x),std.f32.max(a.y,b.y),std.f32.max(a.z,b.z)) }
+fn Axis3.axis(a: Axis3, i: u8) -> f32 { if i == 0 { a.x } else if i == 1 { a.y } else { a.z } }
+
+@derive(Copy)
+priv struct Face3 { n: Axis3, d: f32, side: f32, top: f32 }
+@derive(Copy)
+priv struct Block3 { lo: Axis3, hi: Axis3, first: u64, end: u64, box: bool = false, stops: u8 = 15, owner: u32 = 0 }
+@derive(Copy)
+priv struct Launch { p: Axis3, v: Axis3 }
+/// Somebody else's box, solid to whoever walks.
+@derive(Copy)
+pub struct Stander { x: f32, y: f32, z: f32, pub tall: f32, wide: f32 }
+pub fn stander(b: Body, game: u8) -> Stander {
+    Stander { x: b.x, y: b.y, z: b.z, tall: b.height(game), wide: if game == 0 { 15.0 } else if game == 2 { 18.0 } else { 16.0 } }
+}
+/// Brushes that stop the same share a tree, so that a trace never sees the others.
+@derive(Copy)
+priv struct Tree { stops: u8, first: u64, end: u64 }
+pub struct Terrain { pub crowd: Vec<Stander> = [], liquids: Vec<LiquidBrush> = [], ladders: Vec<EtLadder> = [], pub mounts: Vec<EtMount> = [], pub props: Vec<EtProp> = [], pub movers: Vec<Mover> = [], pub shapes: Shapes = Shapes {}, faces: Vec<Face3>, nodes: Vec<Block3>, trees: Vec<Tree> = [], pads: Vec<Launch>, cs_zones: Vec<CsZone> = [], pool: Option<(Axis3,Axis3)> = .None }
+
+// Preorder with escape links. Internal nodes have end == 0 (zero length
+// is impossible for a brush). Traversal needs neither scratch storage nor a recursion stack.
+priv fn hierarchy(mut blocks: Vec<Block3>, mut nodes: Vec<Block3>, start: u64, end: u64) {
+    if end == start+1 { nodes.push(blocks[start]); return }
+    let lo = blocks[start].lo
+    let hi = blocks[start].hi
+    for i in start+1..end { lo = lo.low(blocks[i].lo); hi = hi.high(blocks[i].hi) }
+    let span = hi.along(lo,-1.0)
+    let axis: u8 = if span.x >= span.y && span.x >= span.z { 0 } else if span.y >= span.z { 1 } else { 2 }
+    let center = lo.axis(axis)+hi.axis(axis)
+    let mid = start
+    for i in start..end {
+        let b = blocks[i]
+        if b.lo.axis(axis)+b.hi.axis(axis) < center {
+            blocks[i] = blocks[mid]; blocks[mid] = b; mid += 1
+        }
+    }
+    let margin = (end-start+7)/8
+    if mid-start < margin || end-mid < margin { mid = start+(end-start)/2 }
+    let root = nodes.len()
+    nodes.push(Block3 { lo, hi, first: 0, end: 0 })
+    hierarchy(mut blocks,mut nodes,start,mid)
+    hierarchy(mut blocks,mut nodes,mid,end)
+    let escape = nodes.len()
+    nodes[root].first = escape
+}
+
+fn scalar3(data: [u8], at: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(data,at)) }
+
+// Curved surfaces arrive as triangular prisms without axial bevels. Each
+// nonnegative combination of three planes bounding an axis is itself a
+// supporting plane. Take the tightest such bound, even for open cells.
+priv fn bevels(mut faces: Vec<Face3>, first: u64, mut lo: Axis3, mut hi: Axis3) {
+    let end = faces.len()
+    if end-first > 32 { return }
+    for axis in 0u8..3u8 {
+        let dir = if axis == 0 { xyz(1.0,0.0,0.0) } else if axis == 1 { xyz(0.0,1.0,0.0) } else { xyz(0.0,0.0,1.0) }
+        if hi.axis(axis) < 1.0e30 && lo.axis(axis) > -1.0e30 { continue }
+        let upper: f32 = 1.0e30
+        let lower: f32 = -1.0e30
+        for i in first..end {
+            let a = faces[i]
+            for j in i+1..end {
+                let b = faces[j]
+                let ab = a.n.cross(b.n)
+                for k in j+1..end {
+                    let c = faces[k]
+                    let det = ab.dot(c.n)
+                    if std.f32.abs(det) < 0.000001 { continue }
+                    let u = b.n.cross(c.n).axis(axis)/det
+                    let v = c.n.cross(a.n).axis(axis)/det
+                    let w = ab.axis(axis)/det
+                    let d = u*a.d+v*b.d+w*c.d
+                    if u >= 0.0 && v >= 0.0 && w >= 0.0 { upper = std.f32.min(upper,d+0.03125) }
+                    if u <= 0.0 && v <= 0.0 && w <= 0.0 { lower = std.f32.max(lower,d-0.03125) }
+                }
+            }
+        }
+        if upper < hi.axis(axis) {
+            faces.push(Face3 { n: dir, d: upper, side: dir.x+dir.y, top: 0.0 })
+            if axis == 0 { hi.x = upper } else if axis == 1 { hi.y = upper } else { hi.z = upper }
+        }
+        if lower > lo.axis(axis) {
+            faces.push(Face3 { n: dir.scale(-1.0), d: -lower, side: dir.x+dir.y, top: dir.z })
+            if axis == 0 { lo.x = lower } else if axis == 1 { lo.y = lower } else { lo.z = lower }
+        }
+    }
+}
+
+// What a brush stops. The original's masks: MASK_PLAYERSOLID, MASK_SHOT (also
+// blasts, eyes and the sky) and MASK_MISSILESHOT. GoldSrc keeps the walls that
+// only players meet once for standing and once for crouching, hence two bits.
+pub const STOPS_BODY: u8 = 1
+pub const STOPS_SHOT: u8 = 2
+pub const STOPS_MISSILE: u8 = 4
+pub const STOPS_LOW: u8 = 8
+// A facet of a curve, whose first plane is its back. CM_TracePointThroughPatchCollide
+// stops a line at the front of it only, a box from either side.
+pub const CURVED: u8 = 16
+
+/// Brushes that stop everything come first. Then a record that is no brush, four
+/// times the plane z = 65536 + what those after it stop.
+fn brush_mark(data: [u8], at: u64) -> u8 {
+    if data.len()-at < 68 || std.bytes.load_u32_le(data,at) != 4 { return 0 }
+    for i in 0..4u64 {
+        let o = at+4+i*16
+        if scalar3(data,o) != 0.0 || scalar3(data,o+4) != 0.0 || scalar3(data,o+8) != 1.0 || scalar3(data,o+12) != scalar3(data,at+16) { return 0 }
+    }
+    let d = scalar3(data,at+16)-65536.0
+    if d >= 1.0 && d < 256.0 { d.to_u8() } else { 0 }
+}
+
+pub fn Terrain.new(data: [u8]) -> Terrain fails { Bad } {
+    let blocks: Vec<Block3> = []
+    let faces: Vec<Face3> = []
+    let nodes: Vec<Block3> = []
+    let at: u64 = 0
+    let stops: u8 = 15
+    while at < data.len() {
+        let mark = brush_mark(data,at)
+        if mark != 0 { stops = mark; at += 68; continue }
+        if data.len()-at < 4 { fail Bad { why: "short brush header" } }
+        let count = std.bytes.load_u32_le(data,at).to_u64()
+        at += 4
+        if count < 4 || count > (data.len()-at)/16 { fail Bad { why: "invalid brush size" } }
+        let first = faces.len()
+        // Missing axial bevels must leave an unbounded conservative extent.
+        let hi = xyz(1.0e30,1.0e30,1.0e30)
+        let lo = hi.scale(-1.0)
+        for _ in 0..count {
+            let n = xyz(scalar3(data,at),scalar3(data,at+4),scalar3(data,at+8))
+            let d = scalar3(data,at+12)
+            at += 16
+            let len = std.f32.sqrt(n.dot(n))
+            if !(len > 0.0 && len < 1.0e30 && std.f32.abs(d) < 1.0e30*std.f32.min(len,1.0)) { fail Bad { why: "invalid collision plane" } }
+            n = xyz(n.x/len,n.y/len,n.z/len); d /= len
+            if n.y == 0.0 && n.z == 0.0 { if n.x > 0.0 { hi.x = std.f32.min(hi.x,d) } else { lo.x = std.f32.max(lo.x,-d) } }
+            if n.x == 0.0 && n.z == 0.0 { if n.y > 0.0 { hi.y = std.f32.min(hi.y,d) } else { lo.y = std.f32.max(lo.y,-d) } }
+            if n.x == 0.0 && n.y == 0.0 { if n.z > 0.0 { hi.z = std.f32.min(hi.z,d) } else { lo.z = std.f32.max(lo.z,-d) } }
+            faces.push(Face3 { n, d, side: std.f32.abs(n.x)+std.f32.abs(n.y), top: std.f32.max(0.0,-n.z) })
+        }
+        let box = count == 6 && lo.x > -1.0e30 && lo.y > -1.0e30 && lo.z > -1.0e30 &&
+            hi.x < 1.0e30 && hi.y < 1.0e30 && hi.z < 1.0e30
+        bevels(mut faces,first,mut lo,mut hi)
+        blocks.push(Block3 { lo, hi, first, end: faces.len(), box, stops })
+    }
+    let trees: Vec<Tree> = []
+    let from: u64 = 0
+    while from < blocks.len() {
+        let to = from
+        while to < blocks.len() && blocks[to].stops == blocks[from].stops { to += 1 }
+        let tree = Tree { stops: blocks[from].stops, first: nodes.len(), end: 0 }
+        hierarchy(mut blocks,mut nodes,from,to)
+        tree.end = nodes.len()
+        trees.push(tree)
+        from = to
+    }
+    Terrain { trees: move trees, faces: move faces, nodes: move nodes, pads: [] }
+}
+
+pub fn Terrain.pad(mut t: Terrain, x: f32, y: f32, z: f32, vx: f32, vy: f32, vz: f32) {
+    t.pads.push(Launch { p: xyz(x,y,z), v: xyz(vx,vy,vz) })
+}
+
+@derive(Copy)
+struct Contact3 { f: f32, n: Axis3, inside: bool, leaf: u64 = 0, brush_exit: f32 = 1.0 }
+
+/// A line is a shot, a blast or a look, and passes what only bodies touch.
+/// A box is somebody walking. Whoever asks for anything else says so.
+fn Terrain.sweep(t: Terrain, p: Axis3, delta: Axis3, radius: f32, height: f32, what: u8 = 0) -> Contact3 {
+    let what = if what != 0 { what } else if radius == 0.0 { STOPS_SHOT } else if height > 54.0 { STOPS_BODY } else { STOPS_LOW }
+    let q = p.along(delta,1.0)
+    let lo = p.low(q).along(xyz(radius,radius,0.0),-1.0)
+    let hi = p.high(q).along(xyz(radius,radius,height),1.0)
+    let hit = Contact3 { f: 1.0, n: xyz(0.0,0.0,0.0), inside: false }
+    // A long diagonal shot can span the whole map. Intersect its parameter
+    // intervals with subtree slabs before visiting any enclosed brushes.
+    let long_ray = radius == 0.0 && delta.dot(delta) > 65536.0
+    let inv = xyz(if delta.x == 0.0 { 0.0 } else { 1.0/delta.x },
+                  if delta.y == 0.0 { 0.0 } else { 1.0/delta.y },
+                  if delta.z == 0.0 { 0.0 } else { 1.0/delta.z })
+    for tree in t.trees {
+        if tree.stops&what == 0 { continue }
+        let i = tree.first
+        while i < tree.end {
+            let b = t.nodes[i]
+            i += 1
+            if hi.x < b.lo.x || lo.x > b.hi.x || hi.y < b.lo.y || lo.y > b.hi.y || hi.z < b.lo.z || lo.z > b.hi.z {
+                if b.end == 0 { i = b.first }
+                continue
+            }
+            if b.end == 0 {
+                if long_ray {
+                    let start: f32 = 0.0
+                    let stop = hit.f
+                    for axis in 0u8..3u8 {
+                        let scale = inv.axis(axis)
+                        if scale == 0.0 { continue }
+                        let a = (b.lo.axis(axis)-p.axis(axis))*scale
+                        let z = (b.hi.axis(axis)-p.axis(axis))*scale
+                        start = std.f32.max(start,std.f32.min(a,z))
+                        stop = std.f32.min(stop,std.f32.max(a,z))
+                    }
+                    if start > stop { i = b.first }
+                }
+                continue
+            }
+            if (radius == 0.0 && b.stops&CURVED != 0 && delta.dot(t.faces[b.first].n) <= 0.0) { continue }
+            if b.owner != 0 && t.movers[(b.owner-1).to_u64()].state.broken { continue }
+            let enter: f32 = -1.0
+            let leave: f32 = 1.0
+            let normal = xyz(0.0,0.0,0.0)
+            for j in b.first..b.end {
+                let plane = t.faces[j]
+                let gap = p.dot(plane.n) - (plane.d+radius*plane.side+height*plane.top)
+                let rate = delta.dot(plane.n)
+                if gap >= 0.0 {
+                    if rate >= 0.0 || gap > -rate*hit.f { leave = -1.0; break }
+                    let f = -gap/rate
+                    if f > enter { enter = f; normal = plane.n }
+                } else if rate > 0.0 { leave = std.f32.min(leave,-gap/rate) }
+                if enter >= leave { break }
+            }
+            if enter >= leave { continue }
+            if enter < 0.0 { hit.inside = true; continue }
+            if enter < hit.f { hit.f = enter; hit.n = normal; hit.leaf = i-1 }
+        }
+    }
+    for m in t.movers { m.clip(t.shapes,p,delta,radius,height,mut hit,what) }
+    if radius >= 15.0 { for q in t.crowd { q.clip(p,delta,radius,height,mut hit) } }
+    hit
+}
+
+/// The players near enough to matter for one step. Bodies already inside each
+/// other, after a spawn or a teleport, let each other out.
+/// `skip` is this one's own place in the list; the dead have no height.
+pub fn Terrain.gather(mut t: Terrain, me: Body, skip: u64, others: [Stander]) {
+    t.crowd.clear()
+    for i in 0..others.len() {
+        let q = others[i]
+        if i == skip || q.tall == 0.0 { continue }
+        let (dx,dy,dz) = (q.x-me.x,q.y-me.y,q.z-me.z)
+        if dx*dx+dy*dy < 16384.0 && std.f32.abs(dz) < 192.0 { t.crowd.push(q) }
+    }
+}
+
+fn Stander.clip(q: Stander, p: Axis3, delta: Axis3, radius: f32, height: f32, mut hit: Contact3) {
+    let reach = radius+q.wide
+    let lo = xyz(q.x-reach,q.y-reach,q.z-height)
+    let hi = xyz(q.x+reach,q.y+reach,q.z+q.tall)
+    if p.x > lo.x && p.x < hi.x && p.y > lo.y && p.y < hi.y && p.z > lo.z && p.z < hi.z { return }
+    let start: f32 = -1.0
+    let stop = hit.f
+    let normal = xyz(0.0,0.0,0.0)
+    for i in 0u8..3u8 {
+        let (a,z,v) = (lo.axis(i)-p.axis(i),hi.axis(i)-p.axis(i),delta.axis(i))
+        if v == 0.0 { if a >= 0.0 || z <= 0.0 { return }; continue }
+        let near = if v > 0.0 { a/v } else { z/v }
+        let far = if v > 0.0 { z/v } else { a/v }
+        if near > start { start = near; let side: f32 = if v > 0.0 { -1.0 } else { 1.0 }; normal = xyz(if i == 0 { side } else { 0.0 },if i == 1 { side } else { 0.0 },if i == 2 { side } else { 0.0 }) }
+        stop = std.f32.min(stop,far)
+        if start >= stop || stop <= 0.0 { return }
+    }
+    if start < 0.0 { return }
+    hit.f = start; hit.n = normal; hit.leaf = std.u64.MAX; hit.brush_exit = 1.0
+}
+
+pub fn Terrain.ray(t: Terrain, x: f32, y: f32, z: f32, dx: f32, dy: f32, dz: f32) -> f32 {
+    let h = t.sweep(xyz(x,y,z),xyz(dx,dy,dz),0.0,0.0)
+    if h.inside { 0.0 } else { h.f }
+}
+
+/// The same for something thrown or fired that takes its time. Enemy Territory
+/// has walls for these alone.
+pub fn Terrain.flight(t: Terrain, x: f32, y: f32, z: f32, dx: f32, dy: f32, dz: f32) -> f32 {
+    let h = t.sweep(xyz(x,y,z),xyz(dx,dy,dz),0.0,0.0,STOPS_MISSILE)
+    if h.inside { 0.0 } else { h.f }
+}
+
+/// Whether a place lies outside everything that stops a missile, past the sides or
+/// below. Straight up it may have flown over the highest roof and still come down.
+pub fn Terrain.beyond(t: Terrain, x: f32, y: f32, z: f32) -> bool {
+    let known = false
+    for tree in t.trees {
+        if tree.stops&STOPS_MISSILE == 0 || tree.first >= t.nodes.len() { continue }
+        known = true
+        let b = t.nodes[tree.first]
+        if x > b.lo.x-64.0 && x < b.hi.x+64.0 && y > b.lo.y-64.0 && y < b.hi.y+64.0 && z > b.lo.z-64.0 && z < b.hi.z+1024.0 { return false }
+    }
+    known
+}
+
+// Six planes with all six original axial bounds form a box. A horizontal
+// move still overlapping that box cannot have lost its floor. Never infer
+// support from the bounding box of a bevelled or sloping brush.
+priv fn Terrain.on_box(t: Terrain, h: Contact3, p: Axis3, radius: f32) -> bool {
+    if h.n.z != 1.0 || h.leaf >= t.nodes.len() { return false }
+    let b = t.nodes[h.leaf]
+    b.box &&
+        p.x > b.lo.x-radius && p.x < b.hi.x+radius && p.y > b.lo.y-radius && p.y < b.hi.y+radius
+}
+
+fn Axis3.cross(a: Axis3, b: Axis3) -> Axis3 {
+    xyz(a.y*b.z-a.z*b.y,a.z*b.x-a.x*b.z,a.x*b.y-a.y*b.x)
+}
+
+fn Body.height(b: Body, game: u8) -> f32 {
+    if game == 0 { if b.duck { 40.0 } else { 56.0 } }
+    else if game == 2 { if b.et_prone { 40.0 } else if b.duck { 48.0 } else { 72.0 } }
+    else if b.duck { 36.0 } else { 72.0 }
+}
+pub fn Body.eye(b: Body, game: u8) -> f32 {
+    if game == 0 { b.z + (if b.duck { 36.0 } else { 50.0 }) }
+    else if game == 2 { b.z + (if b.et_prone { 16.0 } else if b.duck { 40.0 } else { 64.0 }) }
+    // Counter-Strike looks from 17 above the hull's centre, Half-Life from 28.
+    else { b.z + (if b.duck { 30.0 } else if game == 1 { 53.0 } else { 64.0 }) }
+}
+
+@derive(Copy)
+struct Motion3 { p: Axis3, v: Axis3, blocked: bool = false }
+
+priv fn Axis3.clip(v: Axis3, n: Axis3) -> Axis3 {
+    v.along(n,-std.f32.min(0.0,v.dot(n)))
+}
+
+// Consume the remainder of the tick after each impact. A second constraining
+// plane leaves one degree of freedom along the crease, a third leaves none.
+fn Terrain.slide(t: Terrain, p: Axis3, v: Axis3, radius: f32, height: f32, dt: f32) -> Motion3 {
+    let m = Motion3 { p, v }
+    let left = dt
+    let last = xyz(0.0,0.0,0.0)
+    let prior = last
+    for _ in 0..4 {
+        let delta = m.v.scale(left)
+        if delta.dot(delta) == 0.0 { break }
+        let h = t.sweep(m.p,delta,radius,height)
+        m.p = m.p.along(delta,h.f)
+        if h.f == 1.0 { break }
+        m.blocked = true
+        m.p = m.p.along(h.n,0.015625)
+        left *= 1.0-h.f
+        m.v = m.v.clip(h.n)
+        if m.v.dot(last) < -0.001 {
+            let line = last.cross(h.n)
+            let norm = line.dot(line)
+            if norm < 0.000001 { m.v = xyz(0.0,0.0,0.0); break }
+            m.v = line.scale(v.dot(line)/norm)
+        }
+        if m.v.dot(prior) < -0.001 || m.v.dot(v) <= 0.0 { m.v = xyz(0.0,0.0,0.0); break }
+        prior = last; last = h.n
+    }
+    m
+}
+
+priv fn Axis3.travel(a: Axis3, p: Axis3) -> f32 {
+    let x = a.x-p.x; let y = a.y-p.y
+    x*x+y*y
+}
+
+priv fn Terrain.stairs(t: Terrain, p: Axis3, v: Axis3, radius: f32, height: f32, dt: f32, flat: Motion3) -> Motion3 {
+    let rise = xyz(0.0,0.0,18.0)
+    let ceiling = t.sweep(p,rise,radius,height)
+    if ceiling.f == 0.0 { return flat }
+    let up = p.along(rise,ceiling.f)
+    let alt = t.slide(up,v,radius,height,dt)
+    if alt.p.travel(p) <= flat.p.travel(p) { return flat }
+    let down = xyz(0.0,0.0,-18.0*ceiling.f-0.25)
+    let floor = t.sweep(alt.p,down,radius,height)
+    if floor.n.z < 0.7 { return flat }
+    alt.p = alt.p.along(down,floor.f)
+    if floor.n.z < 1.0 { alt.p.z += 0.015625 }
+    alt.v.z = 0.0
+    alt
+}
+
+pub fn Terrain.step(t: Terrain, mut b: Body, game: u8, yaw: f32, forward: f32, right: f32, jump: bool, duck: bool, dt: f32) {
+    let speed: f32 = if game == 1 { 250.0 } else if game == 2 { 256.0 } else if game == 3 { 300.0 } else { 320.0 }
+    t.run_body(mut b,game,yaw,forward,right,jump,duck,dt,speed)
+}
+
+// Quake III rounds velocity to whole units after every frame, so jumps, air
+// control and slow starts follow the frame rate. These are the numbers of 125 frames a second:
+// each tick takes the change of one 8 ms frame, rounded, scaled to the tick.
+const Q3_FRAME: f32 = 1.024
+priv fn q3_round(a: Axis3, b: Axis3) -> Axis3 {
+    if b.dot(b) == 0.0 { return b }
+    xyz(a.x+q3_whole(b.x-a.x),a.y+q3_whole(b.y-a.y),a.z+q3_whole(b.z-a.z))
+}
+priv fn q3_whole(d: f32) -> f32 { std.f32.floor(d+0.5)/Q3_FRAME }
+
+/// Pass class, weapon, sprint or powerup speed for the current tick.
+pub fn Terrain.run_body(t: Terrain, mut b: Body, game: u8, yaw: f32, forward: f32, right: f32, jump: bool, duck: bool, dt: f32, speed: f32) {
+    let p = xyz(b.x,b.y,b.z)
+    let v = xyz(b.vx,b.vy,b.vz)
+    let gold = game == 1 || game == 3
+    let quake = game == 0 || game == 2
+    let pushed = (game == 0 && b.q3_impulse > 0) || (game == 2 && b.et_push > 0)
+    if b.et_push > 0 { b.et_push -= 1 }
+    let frame = if quake { dt*Q3_FRAME } else { dt }
+    if game == 2 && b.et_jump > 0 { b.et_jump -= 1 }
+    if game == 1 && b.cs_fatigue > 0 { b.cs_fatigue -= 1 }
+    let radius: f32 = if game == 0 { 15.0 } else if game == 2 { 18.0 } else { 16.0 }
+    let probe = xyz(0.0,0.0,if gold { -2.0 } else { -0.25 })
+    let zero = xyz(0.0,0.0,0.0)
+    // GoldSrc changes hulls about the center in flight, about the feet
+    // on the ground. Test the whole expanded hull before moving either end.
+    if b.duck != duck {
+        let air = gold && (v.z > 0.0 || t.sweep(p,probe,radius,b.height(game)).n.z < 0.7)
+        b.duck = duck
+        if duck {
+            if air { p.z += 18.0 }
+        } else {
+            let stand = p
+            if air { stand.z -= 18.0 }
+            if t.sweep(stand,zero,radius,b.height(game)).inside { b.duck = true }
+            else { p = stand }
+        }
+    }
+    let height = b.height(game)
+    let floor = t.sweep(p,probe,radius,height)
+    let (before,steady) = (v,false)
+    b.ground = floor.n.z >= 0.7 && (v.z <= 0.0 || (!gold && v.dot(floor.n) <= 0.01))
+    if b.ground {
+        p = p.along(probe,floor.f)
+        if floor.n.z < 1.0 { p.z += 0.015625 }
+        if gold || floor.n.z == 1.0 { v.z = 0.0 }
+        else { v = v.along(floor.n,-v.dot(floor.n)) }
+        if jump && !b.held && (game != 2 || b.et_jump == 0) {
+            if game == 2 { b.et_jump = 109 } // ceil(850 ms at 128 Hz)
+            b.ground = false
+            if gold {
+                let cap = speed*(if game == 1 { 1.2 } else { 1.7 })
+                let length = std.f32.sqrt(v.dot(v))
+                if cap > 0.0 && length > cap { v = v.scale(cap*(if game == 1 { 0.8 } else { 0.65 })/length) }
+            }
+            v.z = if game == 1 { b.cs_jump() } else if gold { 268.32816 } else { 270.0 }
+            before = v
+        } else {
+            let length = std.f32.sqrt(v.x*v.x+v.y*v.y)
+            let friction: f32 = if pushed { 0.0 } else if gold { 4.0 } else { 6.0 }
+            let stop: f32 = if game == 1 { 75.0 } else { 100.0 }
+            if length < 1.0 { v = zero }
+            else {
+                if gold {
+                    let edge = p.along(v,16.0/length)
+                    if !t.on_box(floor,edge,radius) && t.sweep(edge,xyz(0.0,0.0,-34.0),radius,height).f == 1.0 {
+                        friction *= 2.0
+                    }
+                }
+                v = v.scale(std.f32.max(0.0,1.0-friction*frame*std.f32.max(length,stop)/length))
+            }
+        }
+    }
+    if game == 1 && b.ground { v = b.cs_ground(v,dt) }
+    if game != 2 || !jump || b.et_jump == 109 { b.held = jump }
+    let input = std.f32.sqrt(forward*forward+right*right)
+    if input > 0.0 {
+        let angle = yaw.to_f64()*0.017453292519943295
+        let c = std.f64.cos(angle).to_f32()
+        let s = std.f64.sin(angle).to_f32()
+        let dir = xyz((forward*c+right*s)/input,(forward*s-right*c)/input,0.0)
+        let wish = speed*std.f32.min(input,1.0)
+        if b.duck {
+            if gold { wish *= 0.333 }
+            else if b.ground { wish = std.f32.min(wish,if game == 2 && b.et_prone { 67.2 } else if game == 2 { 80.0 } else { speed*0.25 }) }
+        }
+        if !gold && b.ground && floor.n.z < 1.0 {
+            dir = dir.along(floor.n,-dir.dot(floor.n))
+            dir = dir.scale(1.0/std.f32.sqrt(dir.dot(dir)))
+        }
+        // Only the component along the input direction is capped. Air
+        // acceleration still uses the full wish speed, including on strafes.
+        let limit = if gold && !b.ground { std.f32.min(30.0,wish) } else { wish }
+        let accel: f32 = if pushed { 1.0 } else if b.ground { if game == 1 { 5.0 } else { 10.0 } } else if gold { 10.0 } else { 1.0 }
+        let add = limit-v.dot(dir)
+        steady = add <= accel*wish*frame
+        if add > 0.0 { v = v.along(dir,std.f32.min(add,accel*wish*frame)) }
+    }
+    if quake && !(b.ground && steady) { v = q3_round(before,v) }
+    if !b.ground { v.z -= 400.0*dt }
+    let m = t.slide(p,v,radius,height,dt)
+    if b.ground && m.blocked { m = t.stairs(p,v,radius,height,dt,m) }
+    if !b.ground { m.v.z -= if quake { 350.0 } else { 400.0 }*dt }
+    if !(b.ground && m.p.z == p.z && t.on_box(floor,m.p,radius)) {
+        let down = if b.ground && game == 2 { xyz(0.0,0.0,-18.25) } else { probe }
+        let support = t.sweep(m.p,down,radius,height)
+        b.ground = support.n.z >= 0.7 && (b.ground || m.v.z <= 0.0 || m.v.dot(support.n) <= 0.01)
+        if b.ground {
+            m.p = m.p.along(down,support.f)
+            if support.n.z < 1.0 { m.p.z += 0.015625 }
+            if gold || support.n.z == 1.0 { m.v.z = 0.0 }
+            else { m.v = m.v.along(support.n,-m.v.dot(support.n)) }
+        }
+    }
+    for pad in t.pads {
+        if m.v.z <= 0.0 && m.p.travel(pad.p) <= 1024.0 && std.f32.abs(m.p.z-pad.p.z) <= 32.0 {
+            m.v = pad.v; b.ground = false; break
+        }
+    }
+    b.x = m.p.x; b.y = m.p.y; b.z = m.p.z
+    b.vx = m.v.x; b.vy = m.v.y; b.vz = m.v.z
+}

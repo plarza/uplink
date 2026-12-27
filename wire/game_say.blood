@@ -1,0 +1,41 @@
+/// What people type to each other inside a match, in all four titles.
+namespace wire
+
+/// How many letters a line may have: Host_Say and MAX_SAY_TEXT, less what each
+/// title puts in front.
+pub fn say_most(game: u8) -> u64 { match game { 1 => 107, 3 => 120, _ => 149 } }
+
+/// Milliseconds before the same person is heard again.
+pub fn say_every(game: u8) -> u64 { match game { 1 => 660, 2 => 800, _ => 1000 } }
+
+/// One line, without control characters, spaces around it or more than the title takes.
+pub fn say_clean(text: str, game: u8) -> str {
+    let out = ""
+    let (at,count) = (0u64,0u64)
+    let most = say_most(game)
+    while at < text.len() && count < most {
+        let d = std.text.decode_char(text,at)
+        at += std.num.max(1,d.len)
+        let c = d.c
+        // Controls, marks that turn a line around, and private letters say nothing.
+        if c < 32 || (c >= 127 && c < 160) || (c >= 0x200e && c <= 0x200f) || (c >= 0x2028 && c <= 0x202e) ||
+           (c >= 0x2066 && c <= 0x2069) || (c >= 0xe000 && c <= 0xf8ff) || c == 0xfeff || c == 0xfffd { continue }
+        if out.is_empty() && c == 32 { continue }
+        out.push_char(c)
+        count += 1
+    }
+    out.trim()
+}
+
+/// Whether one who is dead or alive is heard by another. Counter-Strike keeps the two apart.
+pub fn say_heard(game: u8, speaker_dead: bool, listener_dead: bool) -> bool { game != 1 || speaker_dead == listener_dead }
+
+test "a typed line loses its controls and what is over the length, in any script" {
+    assert say_clean("  hello\n\tyou  ",1) == "helloyou"
+    assert say_clean("\u{202e}привет, 世界 ",0) == "привет, 世界"
+    assert say_clean(" \u{1} ",2) == ""
+    let long = ""
+    for _ in 0..200u64 { long.push("ж") }
+    assert say_clean(long,1).len() == 214 && say_clean(long,2).len() == 298
+    assert say_heard(1,true,true) && !say_heard(1,true,false) && !say_heard(1,false,true) && say_heard(0,true,false)
+}

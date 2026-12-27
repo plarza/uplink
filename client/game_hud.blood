@@ -1,0 +1,179 @@
+namespace gamerender
+
+// One instanced draw, with the display transform followed by 32 bytes per sprite.
+// Atlas cells are sampled from texel centre to texel centre to avoid edge bleed.
+priv const HUD_SOURCE: str = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct Sprite { float4 rect; uint cell, rgb; float fill, opacity; };
+struct Varying { float4 position [[position]]; float2 uv; half4 color; };
+vertex Varying hud_vertex(uint v [[vertex_id]], uint n [[instance_id]],
+                          constant Sprite *layout [[buffer(0)]]) {
+    Sprite s = layout[n + 1];
+    float2 t = float2(v & 1, v >> 1);
+    t.y = 1.0 - (1.0 - t.y) * s.fill;
+    float2 point = s.rect.xy + t * s.rect.zw;
+    float2 cell = float2(s.cell & 7, s.cell >> 3);
+    Varying o;
+    o.position = float4(point * layout[0].rect.xy + float2(-1, -1), 0, 1);
+    o.uv = (cell * 64 + 0.5 + t * 63) / 512;
+    // CS native-size rectangles use the high bit and an explicit texel origin.
+    if (s.cell & 0x80000000u) {
+        float2 origin = float2(s.cell & 1023, (s.cell >> 10) & 1023);
+        // Bit 29: a whole 16 texel letter, whatever size it is drawn.
+        float2 span = s.cell & 0x20000000u ? float2(16) : s.rect.zw;
+        o.uv = (origin + .5 + t * (span - 1)) / float2(1024,s.cell & 0x40000000u ? 1024 : 512);
+    }
+    half3 color = half3(s.rgb >> 16, (s.rgb >> 8) & 255, s.rgb & 255) / 255.0h;
+    o.color = half4(color, 1.0h) * half(s.opacity);
+    return o;
+}
+fragment half4 hud_fragment(Varying in [[stage_in]], texture2d<half> atlas [[texture(0)]]) {
+    constexpr sampler linearSampler(filter::linear, address::clamp_to_edge);
+    return atlas.sample(linearSampler, in.uv) * in.color;
+}
+"#
+
+@derive(Copy) struct Hud { words: Option<EtText> = .None, titles: [EtText;2], et_numbers: bool = false, et_map: u64, et_marks: [f32;128] = [0.0;128], arena: bool, tfc_sights: bool, atlas: mac.Obj, pipeline: mac.Obj, depth: mac.Obj }
+
+fn open_hud(device: mac.Obj, dir: str) -> Option<Hud> needs { mac.Sys, Metal } {
+    let map = std.num.parse_u64(mac.read_text(Metal.leaf(mac.text(dir)))) ?? 0
+    let game = map / 256
+    let .Some(data) = uplink.atlas_bytes("$dir/../hud/$game.rgba", 1048576) else { return .None }
+    let chart: Option<Vec<u8>> = if game == 2 { command_map(dir,map) } else { .None }
+    let ring: Option<Vec<u8>> = if game == 2 { uplink.atlas_bytes("$dir/../et/ring.rgba",524288) } else { .None }
+    let et = chart.is_some() && ring.is_some()
+    let side: u64 = if et { 1024 } else { 512 }
+    let err = mac.Out { raw: 0 }
+    let library = game_library(device,if et { ET_HUD_SOURCE } else { HUD_SOURCE },mut err)
+    let .Some(lib) = library else { return .None }
+    defer mac.Sys.release(lib)
+    let .Some(v) = mac.Sys.function(lib, mac.text(if et { "et_hud_vertex" } else { "hud_vertex" })) else { return .None }
+    defer mac.Sys.release(v)
+    let .Some(f) = mac.Sys.function(lib, mac.text(if et { "et_hud_fragment" } else { "hud_fragment" })) else { return .None }
+    defer mac.Sys.release(f)
+    let d = mac.Sys.new(mac.Sys.c_pipeline())
+    defer mac.Sys.release(d)
+    mac.Sys.set_vertex(d, v)
+    mac.Sys.set_fragment(d, f)
+    Metal.depth_format(d, 252)
+    let a = mac.Sys.slot(mac.Sys.attachments(d), 0)
+    mac.Sys.set_format(a, 80)
+    mac.Sys.set_blend(a, !et)
+    mac.Sys.set_src_rgb(a, 1)
+    mac.Sys.set_dst_rgb(a, if game == 1 || game == 3 { 1 } else { 5 })
+    mac.Sys.set_src_alpha(a, 1)
+    mac.Sys.set_dst_alpha(a, 5)
+    let .Some(pipe) = mac.Sys.pipeline(device, d, mut err) else { return .None }
+    let z = mac.Sys.new(Metal.depth_class())
+    defer mac.Sys.release(z)
+    Metal.compare(z, 7)
+    Metal.write_depth(z, false)
+    let .Some(depth) = Metal.state(device, z) else { mac.Sys.release(pipe); return .None }
+    let desc = mac.Sys.describe_texture(mac.Sys.c_texture(), 70, side, side, false)
+    mac.Sys.set_usage(desc, 1)
+    mac.Sys.set_storage(desc, 0)
+    let .Some(atlas) = mac.Sys.texture(device, desc) else {
+        mac.Sys.release(depth); mac.Sys.release(pipe); return .None
+    }
+    mac.Sys.fill(atlas, mac.Region { x: 0, y: 0, z: 0, w: 512, h: 512, d: 1 }, 0, data, 2048)
+    if et && chart is .Some(pixels) { mac.Sys.fill(atlas,mac.Region { x: 512,y: 0,z: 0,w: 512,h: 512,d: 1 },0,pixels,2048) }
+    if et && ring is .Some(pixels) { mac.Sys.fill(atlas,mac.Region { x: 0,y: 512,z: 0,w: 512,h: 256,d: 1 },0,pixels,2048) }
+    let marks: [f32;128] = [-1.0;128]
+    if et {
+        if uplink.atlas_bytes("$dir/../et/pins.rgba",524288) is .Some(pixels) { mac.Sys.fill(atlas,mac.Region { x: 0,y: 768,z: 0,w: 512,h: 256,d: 1 },0,pixels,2048) }
+        if uplink.atlas_bytes("$dir/../et/$map.marks",512) is .Some(raw) { for i in 0..128u64 { marks[i] = std.f32.from_bits(std.bytes.load_u32_le(raw,4*i)) } }
+    }
+    let numbers = if et && ring is .Some(pixels) { pixels[524287] == 255 } else { false }
+    let words: Option<EtText> = if et { EtText.open(device,dir) } else { .None }
+    let blank = EtText { sheet: atlas, letters: [0;285], size: 0.0 }
+    .Some(Hud { words, titles: if words is .Some(t) { t.titles(dir) } else { [blank,blank] }, et_numbers: numbers, et_map: if et { map } else { 0 }, et_marks: marks, tfc_sights: game == 3 && data[(7*64*512+6*64)*4] != 0, arena: game == 0 && data[(64*512+7*64)*4] == 255, atlas, pipeline: pipe, depth })
+}
+
+fn close_hud(h: Hud) needs { mac.Sys } {
+    if h.words is .Some(t) { mac.Sys.release(t.sheet) }
+    mac.Sys.release(h.atlas)
+    mac.Sys.release(h.pipeline)
+    mac.Sys.release(h.depth)
+}
+
+// Positions use a top-left origin on the bottom edge, with negative y above it.
+fn sprite(mut b: std.bytes.Bytes, cell: u32, x: f32, y: f32, w: f32, h: f32, rgb: u32, fill: f32, opacity: f32) {
+    vector(mut b, x, y, w, h)
+    b.push_u32_le(cell); b.push_u32_le(rgb)
+    b.push_u32_le(fill.to_bits()); b.push_u32_le(opacity.to_bits())
+}
+
+fn digits(mut b: std.bytes.Bytes, value: u16, right: f32, y: f32, w: f32, h: f32, color: u32) {
+    let n = value.to_u32()
+    let x = right
+    loop {
+        x -= w
+        sprite(mut b, n % 10, x, y, w, h, color, 1.0, 1.0)
+        n = n / 10
+        if n == 0 { break }
+    }
+}
+
+priv fn gold_hud(mut b: std.bytes.Bytes, width: f32, p: wire.GamePlayer, tf: bool) {
+    let color: u32 = if tf { 0xffa000 } else { 0xffb000 }
+    let hp: u32 = if p.health <= 25 { 0xff2020 } else { color }
+    let cross: f32 = if tf { 32.0 } else { 24.0 }
+    let suit: f32 = if tf { 40.0 } else { 24.0 }
+    sprite(mut b, 10, 8.0, -24.0 - cross * 0.5, cross, cross, hp, 1.0, 1.0)
+    digits(mut b, p.health, 12.0 + cross + 60.0, -36.0, 20.0, 24.0, hp)
+    sprite(mut b, 13, 88.0 + cross, -44.0, 2.0, 40.0, color, 1.0, 0.5)
+    let x = 104.0 + cross
+    sprite(mut b, 11, x, -24.0 - suit * 0.5, suit, suit, color, 1.0, 1.0)
+    if p.armor > 0 {
+        sprite(mut b, 12, x, -24.0 - suit * 0.5, suit, suit, color, std.f32.min(1.0, p.armor.to_f32() / 100.0), 1.0)
+    }
+    digits(mut b, p.armor, x + suit + 64.0, -36.0, 20.0, 24.0, color)
+    if p.weapon > 1 && p.weapon <= 28 && !(tf && (p.weapon == 15 || p.weapon == 17 || p.weapon == 18)) {
+        let ammo: u32 = if p.flags & 2048 != 0 { 0xffffff } else if p.ammo == 0 { 0xff2020 } else { color }
+        digits(mut b, p.ammo, width - 40.0, -36.0, 20.0, 24.0, ammo)
+        sprite(mut b, 16 + p.weapon.to_u32(), width - 32.0, -36.0, 24.0, 24.0, ammo, 1.0, 1.0)
+    }
+    if p.flags & 128 != 0 { sprite(mut b, 14, 8.0, -112.0, 64.0, 64.0, 0xff4000, 1.0, 1.0) }
+    if p.flags & 32768 != 0 { sprite(mut b, 15, 72.0, -112.0, 64.0, 64.0, 0x80ff40, 1.0, 1.0) }
+}
+
+priv fn territory_hud(mut b: std.bytes.Bytes, width: f32, p: wire.GamePlayer) {
+    let hp: u32 = if p.health <= 25 { 0xff3030 } else { 0xffffff }
+    sprite(mut b, 63, 8.0, -104.0, 12.0, 96.0, 0x101010, 1.0, 0.8)
+    sprite(mut b, 63, 10.0, -102.0, 8.0, 92.0, 0xe03530, std.f32.min(1.0, p.health.to_f32() / 100.0), 0.9)
+    sprite(mut b, 10, 24.0, -32.0, 24.0, 24.0, hp, 1.0, 1.0)
+    digits(mut b, p.health, 96.0, -32.0, 16.0, 24.0, hp)
+    if p.role >= 1 && p.role <= 5 {
+        sprite(mut b, 48 + p.role.to_u32(), 28.0, -88.0, 48.0, 48.0, 0xffffff, 1.0, 1.0)
+    }
+    if p.armor > 0 {
+        sprite(mut b, 11, 104.0, -32.0, 24.0, 24.0, 0x90c0ff, 1.0, 1.0)
+        digits(mut b, p.armor, 176.0, -32.0, 16.0, 24.0, 0x90c0ff)
+    }
+    if p.weapon > 0 && p.weapon <= 24 {
+        let tint: u32 = if p.flags & 2048 != 0 { 0xffb000 } else { 0xffffff }
+        sprite(mut b, 16 + p.weapon.to_u32(), width - 112.0, -84.0, 96.0, 48.0, tint, 1.0, 1.0)
+        if p.weapon != 1 { digits(mut b, p.ammo, width - 16.0, -36.0, 20.0, 28.0, tint) }
+    }
+}
+
+fn draw_hud(hud: Hud, mut b: std.bytes.Bytes, e: mac.Obj, w: f32, h: f32, game: u8, p: wire.GamePlayer, tick: u32, icons: u8, scoped: bool, glow: TfcLamp, look: EtLook, wide: u64 = 0, zoom: f32 = 5.159) needs { mac.Sys, Metal } {
+    if p.health == 0 || game > 3 || w <= 0.0 || h <= 0.0 { return }
+    let scale = if game == 3 || game == 1 { cs_hud_scale(w,h) } else { std.f32.min(w / 640.0, h / 480.0) }
+    let width = w / scale
+    b.clear()
+    sprite(mut b, 0, 2.0 / width, -2.0 * scale / h, 0.0, 0.0, 0, 0.0, 0.0)
+    if game == 0 { q3_fields(mut b,width,h/scale,p,tick,hud.arena,icons) }
+    else if game == 1 { cs_compass(mut b,width,h/scale,p) }
+    else if game == 2 { if scoped && wire.et_zoom(p.weapon) <= 1.0 { et_binoculars(mut b,width,h/scale) }; et_status(mut b, width, p,hud.et_numbers,look); et_compass(mut b,width,h/scale,p,hud.et_map,hud.et_marks,scoped,look,wide,if game == 2 { std.perf.now_ns() } else { 0 },zoom) }
+    else {
+        tfc_hud(mut b, width, p, glow)
+        if hud.tfc_sights { tfc_sight(mut b,width,h/scale,p); tfc_column(mut b,h/scale,glow); tfc_picks(mut b,width,glow) }
+    }
+    mac.Sys.use_pipeline(e, hud.pipeline)
+    Metal.use_depth(e, hud.depth)
+    mac.vertex_bytes(e, b, b.len(), 0)
+    mac.Sys.use_texture(e, .Some(hud.atlas), 0)
+    mac.Sys.draw(e, 4, 0, 4, b.len() / 32 - 1, 0)
+}

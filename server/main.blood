@@ -14,7 +14,7 @@ priv const HELP: str = "uplinkd: an Uplink server
   --no-router              do not ask the router to open the port
 "
 
-priv struct Args { verb: str = "run", dir: str = "", port: u16 = 9987, name: str = "", address: str = "", router: bool = true, admin: bool = false, bad: str = "" }
+priv struct Args { verb: str = "run", map: u16 = wire.NO_MAP, dir: str = "", port: u16 = 9987, name: str = "", address: str = "", router: bool = true, admin: bool = false, trace_matches: bool = false, bad: str = "" }
 
 priv fn read_args() -> Args needs { std.sys.Env } {
     let a = Args { dir: std.sys.Env.var("UPLINK_DIR") ?? "uplink-data" }
@@ -26,6 +26,8 @@ priv fn read_args() -> Args needs { std.sys.Env } {
         match w {
             "run" | "invite" | "help" => a.verb = w
             "--help" | "-h" => a.verb = "help"
+            "--trace-matches" => a.trace_matches = true
+            "--match" => { a.verb = "match"; a.map = (std.num.parse_u64(next) ?? 65535).to_u16(); i += 1 }
             "--admin" => a.admin = true
             "--no-router" => a.router = false
             "--dir" => { a.dir = next; i += 1 }
@@ -40,10 +42,10 @@ priv fn read_args() -> Args needs { std.sys.Env } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, MatchOS, std.tasks.PoolTasks } {
         let a = read_args()
         if !a.bad.is_empty() { std.sys.Stdio.eprintln("uplinkd: ${a.bad}"); return 2 }
-        let done: Option<str> = match a.verb { "help" => { let _ = try std.sys.Stdio.write_out(HELP); .None }, "invite" => invite(a), _ => run(a) }
+        let done: Option<str> = match a.verb { "help" => { let _ = try std.sys.Stdio.write_out(HELP); .None }, "invite" => invite(a), "match" => play_match(a.map, a.dir, a.trace_matches), _ => run(a) }
         if done is .Some(why) { std.sys.Stdio.eprintln("uplinkd: $why"); return 1 }
         0
     }
@@ -97,7 +99,7 @@ priv fn open_socket(family: std.sys.IpFamily, port: u16) -> std.os.Fd needs { st
     fd
 }
 
-priv fn run(a: Args) -> Option<str> needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Signals, std.sys.Dns, std.sys.Env, std.tasks.Tasks, std.os.Libc } {
+priv fn run(a: Args) -> Option<str> needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Signals, std.sys.Dns, std.sys.Env, std.tasks.Tasks, std.sys.Process, MatchOS, std.os.Libc } {
     let made = try { std.sys.Fs.make_dir_all("${a.dir}/keys")?; true } catch { _ => false }
     if !made { return .Some("cannot make ${a.dir}") }
     let first = false
@@ -114,6 +116,7 @@ priv fn run(a: Args) -> Option<str> needs { std.sys.Fs, std.sys.Stdio, std.sys.R
     saved.server.platform = if std.os.target() is .Linux { "Linux" } else { "macOS" }
     saved.server.started = (std.sys.Clock.wall().ns / 1000000000).to_u64()
     let core = Core.new(a.dir, move saved) catch { wire.Bad { why } => return .Some(why) }
+    core.library = library_roots(a.dir)
     core.keep(0)
     let fd4 = open_socket(.V4, a.port) catch { _ => return .Some("UDP port ${a.port} is taken") }
     defer std.sys.Net.close_quiet(move fd4)
@@ -121,6 +124,7 @@ priv fn run(a: Args) -> Option<str> needs { std.sys.Fs, std.sys.Stdio, std.sys.R
     let fd6 = open_socket(.V6, a.port) catch { _ => std.sys.Net.socket(.V4, .Datagram) catch { _ => return .Some("no sockets") } }
     defer std.sys.Net.close_quiet(move fd6)
     std.sys.Stdio.eprintln("uplinkd: '${core.saved.server.name}' is listening on UDP port ${a.port}")
+    std.sys.Stdio.eprintln(library_line(core.library))
     let token = ""
     if first { token = make_key(a.dir) }
     let shown = core.saved.clone()
@@ -129,12 +133,18 @@ priv fn run(a: Args) -> Option<str> needs { std.sys.Fs, std.sys.Stdio, std.sys.R
     defer { let _ = try std.sys.Signals.close(move stop) }
     let quit = std.sync.Channel.new<bool>(1)
     let why: Option<str> = .None
+    let cpu = reserve_cpu()
+    let jobs = std.sync.Channel.new<Launch>(256)
     scope {
+        let launches = fork { launcher(jobs, a.dir, cpu, a.trace_matches) }
         let watch = fork { mapper(a, shown, token, quit) }
-        why = serve(mut core, stop, fd4, fd6)
+        why = serve(mut core, stop, fd4, fd6, jobs)
+        if !jobs.is_closed() { std.sync.Channel.close(jobs) }
         std.sync.Channel.close(quit)
+        launches.join_ok()
         watch.join_ok()
     }
+    std.sync.Channel.release(move jobs)
     std.sync.Channel.release(move quit)
     why
 }
@@ -154,7 +164,7 @@ priv fn mapper(a: Args, s: Saved, token: str, quit: std.sync.Channel<bool>) need
     }
 }
 
-priv fn serve(mut core: Core, stop: std.sys.SignalWatcher, fd4: std.os.Fd, fd6: std.os.Fd) -> Option<str> needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Signals } {
+priv fn serve(mut core: Core, stop: std.sys.SignalWatcher, fd4: std.os.Fd, fd6: std.os.Fd, jobs: std.sync.Channel<Launch>) -> Option<str> needs { MatchOS, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Signals } {
     let poll = std.sys.Poll.open() catch { _ => return .Some("no poller") }
     defer { let _ = try std.sys.Poll.close(mut poll) }
     let read = std.sys.Interest.of(.Readable)
@@ -163,6 +173,8 @@ priv fn serve(mut core: Core, stop: std.sys.SignalWatcher, fd4: std.os.Fd, fd6: 
     if std.sys.Signals.poll_fd(stop) is .Some(s) { let _ = try std.sys.Poll.register_fd(mut poll, s, std.sys.Token { raw: 1 }, read) }
     let events: Vec<std.sys.PollEvent> = []
     let got = std.bytes.Bytes.with_capacity(65536)
+    let games: Vec<Match> = []
+    let packet = std.bytes.Bytes.with_capacity(2048)
     let wait: u64 = 0
     loop {
         events.clear()
@@ -170,14 +182,19 @@ priv fn serve(mut core: Core, stop: std.sys.SignalWatcher, fd4: std.os.Fd, fd6: 
         let stopped = false
         // Only so many at a time, so that everything else has its turn; what is left wakes the next look.
         for e in events {
+            if e.token.raw >= 1024 { for m in mut games { if m.map.to_u64() + 1024 == e.token.raw { m.ready = true; break } }; continue }
             if e.token.raw == 1 { stopped = (std.sys.Signals.try_recv(stop) catch { _ => .None }).is_some(); continue }
-            for _ in 0..1024u64 {
+            // One full lobby per socket before revisiting timers, worker
+            // control and the other address family under continuous traffic.
+            for _ in 0..wire.MAP_CAP {
                 let more = if e.token.raw == 4 { hear(mut core, fd4, mut got) } else { hear(mut core, fd6, mut got) }
                 if !more { break }
                 if core.out.len() > 64 { post(mut core, fd4, fd6) }
             }
         }
         if stopped {
+            for m in games { m.stop(mut poll) }
+            std.sync.Channel.close(jobs)
             core.close(std.sys.Clock.now())
             post(mut core, fd4, fd6)
             // Until everyone has heard it, or a quarter of a second has gone.
@@ -190,8 +207,13 @@ priv fn serve(mut core: Core, stop: std.sys.SignalWatcher, fd4: std.os.Fd, fd6: 
             }
             return .None
         }
-        wait = core.tick(std.sys.Clock.now())
+        let turn = std.sys.Clock.now()
+        wait = core.tick(turn)
         post(mut core, fd4, fd6)
+        matches(mut games, jobs, mut core, mut poll, mut packet, mut wait)
+        post(mut core, fd4, fd6)
+        // Deadlines were measured before packet encryption and UDP writes.
+        if wait != 0 { wait -= std.num.min(wait, wire.since(std.sys.Clock.now(), turn)) }
     }
 }
 

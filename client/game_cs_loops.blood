@@ -1,0 +1,81 @@
+namespace audio
+
+// The original mono PCM stays at source rate until audible. The voice mixer
+// has its own ring and runs before any of these samples are interpolated.
+pub struct CsLoop {
+    pcm: Vec<u8> = [], start: u64 = 0, step: u64 = 1, count: u64 = 0, rate: u64 = 0, phase: u64 = 0
+    left: f32 = 0.0, right: f32 = 0.0, l: f32 = 0.0, r: f32 = 0.0
+}
+
+pub fn cs_loop(move wav: Vec<u8>) -> CsLoop {
+    if wav.len() < 44 || std.bytes.load_u16_le(wav,22) != 1 { return CsLoop {} }
+    let rate = std.bytes.load_u32_le(wav,24).to_u64()
+    let step = std.bytes.load_u16_le(wav,32).to_u64()
+    if rate < 8000 || rate > 48000 || (step != 1 && step != 2) { return CsLoop {} }
+    let pos = 12u64
+    while pos+8 <= wav.len() {
+        let size = std.bytes.load_u32_le(wav,pos+4).to_u64()
+        if size > wav.len()-pos-8 { break }
+        if std.bytes.load_u32_le(wav,pos) == 0x61746164 {
+            if size < step { break }
+            return CsLoop { pcm: move wav,start: pos+8,count: size/step,step,rate }
+        }
+        pos += 8+size+size%2
+    }
+    CsLoop {}
+}
+
+fn cs_levels(mut loops: Vec<CsLoop>, levels: [(u64,f32,f32)]) -> bool {
+    let active = false
+    for s in mut loops {
+        s.left = 0.0; s.right = 0.0
+        if s.l != 0.0 || s.r != 0.0 { active = true }
+    }
+    for level in levels {
+        let i = level.0
+        if i >= loops.len() || loops[i].pcm.is_empty() { continue }
+        // Emitters of one recording add up, as channels of their own would.
+        loops[i].left += level.1
+        loops[i].right += level.2
+        active = true
+    }
+    active
+}
+
+fn CsLoop.sample(s: CsLoop, i: u64) -> f32 {
+    let offset = s.start+i*s.step
+    if s.step == 1 { (s.pcm[offset].to_f32()-128.0)/128.0 }
+    else { std.bytes.load_u16_le(s.pcm,offset).to_i16().to_f32()/32768.0 }
+}
+
+fn cs_mix(mut loops: Vec<CsLoop>, mut out: Vec<f32>, gain: f32) -> bool {
+    let active = false
+    for s in mut loops {
+        if s.pcm.is_empty() || (s.left == 0.0 && s.right == 0.0 && s.l == 0.0 && s.r == 0.0) { continue }
+        let len = s.count
+        let dl = (s.left-s.l)/PIECE.to_f32()
+        let dr = (s.right-s.r)/PIECE.to_f32()
+        for i in 0..PIECE {
+            let n = s.phase/48000
+            let frac = (s.phase%48000).to_f32()/48000.0
+            let x = s.sample(n)
+            let v = (x+(s.sample((n+1)%len)-x)*frac)*gain
+            s.l += dl; s.r += dr
+            out[2*i] += v*s.l; out[2*i+1] += v*s.r
+            s.phase = (s.phase+s.rate)%(len*48000)
+        }
+        s.l = s.left; s.r = s.right
+        if s.l != 0.0 || s.r != 0.0 { active = true }
+    }
+    active
+}
+
+test "CS ambience interpolates source PCM, pans and fades on departure" {
+    let loops: Vec<CsLoop> = [CsLoop { pcm: [0,255],count: 2,rate: 11025 }]
+    let mix = Vec.filled(PIECE*2,0.0f32)
+    assert cs_levels(mut loops,[(0u64,1.0f32,0.0f32)])
+    assert cs_mix(mut loops,mut mix,1.0)
+    assert mix[0] < 0.0 && mix[1] == 0.0 && mix[6] > 0.0
+    assert cs_levels(mut loops,[])
+    assert !cs_mix(mut loops,mut mix,1.0)
+}

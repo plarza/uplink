@@ -1,0 +1,85 @@
+namespace uplink
+
+priv fn cs_heard(orders: Vec<audio.Order>, want: str) -> u64 {
+    let n: u64 = 0
+    for o in orders { if o is .Tone { name, .. } { if name.starts_with("cs/$want") { n += 1 } } }
+    n
+}
+priv fn cs_loud(orders: Vec<audio.Order>, want: str) -> f32 {
+    for o in orders { if o is .Tone { name, left, right, .. } { if name.starts_with("cs/$want") { return (left+right)*0.5 } } }
+    0.0
+}
+
+test "CS guns carry as far as the original's and only you hear your hands" {
+    let me = wire.GamePlayer { id: 1, health: 100, weapon: 3, ammo: 30, flags: 1 }
+    let far = wire.GamePlayer { id: 2, health: 100, weapon: 3, ammo: 30, flags: 1, y: 1250.0 }
+    let quiet = wire.GamePlayer { id: 3, health: 100, weapon: 4, ammo: 30, flags: 4097, y: 750.0 }
+    let old = wire.GameFrame { tick: 4, players: [me,far,quiet] }
+    let now = old.clone(); now.tick = 8
+    now.players[1].ammo = 29; now.players[2].ammo = 29
+    let r = CsEars {}
+    let orders: Vec<audio.Order> = []
+    cs_events(mut orders,mut r,cs_ear(me),old,now)
+    // An AK fades to nothing at 2500 units, a silenced M4 at 714.
+    assert std.f32.abs(cs_loud(orders,"weapons/ak47-1")-0.5) < 0.01 && cs_heard(orders,"weapons/m4a1") == 0
+    old = now.clone(); now.tick = 12
+    for p in mut now.players { p.flags |= 2048|128 }
+    orders.clear()
+    cs_events(mut orders,mut r,cs_ear(me),old,now)
+    assert cs_heard(orders,"weapons/ak47_clipout") == 1 && orders.len() == 1
+}
+
+test "CS feet are silent at a walk, step every 0.3 seconds and land by how far they fell" {
+    let me = wire.GamePlayer { id: 1, health: 100, weapon: 1, flags: 1, vx: 250.0 }
+    let r = CsEars {}
+    let e = cs_ear(me)
+    let orders: Vec<audio.Order> = []
+    let old = wire.GameFrame { tick: 0, players: [me] }
+    for i in 1..65u32 { let now = old.clone(); now.tick = 4*i; cs_events(mut orders,mut r,e,old,now); old = move now }
+    // Two seconds: the first at 0.4, then every 0.3.
+    assert cs_heard(orders,"player/pl_step") == 6 && cs_loud(orders,"player/pl_step") == 0.5
+    orders.clear()
+    old.players[0].vx = 130.0
+    for i in 65..129u32 { let now = old.clone(); now.tick = 4*i; cs_events(mut orders,mut r,e,old,now); old = move now }
+    assert orders.is_empty()
+    old.players[0].flags = 0; old.players[0].vz = -400.0
+    let now = old.clone(); now.tick += 4; now.players[0].flags = 1; now.players[0].vz = 0.0
+    cs_events(mut orders,mut r,e,old,now)
+    assert cs_heard(orders,"player/pl_step") == 1 && cs_loud(orders,"player/pl_step") == 0.85
+}
+
+test "CS wounds, deaths and drawing a gun sound once each" {
+    let me = wire.GamePlayer { id: 1, health: 100, armor: 100, weapon: 5, ammo: 10, flags: 1 }
+    let old = wire.GameFrame { tick: 4, players: [me] }
+    let now = old.clone(); now.tick = 8; now.players[0].armor = 90; now.players[0].health = 95
+    let r = CsEars {}
+    let e = cs_ear(me)
+    let orders: Vec<audio.Order> = []
+    cs_events(mut orders,mut r,e,old,now)
+    assert cs_heard(orders,"player/bhit_kevlar-1") == 1 && cs_heard(orders,"weapons/bullet_hit") == 1
+    old = now.clone(); now.tick = 12; now.players[0].ammo = 9
+    orders.clear()
+    cs_events(mut orders,mut r,e,old,now)
+    assert cs_heard(orders,"weapons/awp1") == 1 && r.due.len() == 3
+    for i in 0..64u32 { old = now.clone(); now.tick = 16+4*i; cs_events(mut orders,mut r,e,old,now) }
+    assert cs_heard(orders,"weapons/bolt") == 3 && r.due.is_empty()
+    old = now.clone(); now.tick += 4; now.players[0].health = 0
+    orders.clear()
+    cs_events(mut orders,mut r,e,old,now)
+    assert cs_heard(orders,"player/die")+cs_heard(orders,"player/death6") == 1
+}
+
+test "CS doors start and stop, and glass breaks once" {
+    let r = CsEars { knocks: cs_knocks("3 doors/doormove1 doors/doorstop2 - 0 0 0\n4 - - glass 100 0 0\nbad line") }
+    assert r.knocks.len() == 2
+    let me = wire.GamePlayer { id: 1, health: 100, weapon: 1, flags: 1 }
+    let old = wire.GameFrame { tick: 4, players: [me], movers: [wire.MoverState { id: 3, phase: 0.0 },wire.MoverState { id: 4, phase: 0.0 }] }
+    let now = old.clone(); now.tick = 8; now.movers[0].rate = 0.5; now.movers[1].broken = true
+    let orders: Vec<audio.Order> = []
+    cs_events(mut orders,mut r,cs_ear(me),old,now)
+    assert cs_heard(orders,"doors/doormove1") == 1 && cs_heard(orders,"debris/bustglass") == 1 && orders.len() == 2
+    old = now.clone(); now.tick = 12; now.movers[0].rate = 0.0
+    orders.clear()
+    cs_events(mut orders,mut r,cs_ear(me),old,now)
+    assert cs_heard(orders,"doors/doorstop2") == 1 && orders.len() == 1
+}

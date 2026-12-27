@@ -1,0 +1,274 @@
+/// Water and ladders, as PM_WaterMove and PM_LadderMove have them.
+namespace wire
+
+// One climbable face, and the box of the brush it belongs to.
+struct EtLadder { n: Axis3, lo: Axis3, hi: Axis3 }
+// Scenery the client keeps in motion.
+@derive(Copy)
+pub struct EtProp { pub x: f32, pub y: f32, pub z: f32, pub yaw: f32, pub model: u8 }
+
+/// Records of kind, count and four floats a row: 32 is a brush of water by its
+/// planes, 8 a ladder by its face, low corner and high corner, 16 a mounted gun,
+/// 64 a waving flag.
+pub fn Terrain.et_places(mut t: Terrain, data: [u8]) fails { Bad } {
+    let at = 0u64
+    let water: Vec<LiquidBrush> = []
+    let ladders: Vec<EtLadder> = []
+    let mounts: Vec<EtMount> = []
+    let props: Vec<EtProp> = []
+    while at < data.len() {
+        if data.len()-at < 8 { fail Bad { why: "short ET place" } }
+        let kind = std.bytes.load_u32_le(data,at)
+        let n = std.bytes.load_u32_le(data,at+4).to_u64()
+        at += 8
+        if n < 3 || n > (data.len()-at)/16 || !(kind == 32 || ((kind == 8 || kind == 16 || kind == 64) && n == 3)) { fail Bad { why: "invalid ET place" } }
+        let rows: Vec<LiquidPlane> = []
+        for _ in 0..n {
+            for j in 0..4u64 { if !(std.f32.abs(scalar3(data,at+4*j)) <= 1048576.0) { fail Bad { why: "invalid ET place" } } }
+            rows.push(LiquidPlane { n: xyz(scalar3(data,at),scalar3(data,at+4),scalar3(data,at+8)), d: scalar3(data,at+12) })
+            at += 16
+        }
+        if kind == 64 {
+            props.push(EtProp { x: rows[0].n.x, y: rows[0].n.y, z: rows[0].n.z, yaw: rows[0].d, model: std.f32.clamp(rows[1].n.x,0.0,255.0).to_u8() })
+        } else if kind == 16 {
+            let (a,b) = (rows[0],rows[1])
+            mounts.push(EtMount { x: a.n.x, y: a.n.y, z: a.n.z, yaw: a.d, harc: b.n.x, varc: b.n.y, high: b.n.z != 0.0 })
+        } else if kind == 8 { ladders.push(EtLadder { n: rows[0].n, lo: rows[1].n, hi: rows[2].n }) }
+        else { water.push(LiquidBrush { kind, sides: move rows }) }
+    }
+    t.liquids = move water
+    t.ladders = move ladders
+    t.mounts = move mounts
+    t.props = move props
+}
+
+/// 0 dry, 1 feet, 2 waist, 3 over the eyes.
+pub fn Terrain.et_depth(t: Terrain, b: Body) -> u8 {
+    if t.liquids.is_empty() || t.q3_contents(xyz(b.x,b.y,b.z+1.0)) == 0 { return 0 }
+    let eye = b.eye(2)-b.z
+    if t.q3_contents(xyz(b.x,b.y,b.z+eye*0.5)) == 0 { 1 }
+    else if t.q3_contents(xyz(b.x,b.y,b.z+eye)) == 0 { 2 } else { 3 }
+}
+
+pub fn Terrain.et_wet(t: Terrain, x: f32, y: f32, z: f32) -> bool { !t.liquids.is_empty() && t.q3_contents(xyz(x,y,z)) != 0 }
+
+/// How far along its path something goes into water from the air, 1 if never.
+pub fn Terrain.et_plunge(t: Terrain, a: GameShot) -> f32 {
+    let first: f32 = 1.0
+    if t.et_wet(a.x,a.y,a.z) { return first }
+    let (p,d) = (xyz(a.x,a.y,a.z),xyz(a.vx,a.vy,a.vz))
+    for brush in t.liquids {
+        let (enter,leave): (f32,f32) = (0.0,first)
+        for side in brush.sides {
+            let (gap,rate) = (side.n.dot(p)-side.d,side.n.dot(d))
+            if gap > 0.0 && rate >= 0.0 { leave = -1.0; break }
+            if rate < 0.0 { enter = std.f32.max(enter,-gap/rate) }
+            else if rate > 0.0 { leave = std.f32.min(leave,-gap/rate) }
+        }
+        if enter < leave { first = enter }
+    }
+    first
+}
+
+/// The surface of the water above a place inside it.
+pub fn Terrain.et_brim(t: Terrain, x: f32, y: f32, z: f32) -> f32 {
+    let (p,top) = (xyz(x,y,z),z)
+    for brush in t.liquids {
+        let (inside,up): (bool,f32) = (true,4096.0)
+        for side in brush.sides {
+            let gap = side.n.dot(p)-side.d
+            if gap > 0.0 { inside = false; break }
+            if side.n.z > 0.0 { up = std.f32.min(up,-gap/side.n.z) }
+        }
+        if inside { top = std.f32.max(top,z+up) }
+    }
+    top
+}
+
+// The ladder face met on the way, and how far off it is.
+priv fn Terrain.et_rung(t: Terrain, p: Axis3, way: Axis3, height: f32) -> Option<(Axis3,f32)> {
+    let h = t.sweep(p,way,18.0,height)
+    if h.inside || h.f >= 1.0 { return .None }
+    let q = p.along(way,h.f)
+    for l in t.ladders {
+        if l.n.dot(h.n) < 0.99 { continue }
+        if q.x-19.0 > l.hi.x || q.x+19.0 < l.lo.x || q.y-19.0 > l.hi.y || q.y+19.0 < l.lo.y || q.z-1.0 > l.hi.z || q.z+height+1.0 < l.lo.z { continue }
+        return .Some((h.n,h.f))
+    }
+    .None
+}
+
+/// Whether a line meets a door before anything else.
+pub fn Terrain.et_doorway(t: Terrain, a: GameShot) -> bool {
+    if t.movers.is_empty() { return false }
+    let f = t.ray(a.x,a.y,a.z,a.vx,a.vy,a.vz)
+    if f >= 1.0 { return false }
+    let .Some(i) = t.mover_hit(a,f) else { return false }
+    t.movers[i].kind == 15
+}
+
+/// Whether the first face along a line is one to climb.
+pub fn Terrain.et_climbable(t: Terrain, a: GameShot) -> bool {
+    if t.ladders.is_empty() { return false }
+    let (p,d) = (xyz(a.x,a.y,a.z),xyz(a.vx,a.vy,a.vz))
+    let h = t.sweep(p,d,0.0,0.0)
+    if h.inside || h.f >= 1.0 { return false }
+    let q = p.along(d,h.f)
+    for l in t.ladders {
+        if l.n.dot(h.n) > 0.99 && q.x > l.lo.x-1.0 && q.x < l.hi.x+1.0 && q.y > l.lo.y-1.0 && q.y < l.hi.y+1.0 && q.z > l.lo.z && q.z < l.hi.z { return true }
+    }
+    false
+}
+
+priv fn Axis3.pushed(v: Axis3, wish: Axis3, limit: f32, rate: f32) -> Axis3 {
+    let speed = std.f32.sqrt(wish.dot(wish))
+    if speed == 0.0 { return v }
+    let dir = wish.scale(1.0/speed)
+    let most = std.f32.min(speed,limit)
+    let add = most-v.dot(dir)
+    if add <= 0.0 { v } else { v.along(dir,std.f32.min(add,rate*most/128.0)) }
+}
+
+priv fn Axis3.slowed(v: Axis3, drop: f32) -> Axis3 { v.scale(std.f32.max(0.0,1.0-drop/128.0)) }
+
+/// One tick of an ET soldier, wherever it is.
+pub fn Terrain.et_walk(t: Terrain, mut b: Body, yaw: f32, pitch: f32, buttons: u16, speed: f32) {
+    let forward: f32 = if buttons&1 != 0 { 1.0 } else if buttons&2 != 0 { -1.0 } else { 0.0 }
+    let right: f32 = if buttons&8 != 0 { 1.0 } else if buttons&4 != 0 { -1.0 } else { 0.0 }
+    let (jump,duck) = (buttons&16 != 0,buttons&32 != 0)
+    let depth = t.et_depth(b)
+    let a = yaw.to_f64()*0.017453292519943295
+    let (c,s) = (std.f64.cos(a).to_f32(),std.f64.sin(a).to_f32())
+    let e = pitch.to_f64()*0.017453292519943295
+    let (level,rise) = (std.f64.cos(e).to_f32(),std.f64.sin(e).to_f32())
+    let p = xyz(b.x,b.y,b.z)
+    let v = xyz(b.vx,b.vy,b.vz)
+    let height = b.height(2)
+    if !t.ladders.is_empty() && !b.et_prone {
+        let flat = xyz(c,s,0.0)
+        let reach: f32 = if b.ground { 1.0 } else { 48.0 }
+        if t.et_rung(p,flat.scale(reach),height) is .Some((n,f)) {
+            let (held,pull) = (true,false)
+            if !b.ground && f*reach > 1.0 {
+                held = t.et_rung(p,n.scale(-reach),height).is_some()
+                pull = held
+            }
+            if b.ground && forward <= 0.0 { held = false }
+            if held { t.et_climb(mut b,p,v,n,flat,forward,right,rise,speed,pull,height); return }
+        }
+    }
+    if depth > 1 {
+        if depth == 2 {
+            // PM_CheckWaterJump: a ledge ahead and air above it.
+            let spot = p.along(xyz(c,s,0.0),30.0)
+            let wall = t.sweep(xyz(spot.x,spot.y,b.z+28.0),xyz(0.0,0.0,0.0),0.0,0.0).inside
+            let open = !t.sweep(xyz(spot.x,spot.y,b.z+44.0),xyz(0.0,0.0,0.0),0.0,0.0).inside && t.q3_contents(xyz(spot.x,spot.y,b.z+44.0)) == 0
+            if wall && open && forward > 0.0 {
+                b.vx = c*level*200.0; b.vy = s*level*200.0; b.vz = 350.0; b.ground = false
+                let m = t.slide(p,xyz(b.vx,b.vy,b.vz),18.0,height,1.0/128.0)
+                b.x = m.p.x; b.y = m.p.y; b.z = m.p.z
+                return
+            }
+        }
+        let floor = t.sweep(p,xyz(0.0,0.0,-0.25),18.0,height)
+        v = v.slowed(depth.to_f32())
+        let up: f32 = if jump { 1.0 } else if duck && !b.et_prone { -1.0 } else { 0.0 }
+        let keys = std.f32.sqrt(forward*forward+right*right+up*up)
+        let wish = if keys == 0.0 { xyz(0.0,0.0,-60.0) }
+            else { xyz(c*level*forward+s*right,s*level*forward-c*right,rise*forward+up).scale(speed/keys) }
+        v = v.pushed(wish,160.0,4.0)
+        if floor.n.z >= 0.7 && v.dot(floor.n) < 0.0 {
+            let was = std.f32.sqrt(v.dot(v))
+            v = v.along(floor.n,-v.dot(floor.n))
+            let now = std.f32.sqrt(v.dot(v))
+            if now > 0.0 { v = v.scale(was/now) }
+        }
+        let m = t.slide(p,v,18.0,height,1.0/128.0)
+        b.duck = duck; b.held = jump
+        b.ground = t.sweep(m.p,xyz(0.0,0.0,-0.25),18.0,b.height(2)).n.z >= 0.7
+        b.x = m.p.x; b.y = m.p.y; b.z = m.p.z; b.vx = m.v.x; b.vy = m.v.y; b.vz = m.v.z
+        return
+    }
+    if depth == 1 {
+        // Up to the knees a sprint is held to 267, and the water drags a little.
+        b.vx *= 0.9921875; b.vy *= 0.9921875
+        if !b.ground { b.vz *= 0.9921875 }
+    }
+    t.run_body(mut b,2,yaw,forward,right,jump,duck,1.0/128.0,if depth == 1 { std.f32.min(speed,266.66667) } else { speed })
+}
+
+priv fn Terrain.et_climb(t: Terrain, mut b: Body, p: Axis3, start: Axis3, n: Axis3, flat: Axis3, forward: f32, right: f32, rise: f32, speed: f32, pull: bool, height: f32) {
+    let v = start
+    if pull { v.x = -200.0*n.x; v.y = -200.0*n.y }
+    // Looking half way down turns forward into down.
+    let way = std.f32.clamp((rise+0.5)*2.5,-1.0,1.0)
+    let keys = std.f32.max(1.0,std.f32.sqrt(forward*forward+right*right))
+    let wish = xyz(0.0,0.0,0.9*way*speed*forward/keys)
+    if right != 0.0 {
+        let side = xyz(n.y,-n.x,0.0)
+        if n.dot(flat) < 0.0 { side = side.scale(-1.0) }
+        wish = wish.along(side,0.5*speed*right/keys)
+    }
+    let rate: f32 = 14.0
+    if b.ground { let l = std.f32.sqrt(v.x*v.x+v.y*v.y); rate += 6.0*std.f32.max(l,100.0)/std.f32.max(1.0,l) }
+    v = v.slowed(rate)
+    if std.f32.abs(v.x) < 1.0 { v.x = 0.0 }
+    if std.f32.abs(v.y) < 1.0 { v.y = 0.0 }
+    v = v.pushed(wish,1024.0,10.0)
+    if wish.z == 0.0 { v.z = if v.z > 0.0 { std.f32.max(0.0,v.z-6.25) } else { std.f32.min(0.0,v.z+6.25) } }
+    let m = t.slide(p,v,18.0,height,1.0/128.0)
+    b.x = m.p.x; b.y = m.p.y; b.z = m.p.z; b.vx = m.v.x; b.vy = m.v.y; b.vz = m.v.z
+    b.ground = m.v.z <= 0.0 && t.sweep(m.p,xyz(0.0,0.0,-0.25),18.0,height).n.z >= 0.7
+}
+
+priv fn et_block(mut b: std.bytes.Bytes, lo: (f32,f32,f32), hi: (f32,f32,f32)) {
+    b.push_u32_le(6)
+    for p in [(1.0f32,0.0f32,0.0f32,hi.0),(-1.0,0.0,0.0,-lo.0),(0.0,1.0,0.0,hi.1),(0.0,-1.0,0.0,-lo.1),(0.0,0.0,1.0,hi.2),(0.0,0.0,-1.0,-lo.2)] {
+        for v in [p.0,p.1,p.2,p.3] { b.push_u32_le(v.to_bits()) }
+    }
+}
+
+test "ET soldiers climb a ladder onto the ledge above it and come down again" {
+    let b = std.bytes.Bytes.new()
+    et_block(mut b,(-512.0,-512.0,-64.0),(512.0,512.0,0.0))
+    et_block(mut b,(100.0,-512.0,0.0),(512.0,512.0,256.0))
+    et_block(mut b,(96.0,-16.0,0.0),(100.0,16.0,256.0))
+    let t = Terrain.new(b.view_of())?
+    let l = std.bytes.Bytes.new()
+    l.push_u32_le(8); l.push_u32_le(3)
+    for v in [-1.0f32,0.0,0.0,-96.0,96.0,-16.0,0.0,0.0,100.0,16.0,256.0,0.0] { l.push_u32_le(v.to_bits()) }
+    t.et_places(l.view_of())?
+    let m = Body { x: 0.0, y: 0.0, z: 0.03125, ground: true }
+    let top = 0.0f32
+    for _ in 0..320u64 { t.et_walk(mut m,0.0,0.0,1,256.0); top = std.f32.max(top,m.z) }
+    assert m.z > 255.0 && m.x > 100.0 && top < 300.0
+    // Hanging still, and down by looking down.
+    m = Body { x: 77.5, y: 0.0, z: 128.0 }
+    for _ in 0..64u64 { t.et_walk(mut m,0.0,0.0,0,256.0) }
+    assert std.f32.abs(m.z-128.0) < 2.0
+    for _ in 0..128u64 { t.et_walk(mut m,0.0,-80.0,1,256.0) }
+    assert m.z < 16.0
+}
+
+test "ET soldiers swim at half speed, sink when idle and float up on jump" {
+    let b = std.bytes.Bytes.new()
+    et_block(mut b,(-4096.0,-512.0,-640.0),(4096.0,512.0,-512.0))
+    let t = Terrain.new(b.view_of())?
+    let l = std.bytes.Bytes.new()
+    l.push_u32_le(32)
+    et_block(mut l,(-4096.0,-512.0,-512.0),(4096.0,512.0,0.0))
+    t.et_places(l.view_of())?
+    // A round from the bank goes in where the surface is, one along it never does.
+    let round = GameShot { z: 64.0, vx: 128.0, vz: -128.0 }
+    assert t.et_plunge(round) == 0.5 && t.et_brim(0.0,0.0,-300.0) == 0.0
+    round.vz = 0.0
+    assert t.et_plunge(round) == 1.0
+    let m = Body { x: 0.0, y: 0.0, z: -300.0 }
+    assert t.et_depth(m) == 3 && t.et_depth(Body { x: 0.0, y: 0.0, z: -40.0 }) == 2 && t.et_depth(Body { x: 0.0, y: 0.0, z: -8.0 }) == 1
+    for _ in 0..256u64 { t.et_walk(mut m,0.0,0.0,1,256.0) }
+    assert m.vx > 90.0 && m.vx <= 160.0 && std.f32.abs(m.vz) < 1.0
+    for _ in 0..256u64 { t.et_walk(mut m,0.0,0.0,0,256.0) }
+    assert m.vz < -30.0 && m.vz >= -60.0
+    for _ in 0..512u64 { t.et_walk(mut m,0.0,0.0,16,256.0) }
+    assert m.z > -80.0
+}

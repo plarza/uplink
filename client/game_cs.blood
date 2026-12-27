@@ -1,0 +1,18 @@
+namespace gamerender
+
+// Free-for-all has no friendly blips. Keep the radar's local reference
+// and place the four original pain sprites around the centre of the view.
+fn cs_compass(mut b: std.bytes.Bytes, width: f32, height: f32, p: wire.GamePlayer) {
+    sprite(mut b,48,0.0,-height,128.0,128.0,0x40ff40,1.0,0.625)
+    sprite(mut b,63,63.0,-height+63.0,2.0,2.0,0xffffff,1.0,1.0)
+    if p.flags&32768 == 0 { return }
+    let d = ((p.flags>>13)&3).to_u32()
+    let x = width*0.5
+    let y = -height*0.5
+    let red: u32 = 0xff2810
+    if d%2 == 0 {
+        sprite(mut b,49+d,x-64.0,y+if d == 0 { -112.0 } else { 64.0 },128.0,48.0,red,1.0,1.0)
+    } else {
+        sprite(mut b,49+d,x+if d == 1 { 64.0 } else { -112.0 },y-64.0,48.0,128.0,red,1.0,1.0)
+    }
+}

@@ -1,0 +1,186 @@
+namespace gamerender
+
+// CG_FilledBar inside hudsprint.tga: 0.84 of the rail. Only the charge has a border.
+priv fn et_meter(mut b: std.bytes.Bytes, x: f32, ratio: f32, color: u32, back: f32, opacity: f32, rim: f32 = 0.0) {
+    sprite(mut b,63,x,-84.8,12.0,60.48,0xffffff,1.0,back)
+    sprite(mut b,63,x+rim,-84.8+rim,12.0-2.0*rim,60.48-2.0*rim,color,std.f32.clamp(ratio,0.0,1.0),opacity)
+}
+
+// CG_ColorForHealth
+priv fn et_health(hp: u16) -> u32 {
+    let h = hp.to_f32()
+    let g = std.f32.clamp((h-30.0)/30.0,0.0,1.0)
+    let b = if h < 66.0 { 0.0 } else { std.f32.min(1.0,(h-66.0)/33.0) }
+    0xff0000 | (g*255.0).to_u32()<<8 | (b*255.0).to_u32()
+}
+
+// ariblk_27 at a quarter scale, or a fifth for the units after a number.
+priv fn et_letter(mut b: std.bytes.Bytes, id: u32, x: f32, base: f32, scale: f32, color: u32) {
+    let z = 24.0*scale*1.7777778
+    let y = base-21.0*scale*1.7777778
+    sprite(mut b,80+id,x+1.0,y+1.0,z,z,0,1.0,1.0)
+    sprite(mut b,80+id,x,y,z,z,color,1.0,1.0)
+}
+
+priv fn et_count(mut b: std.bytes.Bytes, value: u32, right: f32, base: f32, color: u32) {
+    let n = value
+    let x = right
+    loop {
+        x -= 8.444445
+        et_letter(mut b,n%10,x,base,0.25,color)
+        n = n/10
+        if n == 0 { break }
+    }
+}
+
+// CG_DrawPlayerStats: how far the class, battle sense and light weapons have
+// come, a block of four a level.
+priv fn et_stats(mut b: std.bytes.Bytes, p: wire.GamePlayer, look: EtLook) {
+    et_count(mut b,p.health.to_u32(),84.0,-4.0,0xffffff)
+    et_letter(mut b,11,86.0,-4.0,0.2,0xffffff)
+    et_letter(mut b,12,94.177778,-4.0,0.2,0xffffff)
+    et_count(mut b,look.xp,140.0,-4.0,0xffffff)
+    et_letter(mut b,13,142.0,-4.0,0.2,0xffffff)
+    et_letter(mut b,12,149.822222,-4.0,0.2,0xffffff)
+    let role = (if p.role >= 1 && p.role <= 5 { p.role } else { 1 }).to_u32()
+    for i in 0..3u32 {
+        let x = 112.0+i.to_f32()*16.0
+        sprite(mut b,70,x,-93.0,14.0,55.0,0,1.0,1.0)
+        let k: u64 = if i == 0 { ET_TRADE[(role-1).to_u64()] } else if i == 1 { 0 } else { 4 }
+        for j in 0..look.skill[k].to_u32() {
+            let y = -50.0-14.0*j.to_f32()
+            sprite(mut b,63,x+1.0,y+1.0,12.0,11.0,0,1.0,0.4)
+            sprite(mut b,43,x,y,14.0,13.0,0xffffff,1.0,1.0)
+        }
+        sprite(mut b,if i == 0 { 48+role } else { 140+i },x,-36.0,14.0,14.0,0xffffff,1.0,1.0)
+    }
+}
+
+fn et_glyph(mut b: std.bytes.Bytes, id: u32, x: f32, color: u32) {
+    sprite(mut b,80+id,x+1.0,-18.333334,10.666667,10.666667,0,1.0,1.0)
+    sprite(mut b,80+id,x,-19.333334,10.666667,10.666667,color,1.0,1.0)
+}
+
+fn et_number(mut b: std.bytes.Bytes, value: u16, right: f32, color: u32) -> f32 {
+    let n = value.to_u32()
+    let x = right
+    loop {
+        x -= 8.444445
+        et_glyph(mut b,n%10,x,color)
+        n = n/10
+        if n == 0 { break }
+    }
+    x
+}
+
+// The skill of each class, and the picture of each skill.
+const ET_TRADE: [u64;5] = [5,2,1,3,6]
+const ET_SKILL_CELL: [u32;7] = [141,51,50,52,142,49,53]
+
+fn et_status(mut b: std.bytes.Bytes, width: f32, p: wire.GamePlayer, extended: bool, look: EtLook) {
+    let hp: u32 = if p.health <= 25 { 0xff4030 } else { 0xffffff }
+    let stamina = wire.et_stamina(p)
+    let energy = wire.et_charge(p)
+    let sprint: u32 = if p.flags&16384 != 0 { 0x52dfff } else if stamina < 256 { 0xff1a1a } else { 0x1aff1a }
+    let cap: f32 = if p.role == 2 { 112.0 } else { 100.0 }
+    et_meter(mut b,24.0,p.health.to_f32()/cap,et_health(p.health),0.3,0.5)
+    et_meter(mut b,4.0,stamina.to_f32()/1024.0,sprint,0.3,0.5)
+    let full = energy.to_f32()/255.0
+    let level = energy.to_u32()
+    et_meter(mut b,width-16.0,full,0xff0000|level<<8|level,0.25,0.25+full*0.5,2.0)
+    sprite(mut b,11,width-14.0,-16.0,8.0,14.0,0xffffff,1.0,1.0)
+    sprite(mut b,10,24.0,-16.0,12.0,12.0,0xffffff,1.0,1.0)
+    if extended {
+        et_stats(mut b,p,look)
+    } else { digits(mut b,p.health,100.0,-19.0,9.0,12.0,hp) }
+    if !extended && p.role >= 1 && p.role <= 5 {
+        sprite(mut b,48+p.role.to_u32(),108.0,-38.0,24.0,24.0,0xffffff,1.0,1.0)
+    }
+    // In somebody else's uniform.
+    if p.flags&16 != 0 { sprite(mut b,if p.skin > 5 { 46 } else { 47 },width-40.0,-140.0,36.0,36.0,0xffffff,1.0,1.0) }
+    if p.weapon == 0 || p.weapon > 28 { return }
+    let tint: u32 = 0xffffff
+    // CG_DrawWeapHeat lies under the icon and fills from the right.
+    let heat = wire.et_heat(p).to_f32()/255.0
+    if heat > 0.0 {
+        sprite(mut b,63,width-82.0,-56.0,60.0,32.0,0xffffff,1.0,0.25)
+        sprite(mut b,63,width-80.0+56.0*(1.0-heat),-54.0,56.0*heat,28.0,0xff0000,1.0,0.2+0.3*heat)
+    }
+    // weapIconDrawSize: side arms and gear are half as wide. A lit fuse makes
+    // the icon swell and drop once a second, to count it down by eye.
+    let left = wire.et_fuse(p).to_f32()*5.0/127.0
+    let swell = (left-left.to_u64().to_f32())*10.0
+    let wide: f32 = if p.weapon <= 2 || p.weapon == 9 || p.weapon == 14 || (p.weapon >= 17 && p.weapon <= 23) || p.weapon == 26 || p.weapon == 28 { 30.0 } else { 60.0 }
+    sprite(mut b,if extended && p.weapon == 9 && p.skin <= 5 { 143 } else if p.weapon == wire.ET_MOUNTED { 22 } else if wire.et_hushed(p) { 45 } else { 16+p.weapon.to_u32() },width-22.0-wide-swell*0.5,-56.0-swell*0.5,wide+swell,32.0+swell,0xffffff,1.0,1.0)
+    // A gun on the map has belts for ever, and says nothing of them.
+    if p.weapon == wire.ET_MOUNTED || p.weapon == 26 { return }
+    if extended && p.weapon != 1 {
+        let x = width-22.0
+        if wire.et_magazine(p.weapon) {
+            x = et_number(mut b,wire.et_reserve(p),x,tint)-4.0
+            et_glyph(mut b,10,x,tint)
+        }
+        let _ = et_number(mut b,p.ammo,x,tint)
+    } else if wire.et_magazine(p.weapon) {
+        let reserve = wire.et_reserve(p)
+        let low: u32 = if p.ammo == 0 { 0xff4030 } else if p.ammo <= 4 { 0xffbb55 } else { tint }
+        digits(mut b,p.ammo,width-54.0,-21.0,8.0,12.0,low)
+        for j in 0..4u32 {
+            sprite(mut b,63,width-53.0+j.to_f32(),-12.0-j.to_f32()*3.0,1.0,3.0,0xd3cbb3,1.0,1.0)
+        }
+        digits(mut b,reserve,width-22.0,-21.0,8.0,12.0,if reserve == 0 { 0xffbb55 } else { 0xeeeada })
+    } else if p.weapon != 1 {
+        digits(mut b,p.ammo,width-22.0,-21.0,8.0,12.0,if p.ammo == 0 { 0xff4030 } else { tint })
+    }
+}
+
+fn et_peering(p: wire.GamePlayer, cmd: wire.GameInput) -> bool { p.health > 0 && wire.et_peers(p.owned&1 != 0,p.weapon,cmd.buttons) }
+
+// CG_DrawBinocReticle: two eyes run together, a level line and seven marks.
+fn et_binoculars(mut b: std.bytes.Bytes, width: f32, height: f32) {
+    sprite(mut b,71,0.0,-height,width,height,0,1.0,1.0)
+    let (x,y) = (width*0.5-320.0,-height*0.5-240.0)
+    sprite(mut b,63,x+146.0,y+239.0,348.0,1.0,0,1.0,1.0)
+    for m in [(188.0f32,13.0f32),(234.0,29.0),(274.0,13.0),(320.0,55.0),(360.0,13.0),(406.0,29.0),(452.0,13.0)] {
+        sprite(mut b,63,x+m.0,y+240.5-m.1*0.5,1.0,m.1,0,1.0,1.0)
+    }
+}
+
+fn et_scoped(scene: game_host.Scene) -> bool {
+    scene.game == 2 && scene.view.projection > 1.5 && (wire.et_zoom(scene.player.weapon) > 1.0 || et_peering(scene.player,scene.cmd))
+}
+
+// Work in isotropic units so the scope remains circular at any aspect.
+// Unscoped draws cover just the crosshair, even on a Retina target.
+fn et_sight(mut b: std.bytes.Bytes, scene: game_host.Scene, w: f32, h: f32) {
+    let p = scene.player
+    let scale = std.f32.min(w,h)/480.0
+    let scope = et_scoped(scene)
+    let span = std.f32.max(64.0,scale*64.0)
+    let x = if scope { w } else { span }
+    let y = if scope { h } else { span }
+    let gap: f32 = if p.flags&1 == 0 { 12.0 } else if wire.et_braced(p.weapon,scene.cmd.buttons) { 2.0 }
+        else if p.flags&2 != 0 { 3.0 } else { 4.0+std.f32.min(4.0,std.f32.sqrt(p.vx*p.vx+p.vy*p.vy)/64.0) }
+    vector(mut b,x/w,y/h,x/(2.0*scale),y/(2.0*scale))
+    vector(mut b,((p.flags>>8)&7).to_f32(),if scope { 1.0 } else { 0.0 },gap+scene.view.kick*4.0,32.0)
+}
+
+// No offset per weapon: 2.60 has none. The reference captures in ref/et were
+// taken with ET Legacy, which adds its own (CG_ApplyETLDynamicGunFovOffset).
+// With cg_gunFovOffset 90 it stops, and every gun in ref/et/weapons lands here.
+fn et_arms(mut b: std.bytes.Bytes, scene: game_host.Scene, elapsed: f64, clip: u8, gain: f32, zoom: f32) {
+    let p = scene.player
+    let v = scene.view
+    let pose = wire.Body { x: p.x, y: p.y, z: p.z }
+    wire.et_restore(mut pose,p.armor)
+    let lean = pose.et_lean
+    let factor: f32 = match p.weapon { 7 | 10 | 15 | 16 | 24 => 2.0, 13 => 3.0, _ => 1.0 }
+    let drift = if wire.et_braced(p.weapon,scene.cmd.buttons) { 0.0f32 } else { std.f64.sin(elapsed).to_f32()*0.013962634 }
+    let roll = -lean*0.008726646/factor
+    let right = gain*v.right-lean*0.25+roll*57.29578
+    let pitch = gain*std.f32.max(-0.04,v.pitch)-std.f32.abs(lean)*0.008726646-drift
+    let up = gain*std.f32.max(-1.0,v.up)
+    // The view jumps with each shot and the gun does not follow it.
+    vector(mut b,elapsed.to_f32(),0.0,right,up)
+    vector(mut b,pitch-0.045*gain*v.kick-v.punch*0.017453293,gain*v.roll+roll+drift-v.tilt*0.017453293,zoom,16.0+clip.to_f32())
+}

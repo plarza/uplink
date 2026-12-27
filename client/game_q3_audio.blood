@@ -1,0 +1,103 @@
+namespace audio
+
+// Positioned one-shots and named loops for the Arena. Clips stay as mono
+// 16-bit samples; each playing voice only adds a cursor and two gains.
+@derive(Copy) struct Q3Live { clip: u64, at: u64 = 0, left: f32, right: f32 }
+@derive(Copy) struct Q3Loop { clip: u64, at: u64 = 0, left: f32 = 0.0, right: f32 = 0.0, l: f32 = 0.0, r: f32 = 0.0 }
+struct Q3Bank {
+    tones: Vec<TfcTone> = []
+    names: Map<str,u64>, clips: Vec<Vec<i16>> = [], live: Vec<Q3Live> = [], loops: Vec<Q3Loop> = []
+}
+priv const Q3_CHANNELS: u64 = 64
+
+fn Q3Bank.new() -> Q3Bank { Q3Bank { names: Map.new() } }
+
+fn Q3Bank.install(mut b: Q3Bank, move clips: Vec<(str,Vec<i16>)>) {
+    let list = move clips
+    while list.try_pop() is .Some(pair) {
+        let (name,pcm) = move pair
+        if b.names.lookup(name).is_some() || pcm.is_empty() { continue }
+        b.names.insert(move name,b.clips.len())
+        b.clips.push(move pcm)
+    }
+}
+
+fn Q3Bank.start(mut b: Q3Bank, name: str, left: f32, right: f32) {
+    let .Some(clip) = b.names.lookup(name) else { return }
+    // One onset of a sample per block. The nearer source wins.
+    for v in mut b.live {
+        if v.clip == clip && v.at == 0 { v.left = std.f32.max(v.left,left); v.right = std.f32.max(v.right,right); return }
+    }
+    if b.live.len() >= Q3_CHANNELS { let _ = b.live.try_remove(0) }
+    b.live.push(Q3Live { clip, left, right })
+}
+
+// Loops of one sample share a voice whose gains add, as S_AddLoopSounds does.
+fn Q3Bank.levels(mut b: Q3Bank, list: [(str,f32,f32)]) {
+    for l in mut b.loops { l.left = 0.0; l.right = 0.0 }
+    for e in list {
+        let .Some(clip) = b.names.lookup(e.0) else { continue }
+        let i = b.loops.len()
+        for j in 0..b.loops.len() { if b.loops[j].clip == clip { i = j; break } }
+        if i == b.loops.len() { b.loops.push(Q3Loop { clip }) }
+        b.loops[i].left = std.f32.min(1.0,b.loops[i].left+e.1)
+        b.loops[i].right = std.f32.min(1.0,b.loops[i].right+e.2)
+    }
+}
+
+fn Q3Bank.idle(b: Q3Bank) -> bool { b.live.is_empty() && b.loops.is_empty() && b.tones.is_empty() }
+
+fn Q3Bank.mix(mut b: Q3Bank, mut out: Vec<f32>, gain: f32) {
+    let unit = gain/32768.0
+    b.mix_tones(mut out,unit)
+    for v in mut b.live {
+        let n = std.num.min(PIECE,b.clips[v.clip].len()-v.at)
+        for i in 0..n {
+            let x = b.clips[v.clip][v.at+i].to_f32()*unit
+            out[2*i] += x*v.left; out[2*i+1] += x*v.right
+        }
+        v.at += n
+    }
+    let j = b.live.len()
+    while j > 0 {
+        j -= 1
+        if b.live[j].at >= b.clips[b.live[j].clip].len() { let _ = b.live.try_remove(j) }
+    }
+    for l in mut b.loops {
+        let len = b.clips[l.clip].len()
+        let (dl,dr) = ((l.left-l.l)/PIECE.to_f32(),(l.right-l.r)/PIECE.to_f32())
+        for i in 0..PIECE {
+            let x = b.clips[l.clip][l.at].to_f32()*unit
+            l.l += dl; l.r += dr
+            out[2*i] += x*l.l; out[2*i+1] += x*l.r
+            l.at += 1
+            if l.at == len { l.at = 0 }
+        }
+        l.l = l.left; l.r = l.right
+    }
+    b.loops.retain { l => l.l > 0.0 || l.r > 0.0 || l.left > 0.0 || l.right > 0.0 }
+}
+
+test "q3 voices pan, share an onset and end, while loops add and fade" {
+    let b = Q3Bank.new()
+    b.install([("a",[16384i16,16384]),("hum",[8192i16])])
+    b.start("a",1.0,0.0); b.start("a",0.0,0.5); b.start("missing",1.0,1.0)
+    assert b.live.len() == 1
+    b.levels([("hum",0.5f32,0.25f32),("hum",0.25,0.25)])
+    let out = Vec.filled(PIECE*2,0.0f32)
+    b.mix(mut out,1.0)
+    assert b.live.is_empty() && out[0] > 0.5 && out[1] > 0.25 && out[1] < 0.26
+    assert out[PIECE*2-2] > 0.18 && out[PIECE*2-2] < 0.19
+    b.levels([])
+    b.mix(mut out,1.0)
+    assert b.idle()
+}
+
+test "q3 voices that end together all leave" {
+    let b = Q3Bank.new()
+    b.install([("a",[16384i16]),("b",[16384i16]),("c",[16384i16])])
+    b.start("a",1.0,1.0); b.start("b",1.0,1.0); b.start("c",1.0,1.0)
+    let out = Vec.filled(PIECE*2,0.0f32)
+    b.mix(mut out,1.0)
+    assert b.live.is_empty()
+}

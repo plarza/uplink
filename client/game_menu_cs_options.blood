@@ -1,0 +1,111 @@
+namespace uplink
+
+/// One closed list of OptionsSubMultiplayer.res. True when it is clicked.
+priv fn cs_combo(mut k: kit.Kit, a: CsArt, v: MenuSpace, x: f32, y: f32, w: f32, text: str) -> bool {
+    let r = v.rect(x,y,w,24.0)
+    cs_bevel(mut k,r,true,0x3e4637)
+    a.label(mut k,v,3,text,x+6.0,y+12.0,w-28.0,0xd8ded3)
+    cs_bevel(mut k,v.rect(x+w-20.0,y+2.0,18.0,20.0),false,0x4c5844)
+    // Marlett's arrow, row by row.
+    for i in 0..4u64 { k.c.fill(v.rect(x+w-15.0+i.to_f32(),y+10.0+i.to_f32(),8.0-2.0*i.to_f32(),1.0),gfx.ink(0xd8ded3)) }
+    k.pressed(r)
+}
+
+priv const ROWS: u64 = 8
+
+/// Options, Multiplayer: the spray and the crosshair, laid out as the original
+/// has them. Name, voice and picture belong to Uplink.
+fn cs_options(mut k: kit.Kit, mut a: App, v: MenuSpace) needs { mac.Sys } {
+    let at = a.at
+    if !a.cs_art.options {
+        a.cs_art.options = true; a.cs_art.list = 0
+        a.cs_art.logo = a.set.cs_logo; a.cs_art.ink = a.set.cs_ink; a.cs_art.cross = a.set.cs_cross
+    }
+    let table = menu_text(a,1,"logos.txt")
+    let lines = table.split("\n")
+    if lines.len() < 2 { menu_back(mut a.conns[at]); k.wake(k.now+1); return }
+    let (logos,inks) = (lines[0].split("\t"),lines[1].split("\t"))
+    let sights: Vec<str> = ["Green","Red","Blue","Yellow","Ltblue"]
+    cs_bevel(mut k,v.rect(60.0,48.0,520.0,384.0),false,0x4c5844)
+    a.cs_art.label(mut k,v,3,"Options",72.0,63.0,320.0,0xffffff)
+    // The page is drawn from its own corner.
+    let (x,y) = (64.0f32,78.0f32)
+    cs_bevel(mut k,v.rect(x+4.0,y+22.0,504.0,288.0),false,0x4c5844)
+    cs_bevel(mut k,v.rect(x+4.0,y,96.0,23.0),false,0x4c5844)
+    k.c.fill(v.rect(x+5.0,y+21.0,94.0,3.0),gfx.ink(0x4c5844))
+    a.cs_art.label(mut k,v,3,"Multiplayer",x+14.0,y+12.0,80.0,0xffffff)
+    a.cs_art.label(mut k,v,3,"Spraypaint image",x+40.0,y+106.0,200.0,0xd8ded3)
+    a.cs_art.label(mut k,v,3,"Crosshair appearance",x+281.0,y+106.0,181.0,0xd8ded3)
+    let art = v.rect(x+40.0,y+120.0,64.0,64.0)
+    cs_bevel(mut k,art,true,0x3e4637)
+    let n = a.cs_art.logo.to_u64()
+    let ink = gamerender.INKS[std.num.min(8,a.cs_art.ink.to_u64())]
+    if menu_texture(a,1,"logos.png") is .Some(t) {
+        let (u,w) = ((n%8).to_f32()/8.0,(n/8).to_f32()/8.0)
+        k.c.sprite(art.shrink(1.0),t,(u,w,u+0.125,w+0.125),gfx.ink(ink),false,false)
+    }
+    cs_bevel(mut k,v.rect(x+281.0,y+120.0,64.0,64.0),true,0x000000)
+    let sight = gfx.ink(match a.cs_art.cross { 1 => 0xfa3232, 2 => 0x3232fa, 3 => 0xfafa32, 4 => 0x32fafa, _ => 0x32fa32 })
+    for (dx,dy,w,h) in [(-9.0f32,0.0f32,5.0f32,1.0f32),(4.0,0.0,5.0,1.0),(0.0,-9.0,1.0,5.0),(0.0,4.0,1.0,5.0)] { k.c.fill(v.rect(x+313.0+dx,y+152.0+dy,w,h),sight) }
+    let open = a.cs_art.list
+    let hit = 0u8
+    let (logo,colour,aim) = (if n < logos.len() { logos[n].clone() } else { "" },inks[std.num.min(inks.len()-1,a.cs_art.ink.to_u64())].clone(),sights[std.num.min(4,a.cs_art.cross.to_u64())].clone())
+    if cs_combo(mut k,a.cs_art,v,x+112.0,y+120.0,124.0,logo) { hit = 1 }
+    if cs_combo(mut k,a.cs_art,v,x+112.0,y+160.0,124.0,colour) { hit = 2 }
+    if cs_combo(mut k,a.cs_art,v,x+354.0,y+120.0,108.0,aim) { hit = 3 }
+    let done = 0u8
+    for (i,bx,text) in [(1u8,308.0f32,"OK"),(2,378.0,"Cancel"),(3,448.0,"Apply")] {
+        let r = v.rect(x+bx-8.0,y+318.0,64.0,24.0)
+        cs_bevel(mut k,r,k.over(r) && open == 0,0x4c5844)
+        a.cs_art.label(mut k,v,3,text,x+bx,y+330.0,54.0,0xffffff)
+        if open == 0 && k.pressed(r) { done = i }
+    }
+    if open != 0 {
+        // An open list lies over everything and takes the next click.
+        let (names,bx,by,w): (Vec<str>,f32,f32,f32) = match open { 1 => (logos.clone(),112.0,144.0,124.0), 2 => (inks.clone(),112.0,184.0,124.0), _ => (sights.clone(),354.0,144.0,108.0) }
+        let shown = std.num.min(ROWS,names.len())
+        let last = names.len()-shown
+        if k.m.input.wheel > 0.5 && a.cs_art.first > 0 { a.cs_art.first -= 1 }
+        if k.m.input.wheel < -0.5 && a.cs_art.first < last { a.cs_art.first += 1 }
+        let first = std.num.min(last,a.cs_art.first)
+        let tall = shown.to_f32()*16.0+4.0
+        cs_bevel(mut k,v.rect(x+bx,y+by,w,tall),true,0x3e4637)
+        let edge = if last == 0 { w } else { w-14.0 }
+        for i in 0..shown {
+            let r = v.rect(x+bx+2.0,y+by+2.0+i.to_f32()*16.0,edge-4.0,16.0)
+            if k.over(r) { k.c.fill(r,gfx.ink(0x958831)) }
+            a.cs_art.label(mut k,v,3,names[first+i],x+bx+6.0,y+by+10.0+i.to_f32()*16.0,edge-10.0,0xd8ded3)
+            if k.pressed(r) {
+                let pick = (first+i).to_u8()
+                match open { 1 => { a.cs_art.logo = pick }, 2 => { a.cs_art.ink = pick }, _ => { a.cs_art.cross = pick } }
+                a.cs_art.list = 0; hit = 0
+                k.wake(k.now+1)
+                return
+            }
+        }
+        let track = v.rect(x+bx+w-14.0,y+by+2.0,12.0,tall-4.0)
+        if last != 0 {
+            cs_bevel(mut k,track,true,0x5a6a50)
+            let unit = (tall-4.0)/names.len().to_f32()
+            cs_bevel(mut k,v.rect(x+bx+w-14.0,y+by+2.0+first.to_f32()*unit,12.0,shown.to_f32()*unit),false,0x4c5844)
+            if k.over(track) && k.m.input.held {
+                let middle = (k.m.input.y-track.y)/track.h*names.len().to_f32()
+                a.cs_art.first = std.num.min(last,std.f32.max(0.0,middle-shown.to_f32()*0.5).to_u64())
+                return
+            }
+        }
+        if k.m.input.press { a.cs_art.list = if hit == open { 0 } else { hit }; a.cs_art.first = 0; k.wake(k.now+1) }
+        return
+    }
+    if hit != 0 {
+        let on = match hit { 1 => n, 2 => a.cs_art.ink.to_u64(), _ => 0 }
+        a.cs_art.list = hit; a.cs_art.first = on-std.num.min(on,3)
+        k.wake(k.now+1)
+    }
+    if k.take_key(kit.RETURN) { done = 1 }
+    if done == 0 { return }
+    menu_sound(mut a,"fx1_buttonclick")
+    if done != 2 { a.set.cs_logo = a.cs_art.logo; a.set.cs_ink = a.cs_art.ink; a.set.cs_cross = a.cs_art.cross; a.save = true }
+    if done != 3 { a.cs_art.options = false; menu_back(mut a.conns[at]) }
+    k.wake(k.now+1)
+}

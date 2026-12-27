@@ -1,0 +1,221 @@
+namespace wire
+
+/// Bits 25..31 are outside the ET weapon bank and store the remaining jump lock.
+pub fn et_jump_delay(p: GamePlayer) -> u8 { ((p.owned>>25)&127).to_u8() }
+
+/// ET only owns IDs 1..24. The upper half of the snapshot inventory carries
+/// four gauges, avoiding any change to frame layout or per-tick input.
+pub fn et_gauges(stamina: u16, charge: u64, heat: u64, fuse: u64) -> u64 {
+    ((stamina.to_u64()+3)/4 << 32) | (charge << 41) | (std.num.max(heat/2,fuse) << 49)
+}
+
+pub fn et_stamina(p: GamePlayer) -> u16 { ((p.owned >> 32) & 511).to_u16()*4 }
+pub fn et_charge(p: GamePlayer) -> u16 { ((p.owned >> 41) & 255).to_u16() }
+// Heat and a running fuse never occur on the same weapon.
+pub fn et_heat(p: GamePlayer) -> u16 {
+    if p.weapon != 6 && p.weapon != 12 && p.weapon != ET_MOUNTED { return 0 }
+    (((p.owned >> 49) & 127)*255/127).to_u16()
+}
+pub fn et_fuse(p: GamePlayer) -> u16 {
+    if p.weapon == 5 || p.weapon == 8 || p.weapon == 9 || p.weapon == 28 { ((p.owned >> 49) & 127).to_u16() } else { 0 }
+}
+pub fn et_reserve(p: GamePlayer) -> u16 { (p.owned >> 56).to_u16() }
+pub fn et_magazine(w: u8) -> bool { w == 2 || w == 3 || w == 4 || w == 6 || (w >= 10 && w <= 16) || w == ET_MOUNTED }
+/// bg_classes.c: what a class may carry as its main gun, first choice first.
+pub fn et_primaries(role: u8, axis: bool) -> [u8;5] {
+    let light: u8 = if axis { 3 } else { 4 }
+    match role {
+        1 => [light,6,7,5,8],
+        3 => [light,if axis { 15 } else { 16 },0,0,0],
+        5 => [12,11,if axis { 10 } else { 13 },0,0],
+        _ => [light,0,0,0,0],
+    }
+}
+pub fn et_carries(role: u8, axis: bool, w: u8) -> bool {
+    for k in et_primaries(role,axis) { if k != 0 && k == w { return true } }
+    false
+}
+pub fn et_zoom(w: u8) -> f32 {
+    if w == 10 || w == 13 { 4.0 } else if w == 11 { 2.0 } else { 1.0 }
+}
+pub fn et_braced(w: u8, buttons: u16) -> bool { (w == 6 || w == 8) && buttons&128 != 0 }
+
+/// Binoculars, for whoever has them, on a key of their own.
+pub fn et_peers(has: bool, w: u8, buttons: u16) -> bool {
+    has && buttons&16384 != 0 && w != ET_MOUNTED && !(buttons&128 != 0 && (et_zoom(w) > 1.0 || et_braced(w,buttons)))
+}
+
+/// A pistol with its silencer on, which has a look and a sound of its own.
+pub fn et_hushed(p: GamePlayer) -> bool { (p.weapon == 2 || p.weapon == 14) && p.flags&4096 != 0 }
+
+/// Marks somebody else in a stolen uniform, for a field ops who knows better.
+pub const ET_POSING: u64 = 1u64<<63
+
+/// A disguise rides above the skin. Others see it instead, and its wearer is
+/// only told that he has one.
+pub fn et_faces(mut f: GameFrame, you: u16) {
+    for p in mut f.players {
+        let worn = p.skin>>4
+        p.skin &= 15
+        // To the others this flag is the shield of someone who has just arrived.
+        if p.id == you { p.flags = p.flags&~16 | (if worn != 0 { 16 } else { 0 }) } else if worn != 0 { p.skin = worn; p.owned |= ET_POSING }
+    }
+}
+
+/// How much larger a view this many degrees across is than the usual 90.
+pub fn et_magnify(degrees: f32) -> f32 { let a = degrees.to_f64()*0.008726646259971648; (std.f64.cos(a)/std.f64.sin(a)).to_f32() }
+
+/// The snapshot has bits for numbers up to 24. What is above them goes with the class.
+pub fn et_owns(p: GamePlayer, w: u8) -> bool {
+    if w == 26 { p.role == 3 && p.health > 0 } else if w == 28 { p.role == 5 && p.health > 0 } else { w != 0 && w < 25 && p.owned&(1u64<<w.to_u64()) != 0 }
+}
+
+/// Cost in eighths of one full class bar. Shared by the HUD and server.
+pub fn et_cost(w: u8) -> u64 {
+    match w {
+        5 | 17 | 19 | 20 | 23 | 28 => 8,
+        8 | 18 | 24 => 4,
+        21 | 22 => 2,
+        _ => 0,
+    }
+}
+
+pub fn et_buttons(w: u8, buttons: u16, stamina: u16) -> u16 {
+    // Behind a mortar one kneels.
+    if et_braced(w,buttons) { return (buttons & 0xfde0) | (if w == 8 { 32u16 } else { 0u16 }) }
+    if stamina <= 2 || buttons&32 != 0 { buttons & 0xfdff }
+    else { buttons }
+}
+
+/// Both leans at once are none: they say that one walks, at 64 of 127.
+pub const ET_WALK: u16 = 6144
+pub fn et_walks(buttons: u16) -> bool { buttons&ET_WALK == ET_WALK }
+
+fn et_speed(w: u8, buttons: u16) -> f32 {
+    if buttons&128 != 0 {
+        if w == 6 || w == 8 { return 0.0 }
+    }
+    // Base skill, PM_CmdScale. Heavy penalties multiply the sprint scale too.
+    let speed: f32 = if buttons&512 != 0 { 352.0 } else { 256.0 }
+    if et_walks(buttons) { speed *= 64.0/127.0 }
+    // Heavy Weapons 3, which both ends mark in the top button.
+    let strong = buttons&32768 != 0
+    if w == 5 || w == 6 || w == 8 { return speed*(if strong { 0.75 } else { 0.5 }) }
+    if w == 7 && (!strong || buttons&64 != 0) { return speed*0.7 }
+    speed
+}
+
+/// CG_NextWeap and CG_PrevWeap: no change while a gun is planted or reloading.
+priv fn et_busy(p: GamePlayer) -> bool { p.weapon == ET_MOUNTED || p.flags&2048 != 0 || ((p.weapon == 6 || p.weapon == 8) && p.flags&4096 != 0) }
+/// The wheel goes through the banks in order, and past whatever is empty. The
+/// launcher counts as its rifle, and stands in for one without rounds.
+priv const ET_CYCLE: [u8; 25] = [1,2,14,3,4,12,13,5,7,15,16,11,10,6,8,9,20,26,23,28,17,21,22,19,18]
+pub fn et_cycle(p: GamePlayer, up: bool) -> u8 {
+    if et_busy(p) { return 0 }
+    let rifle: u8 = if p.skin&15 > 5 { 15 } else { 16 }
+    let now = if p.weapon == 24 { rifle } else { p.weapon }
+    let at: u64 = 0
+    for i in 0..25u64 { if ET_CYCLE[i] == now { at = i } }
+    for n in 1..25u64 {
+        let w = ET_CYCLE[(at+(if up { n } else { 25-n }))%25]
+        if et_owns(p,w) { return w }
+        if w == rifle && et_owns(p,24) { return 24 }
+    }
+    0
+}
+
+test "ET's wheel follows the banks, skips what is empty and holds still while busy" {
+    // An engineer with a Kar98: knife, Luger, rifle, grenade, pliers, dynamite, mine.
+    let p = GamePlayer { role: 3, skin: 8, health: 100, weapon: 1, owned: 1u64<<1|1u64<<2|1u64<<9|1u64<<15|1u64<<17|1u64<<18|1u64<<24 }
+    for w in [2u8,15,9,26,17,18,1] { p.weapon = et_cycle(p,true); assert p.weapon == w }
+    for w in [18u8,17,26,9,15,2,1] { p.weapon = et_cycle(p,false); assert p.weapon == w }
+    p.weapon = 24
+    assert et_cycle(p,true) == 9 && et_cycle(p,false) == 2
+    p.weapon = 2; p.owned &= ~(1u64<<15)
+    assert et_cycle(p,true) == 24
+    p.flags = 2048
+    assert et_cycle(p,true) == 0 && et_select(p,1) == 0
+}
+
+/// Number keys use equipment banks. Repeated taps cycle only the weapons
+/// actually issued at spawn. The first entry is the class's preferred primary.
+pub fn et_select(p: GamePlayer, slot: u8) -> u8 {
+    if et_busy(p) { return 0 }
+    let bank: [u8; 8] = match slot {
+        1 => [1,0,0,0,0,0,0,0],
+        2 => [2,14,0,0,0,0,0,0],
+        3 => [3,4,5,6,7,8,10,11],
+        4 => [9,0,0,0,0,0,0,0],
+        5 => [20,26,23,28,0,0,0,0],
+        6 => [17,21,22,19,0,0,0,0],
+        7 => [18,20,24,0,0,0,0,0],
+        _ => return 0,
+    }
+    // The four that do not fit above. A soldier never owns two main guns.
+    if slot == 3 { for w in [12u8,13,15,16] { if p.owned&(1u64<<w.to_u64()) != 0 { return w } } }
+    let start: u64 = 0
+    for i in 0..8u64 { if bank[i] == p.weapon { start = i+1; break } }
+    for i in 0..8u64 {
+        let w = bank[(start+i)%8]
+        if et_owns(p,w) { return w }
+    }
+    0
+}
+
+/// Deploying on the ground plants the weapon immediately. Never erase
+/// airborne momentum or let the bipod cancel gravity.
+pub fn et_move(mut b: Body, w: u8, buttons: u16, stamina: u16) -> u16 {
+    if b.ground && et_braced(w,buttons) { b.vx = 0.0; b.vy = 0.0 }
+    et_buttons(w,buttons,stamina)
+}
+
+/// PM_AdjustAimSpreadScale. Turning unsettles a gun, scopes mind walking
+/// instead, and crouching or lying down steadies both. Rate is degrees a
+/// second, or units a second through a scope. Aim runs from 0 to 255.
+pub fn et_settle(aim: f32, w: u8, scoped: bool, low: bool, rate: f32, seconds: f32, calm: bool = false) -> f32 {
+    let scale: f32 = if scoped { if calm { 5.0 } else { 10.0 } } else {
+        match w { 2 | 14 => 0.4, 3 | 4 | 11 | 12 => 0.6, 10 | 13 | 15 | 16 => 0.5, 6 => 0.9, _ => 0.0 }
+    }
+    if scale == 0.0 { return 0.0 }
+    if low { scale *= 0.5 }
+    let gain = std.f32.clamp((rate-30.0/scale)*scale/120.0,0.0,1.0)
+    // Loosening counts in whole points every 8 ms.
+    std.f32.clamp(aim+seconds*(std.f32.floor(gain*6.4)*125.0-200.0/scale),0.0,255.0)
+}
+
+/// CG_ZoomSway and CalcMuzzlePoints: a scope wanders on two slow waves, never
+/// quite still, and the round goes with it. Degrees left and up.
+pub fn et_sway(seconds: f64, w: u8, aim: f32) -> (f32,f32) {
+    let (side,up): (f32,f32) = if w == 11 { (0.8,0.4) } else { (0.2,0.1) }
+    let turn = seconds*6.283185307179586
+    (0.7*std.f64.sin(turn*0.12).to_f32()*(aim/255.0+side),0.0-0.13*std.f64.sin(turn*0.24).to_f32()*(aim/255.0+up))
+}
+
+/// What one shot adds. The light guns vary by up to a third on the server.
+pub fn et_kick(w: u8, scoped: bool) -> f32 {
+    match w { 2 | 14 | 6 => 60.0, 11 => 300.0, 10 | 13 | 15 | 16 => if scoped { 600.0 } else { 150.0 }, 3 | 4 | 12 => 45.0, _ => 0.0 }
+}
+
+/// aimSpreadScale after a round. A practised covert ops halves all of it.
+pub fn et_jolt(aim: f32, w: u8, scoped: bool, more: f32, calm: bool) -> f32 {
+    let to = std.f32.min(255.0,aim+et_kick(w,scoped)+more)
+    if calm { to*0.5 } else { to }
+}
+
+/// The face a missile meets within this much of a second.
+pub fn Terrain.et_face(t: Terrain, a: GameShot, dt: f32) -> Axis3 {
+    let d = xyz(a.vx,a.vy,a.vz)
+    let l = std.f32.max(1.0,std.f32.sqrt(d.dot(d)))
+    t.sweep(xyz(a.x,a.y,a.z).along(d,-4.0/l),d.scale(dt+8.0/l),0.0,0.0).n
+}
+
+/// G_BounceMissile for anything thrown: a third of the speed off any face,
+/// at rest below 40 units a second on ground.
+pub fn Terrain.et_bounce(t: Terrain, mut a: GameShot, start: GameShot) {
+    let h = t.sweep(xyz(start.x,start.y,start.z),xyz(start.vx,start.vy,start.vz).scale(1.0/128.0),0.0,0.0,STOPS_MISSILE)
+    let v = xyz(a.vx,a.vy,a.vz)
+    let out = v.along(h.n,-2.0*v.dot(h.n)).scale(0.35)
+    a.x += h.n.x; a.y += h.n.y; a.z += h.n.z
+    if h.n.z > 0.2 && out.dot(out) < 1600.0 { a.vx = 0.0; a.vy = 0.0; a.vz = 0.0 }
+    else { a.vx = out.x; a.vy = out.y; a.vz = out.z }
+}

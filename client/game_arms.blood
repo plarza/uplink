@@ -1,0 +1,88 @@
+namespace gamerender
+
+// Each clip indexes the same set of rigid joints. Validate the entire range
+// and each mesh index before letting Metal address the packed half matrices.
+fn valid_rig(data: [u8], mesh: [u8]) -> bool {
+    if data.len() < 64 || (data.len()-64)%24 != 0 { return false }
+    let joints = std.bytes.load_u32_le(data,12).to_u64()
+    if joints == 0 || joints > 256 { return false }
+    for i in 0..4u64 {
+        let start = std.bytes.load_u32_le(data,i*16).to_u64()
+        let count = std.bytes.load_u32_le(data,i*16+4).to_u64()
+        let fps = std.f32.from_bits(std.bytes.load_u32_le(data,i*16+8))
+        if count == 0 || !(fps > 0.0 && fps <= 256.0) ||
+           std.bytes.load_u32_le(data,i*16+12).to_u64() != joints ||
+           start+count*joints > (data.len()-64)/24 { return false }
+    }
+    for i in 0..mesh.len()/32 {
+        let joint = std.f32.from_bits(std.bytes.load_u32_le(mesh,i*32+20))
+        if !(joint >= 0.0 && joint < joints.to_f32()) { return false }
+    }
+    true
+}
+
+struct ArmPose {
+    previous: wire.GamePlayer = wire.GamePlayer {}
+    start: f64 = 0.0, clip: u8 = 0
+    // The silencer is being screwed on, or off again.
+    twist: bool = false
+}
+
+fn ArmPose.sample(mut a: ArmPose, game: u8, p: wire.GamePlayer, now: f64) {
+    let old = a.previous
+    a.previous = p
+    let clip: u8 = 0
+    if old.id != p.id || old.health == 0 || p.health == 0 { clip = 0 }
+    else if game == 2 && p.flags&32768 != 0 { if old.flags&32768 != 0 { return }; clip = 4 }
+    else if old.weapon != p.weapon { clip = 3; a.twist = false }
+    else if game == 2 && wire.et_hushed(p) != wire.et_hushed(old) { clip = 3; a.twist = true }
+    else if p.flags&2048 != 0 {
+        if old.flags&2048 != 0 && p.ammo <= old.ammo { return }
+        clip = 2
+    } else if (p.flags&4 != 0 && old.flags&4 == 0) || p.ammo < old.ammo { clip = 1 }
+    else if old.flags&2048 == 0 { return }
+    a.start = now
+    a.clip = clip
+}
+
+// How long the RAISE row of each weapon.cfg takes.
+priv fn et_raise(w: u8) -> f64 {
+    match w {
+        1 => 0.2, 5 => 1.05, 6 => 0.5556, 8 => 0.65, 9 | 17 => 0.4, 18 | 19 => 0.5,
+        10 | 13 | 15 | 16 => 0.35, 11 => 0.3125, 20 | 21 | 22 | 23 => 0.2667, _ => 0.25,
+    }
+}
+
+fn draw_arms(mut r: Renderer, e: mac.Obj, scene: game_host.Scene, now: f64) -> bool needs { mac.Sys, Metal } {
+    r.arms.sample(scene.game,scene.player,now)
+    if scene.game == 1 || scene.weapon == 0 || scene.weapon >= 256 { return false }
+    let loose = scene.game == 2 && r.arms.twist && r.arms.clip == 3 && !wire.et_hushed(scene.player)
+    if loose && (now-r.arms.start >= 1.0 || !r.actors.lookup(2079).is_some()) { r.arms.twist = false; r.arms.clip = 0; loose = false }
+    let gun = if loose { 31u64 } else if scene.game == 2 && wire.et_hushed(scene.player) { if r.arms.twist && r.arms.clip == 3 { 30u64 } else { 29u64 } } else { scene.weapon.to_u64() }
+    let sleeve: u64 = if scene.game == 2 && scene.player.skin > 5 && r.actors.lookup(2112+gun).is_some() { 64 } else { 0 }
+    let .Some(m) = r.actors.lookup(2048+sleeve+gun) else { return false }
+    let .Some(rig) = m.motion else { return false }
+    let v = scene.view
+    if scene.player.health == 0 || (scene.game != 0 && v.projection > 1.25 && !(scene.game == 2 && scene.weapon == 6)) || (scene.game == 3 && scene.player.owned&(1u64<<58) != 0) { return true }
+    r.scratch.clear()
+    let zoom = if scene.game == 0 || (scene.game == 2 && scene.weapon == 6) { 1.0 } else { 1.0-std.f32.min(1.0,(v.projection-1.0)*4.0) }
+    // The rig already supplies the complete draw and reload transforms.
+    let gain: f32 = if scene.player.flags&2048 != 0 { 0.0 } else { 1.0 }
+    if scene.game == 2 {
+        // Going down is coming up played backwards, in a quarter of a second.
+        let since = now-r.arms.start
+        let down = r.arms.clip == 4
+        if down { since = std.f64.max(0.0,et_raise(scene.player.weapon)*(1.0-since*4.0)-0.001) }
+        et_arms(mut r.scratch,scene,since,if down { 3 } else { r.arms.clip },gain,zoom)
+    } else {
+        vector(mut r.scratch,(now-r.arms.start).to_f32(),v.kick,gain*v.right,gain*std.f32.max(-1.0,v.up) - (if scene.game == 3 { 1.0 } else { 0.0 }))
+        vector(mut r.scratch,gain*std.f32.max(-0.04,v.pitch),gain*v.roll,zoom,16.0+r.arms.clip.to_f32())
+    }
+    mac.Sys.vertex_buffer(e,rig,0,3)
+    mac.vertex_bytes(e,r.scratch,32,2)
+    // id Tech 3 never draws the inside of a sleeve.
+    if scene.game == 2 { Metal.cull(e,2) }
+    draw_mesh(e,r.batches,m)
+    if scene.game == 2 { Metal.cull(e,0); et_muzzle(mut r,e,scene,now) }
+    true
+}

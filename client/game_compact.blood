@@ -1,0 +1,75 @@
+namespace uplink
+
+// UPK1 inside XZ. No float conversions: the output is the original GPU input.
+fn restore_asset(move bytes: Vec<u8>) -> Vec<u8> fails { wire.Bad } {
+    if bytes.len() < 4 || std.bytes.load_u32_le(bytes,0) != 0x314b5055 { return move bytes }
+    if bytes.len() < 16 { fail wire.Bad { why: "short packed resource" } }
+    let width = std.bytes.load_u32_le(bytes,4).to_u64()
+    let count = std.bytes.load_u32_le(bytes,8).to_u64()
+    let planar = std.bytes.load_u32_le(bytes,12)
+    let size = bytes.len()-16
+    if planar > 1 || size == 0 { fail wire.Bad { why: "invalid resource layout" } }
+    if width == 4 {
+        if size%4 != 0 || count > 1 { fail wire.Bad { why: "invalid atlas" } }
+        let pixels = Vec.filled(size,0u8)
+        let n = size/4
+        for c in 0..4u64 {
+            let last: u8 = 0
+            for i in 0..n {
+                let offset = if planar != 0 { c*n+i } else { i*4+c }
+                let value = bytes[16+offset].wrapping_add(last)
+                if count == 1 { last = value }
+                pixels[i*4+c] = value
+            }
+        }
+        for i in 0..n {
+            let j = i*4
+            let green = pixels[j+1]
+            pixels[j] = pixels[j].wrapping_add(green)
+            pixels[j+2] = pixels[j+2].wrapping_add(green)
+        }
+        return move pixels
+    }
+    if (width != 32 && width != 6) || count == 0 || count*width >= size {
+        fail wire.Bad { why: "invalid vertex dictionary" }
+    }
+    let tail = 16+count*width
+    let n = (bytes.len()-tail)/4
+    if n*4+tail != bytes.len() || n*width > 536870912 || count > n {
+        fail wire.Bad { why: "invalid vertex count" }
+    }
+    let out = Vec.filled(n*width,0u8)
+    let id: u32 = 0
+    for i in 0..n {
+        let d = bytes[tail+i].to_u32() | bytes[tail+n+i].to_u32()<<8 |
+            bytes[tail+2*n+i].to_u32()<<16 | bytes[tail+3*n+i].to_u32()<<24
+        id = id.wrapping_add(d)
+        let row = id.to_u64()
+        if row >= count { fail wire.Bad { why: "invalid vertex reference" } }
+        if planar == 0 {
+            for c in 0..width { out[i*width+c] = bytes[16+row*width+c] }
+        } else {
+            for c in 0..width { out[i*width+c] = bytes[16+c*count+row] }
+        }
+    }
+    move out
+}
+
+pub fn atlas_bytes(path: str, size: u64) -> Option<Vec<u8>> needs { mac.Sys, gamerender.Metal } {
+    let cls = gamerender.Metal.data_class()
+    if gamerender.ahead_take(path) is .Some(b) { if b.len() == size { return .Some(move b) } }
+    if packed_image(path) is .Some(img) {
+        if img.pixels.len() != size { return .None }
+        return .Some(img.pixels.clone())
+    }
+    if gamerender.Metal.data(cls, mac.text("$path.lzma")) is .Some(file) {
+        let data = decode_asset(file) catch { _ => return .None }
+        if data.len() != size { return .None }
+        return .Some(move data)
+    }
+    let .Some(file) = gamerender.Metal.data(cls,mac.text(path)) else { return .None }
+    if mac.Sys.length(file) != size { return .None }
+    let data = Vec.filled(size,0u8)
+    let _ = mac.Sys.copy_out(mut data, gamerender.Metal.bytes(file), mac.size(size))
+    .Some(move data)
+}

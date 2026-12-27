@@ -47,6 +47,9 @@ for f in glob.glob(f'{here}/original/*.png'):
     if s <= 32 and s > best.get(m[3], (0,))[0]: best[m[3]] = (s, f)
 for n, (s, f) in sorted(best.items()):
     if f'"o_{n}"' in code: items.append(('o_' + n, Image.open(f).convert('RGBA').resize((36, 36), Image.LANCZOS)))
+for name in ("q3", "cs", "et", "tfc"):
+    items.append(("fun_" + name, Image.open(f"{here}/fun/{name}.png").convert("RGBA")))
+
 sheet = Image.new('RGBA', (W, H)); x = y = 2; row = 0; rows = []
 for n, im in sorted(items, key=lambda i: -i[1].height):
     if x + im.width + 2 > W: x = 2; y += row + 2; row = 0

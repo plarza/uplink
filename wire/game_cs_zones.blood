@@ -1,0 +1,141 @@
+namespace wire
+
+struct CsPlane { n: Axis3, d: f32 }
+struct CsZone { lo: Axis3, hi: Axis3, water: bool, flow: u8 = 0, planes: Vec<CsPlane> = [] }
+
+fn CsZone.contains(z: CsZone, p: Axis3) -> bool {
+    if p.x < z.lo.x || p.y < z.lo.y || p.z < z.lo.z || p.x > z.hi.x || p.y > z.hi.y || p.z > z.hi.z { return false }
+    for face in z.planes { if face.n.dot(p) > face.d { return false } }
+    true
+}
+
+pub fn Terrain.cs_wet(t: Terrain, b: Body, height: f32) -> bool {
+    // One box around all the water answers for almost everybody.
+    let .Some(pool) = t.pool else { return false }
+    let z = b.z+height
+    if b.x < pool.0.x || b.y < pool.0.y || z < pool.0.z || b.x > pool.1.x || b.y > pool.1.y || z > pool.1.z { return false }
+    for z in t.cs_zones { if z.water && z.contains(xyz(b.x,b.y,b.z+height)) { return true } }
+    false
+}
+
+pub fn Terrain.cs_zone(mut t: Terrain, lo: Body, hi: Body, water: bool) fails { Bad } {
+    if !(lo.x < hi.x && lo.y < hi.y && lo.z < hi.z &&
+         lo.x >= -1048576.0 && lo.y >= -1048576.0 && lo.z >= -1048576.0 &&
+         hi.x <= 1048576.0 && hi.y <= 1048576.0 && hi.z <= 1048576.0) {
+        fail Bad { why: "invalid movement volume" }
+    }
+    t.cs_zones.push(CsZone { lo: xyz(lo.x,lo.y,lo.z), hi: xyz(hi.x,hi.y,hi.z), water })
+    if water {
+        let (a,z) = (xyz(lo.x,lo.y,lo.z),xyz(hi.x,hi.y,hi.z))
+        t.pool = .Some(if t.pool is .Some(p) { (p.0.low(a),p.1.high(z)) } else { (a,z) })
+    }
+}
+
+pub fn Terrain.cs_decode(mut t: Terrain, data: [u8]) fails { Bad } {
+    t.cs_zones.clear(); t.pool = .None
+    let i: u64 = 0
+    while i < data.len() {
+        if data.len()-i < 28 { fail Bad { why:"truncated movement volume" } }
+        let header = std.bytes.load_u32_le(data,i)
+        let kind = header&255
+        let planes = (header>>8).to_u64()
+        if kind > 7 || planes > (data.len()-i-28)/16 { fail Bad { why: "unknown movement volume" } }
+        let v: [f32;6] = [0.0;6]
+        for j in 0..6u64 { v[j] = std.f32.from_bits(std.bytes.load_u32_le(data,i+4+j*4)) }
+        t.cs_zone(Body { x:v[0], y:v[1], z:v[2] },Body { x:v[3], y:v[4], z:v[5] },kind != 0)?
+        let index = t.cs_zones.len()-1
+        if kind > 1 { t.cs_zones[index].flow = (kind-1).to_u8() }
+        i += 28
+        for _ in 0..planes {
+            let n = xyz(scalar3(data,i),scalar3(data,i+4),scalar3(data,i+8))
+            let d = scalar3(data,i+12)
+            if !(n.dot(n) > 0.99 && n.dot(n) < 1.01 && std.f32.abs(d) < 1048576.0) { fail Bad { why:"invalid water plane" } }
+            t.cs_zones[index].planes.push(CsPlane { n,d })
+            i += 16
+        }
+    }
+}
+
+/// Within reach of a ladder's face.
+pub fn Terrain.cs_climb(t: Terrain, b: Body) -> bool {
+    let height: f32 = if b.duck { 36.0 } else { 72.0 }
+    for z in t.cs_zones {
+        if !z.water && b.x+16.0 >= z.lo.x && b.x-16.0 <= z.hi.x && b.y+16.0 >= z.lo.y && b.y-16.0 <= z.hi.y && b.z < z.hi.z && b.z+height > z.lo.z { return true }
+    }
+    false
+}
+
+// Use the same button levels and collision sweep for replay and authority.
+pub fn Terrain.cs_move(t: Terrain, mut b: Body, yaw: f32, pitch: f32, keys: u16, speed: f32) {
+    let f = (keys&1).to_f32()-((keys>>1)&1).to_f32()
+    let r = ((keys>>3)&1).to_f32()-((keys>>2)&1).to_f32()
+    let jump = keys&16 != 0
+    let duck = keys&32 != 0
+    let water = false
+    let flow = 0u8
+    let normal = xyz(0.0,0.0,0.0)
+    let height: f32 = if b.duck { 36.0 } else { 72.0 }
+    for zone in t.cs_zones {
+        let l = zone.lo
+        let h = zone.hi
+        if zone.water {
+            let mid = b.z+height*0.5
+            if zone.contains(xyz(b.x,b.y,mid)) { water = true; flow = zone.flow }
+        } else if b.x+16.0 >= l.x && b.x-16.0 <= h.x && b.y+16.0 >= l.y && b.y-16.0 <= h.y && b.z < h.z && b.z+height > l.z {
+            if h.x-l.x < h.y-l.y { normal.x = if b.x < (l.x+h.x)*0.5 { -1.0 } else { 1.0 } }
+            else { normal.y = if b.y < (l.y+h.y)*0.5 { -1.0 } else { 1.0 } }
+            break
+        }
+    }
+    let ladder = normal.dot(normal) > 0.0
+    // Preserve the takeoff velocity until clear of the ladder volume.
+    if ladder && b.vx*normal.x+b.vy*normal.y > 192.0 && !b.ground {
+        t.run_body(mut b,1,yaw,f,r,jump,duck,1.0/128.0,speed)
+        return
+    }
+    if !ladder && !water { t.run_body(mut b,1,yaw,f,r,jump,duck,1.0/128.0,speed); return }
+    let pos = xyz(b.x,b.y,b.z)
+    let angle = yaw.to_f64()*0.017453292519943295
+    let c = std.f64.cos(angle).to_f32()
+    let s = std.f64.sin(angle).to_f32()
+    let v = xyz(b.vx,b.vy,b.vz)
+    let aim = pitch.to_f64()*0.017453292519943295
+    let forward = if ladder { f } else { f*std.f64.cos(aim).to_f32() }
+    let dir = xyz(forward*c+r*s,forward*s-r*c,f*std.f64.sin(aim).to_f32())
+    if ladder {
+        let into = dir.dot(normal)
+        if jump && !b.held { v = normal.scale(256.0); v.z = 128.0 }
+        else if into > 0.0 && b.ground { t.run_body(mut b,1,yaw,f,r,jump,duck,1.0/128.0,speed); return }
+        else {
+            dir = dir.along(normal,-into)
+            dir.z = -into
+            v = dir.scale((if duck { 200.0*0.333 } else { 200.0 })/std.f32.max(1.0,std.f32.sqrt(dir.dot(dir))))
+        }
+    } else {
+        if jump { dir.z += 1.0 }
+        if duck { dir.z -= 1.0 }
+        // cl_upspeed 320 against a forward speed of 400. Out of water the two keys do nothing.
+        dir.z += ((keys>>12&1).to_f32()-(keys>>13&1).to_f32())*0.8
+        let wish = speed*0.8
+        if dir.dot(dir) == 0.0 { dir.z = -1.0; wish = 48.0 }
+        v = v.scale(1.0-4.0/128.0)
+        let add = std.f32.min(wish*5.0/128.0,wish-std.f32.sqrt(v.dot(v)))
+        if add > 0.0 { v = v.along(dir,add/std.f32.sqrt(dir.dot(dir))) }
+    }
+    if b.cs_fatigue > 0 { b.cs_fatigue -= 1 }
+    let current = xyz(0.0,0.0,0.0)
+    if flow != 0 && !ladder {
+        let drift: f32 = if t.cs_wet(b,b.eye(1)-b.z) { 150.0 } else { 100.0 }
+        match flow {
+            1 => current.x = drift, 2 => current.y = drift,
+            3 => current.x = -drift, 4 => current.y = -drift,
+            5 => current.z = drift, _ => current.z = -drift,
+        }
+    }
+    let m = t.slide(pos,v.along(current,1.0),16.0,height,1.0/128.0)
+    m.v = m.v.along(current,-1.0)
+    b.x = m.p.x; b.y = m.p.y; b.z = m.p.z
+    b.vx = m.v.x; b.vy = m.v.y; b.vz = m.v.z
+    b.held = jump
+    b.ground = m.v.z <= 0.0 && t.sweep(m.p,xyz(0.0,0.0,-2.0),16.0,height).n.z >= 0.7
+}

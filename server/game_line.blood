@@ -1,0 +1,164 @@
+/// The commands of one player that wait to be run. Each is run once, in order.
+///
+/// A player's own clock makes them, so time has to be watched: every tick grants one
+/// command and a sixty-fourth, for clocks that run a little fast, and what is not used
+/// can be saved up for a quarter of a second. More than that nobody can claim.
+namespace uplinkd
+
+priv const GRANT: u64 = 65
+priv const PRICE: u64 = 64
+priv const SAVED: u64 = PRICE*32
+/// Ticks without a word after which the player's world goes on without them.
+const LINE_LOST: u64 = 32
+
+struct Line {
+    id: u16 = 0, on: bool = false
+    wait: Vec<wire.GameInput> = []
+    // The last that was run or let go. Whatever is newer still has its turn.
+    last: u32 = 0
+    credit: u64 = 0
+    silent: u64 = 0
+    // How often how many were left waiting, over the last second, and how many of
+    // them hardly anybody missed: those are run beside the others.
+    left: [u16; 16] = [0; 16], beats: u64 = 96, spare: u64 = 0
+}
+
+fn Line.hear(mut l: Line, list: [wire.GameInput]) {
+    if !l.on && !list.is_empty() { l.on = true; l.last = list[0].seq.wrapping_sub(1) }
+    for c in list {
+        if !wire.before(l.last,c.seq) { continue }
+        // Packets overtake each other: one that comes late goes where it belongs.
+        let at = l.wait.len()
+        while at > 0 && wire.before(c.seq,l.wait[at-1].seq) { at -= 1 }
+        if at > 0 && l.wait[at-1].seq == c.seq { continue }
+        let _ = try l.wait.insert(at,c)
+    }
+    if l.wait.len() > wire.COMMANDS_MOST { l.shed(l.wait.len()-wire.COMMANDS_MOST) }
+}
+
+/// Lets go of the oldest. Their time is lost, the weapon they chose is not.
+priv fn Line.shed(mut l: Line, n: u64) {
+    if n == 0 { return }
+    wire.shed(mut l.wait,0,n)
+    l.last = l.wait[n-1].seq
+    l.wait.drop_front(n)
+}
+
+/// The server woke late and left out some ticks. That time was real all the same.
+fn Line.late(mut l: Line, ticks: u64) { l.credit = std.num.min(SAVED,l.credit+GRANT*std.num.min(ticks,32)) }
+
+/// Once a tick, before anything is taken.
+fn Line.grant(mut l: Line) {
+    l.credit = std.num.min(SAVED,l.credit+GRANT)
+    l.beats += 1
+    if l.beats == 128 {
+        // One moment in 128 may find nothing waiting. One hiccup must not cost
+        // everything after it.
+        let (rare,k) = (0u16,0u64)
+        while k < 15 && rare+l.left[k] <= 1 { rare += l.left[k]; k += 1 }
+        l.spare = k; l.left = [0; 16]; l.beats = 0
+    }
+    if l.wait.is_empty() { l.silent += 1; l.left[0] += 1; return }
+    l.silent = 0
+    // Late by more than anyone may save up: what cannot be run is let go.
+    if l.wait.len() > 8+l.credit/PRICE { l.shed(l.wait.len()-8-l.credit/PRICE) }
+}
+
+/// The next command, `nth` of this tick. The first whenever there is one, a
+/// second only to catch up: an uneven line keeps as many waiting as it needs to
+/// look even to everybody else, and no more.
+fn Line.take(mut l: Line, nth: u64) -> Option<wire.GameInput> {
+    if l.wait.is_empty() || l.credit < PRICE || (nth > 0 && l.spare == 0) { return .None }
+    if nth > 0 { l.spare -= 1 }
+    l.credit -= PRICE
+    let c = l.wait[0]
+    l.last = c.seq
+    l.wait.drop_front(1)
+    if nth == 0 { l.left[std.num.min(15,l.wait.len())] += 1 }
+    .Some(c)
+}
+
+/// Whether this tick has to be played for somebody who has gone silent.
+fn Line.absent(mut l: Line) -> bool {
+    if l.silent <= LINE_LOST || l.credit < PRICE { return false }
+    l.credit -= PRICE
+    true
+}
+
+test "a line runs every command once and in order, whatever is repeated or lost" {
+    let l = Line {}
+    let list: Vec<wire.GameInput> = []
+    let ran: Vec<u32> = []
+    for n in 1u32..65 {
+        list.push(wire.GameInput { seq: n })
+        // Every third packet is lost, each brings the last eight, some come twice.
+        if n%3 != 0 { let from = if list.len() > 8 { list.len()-8 } else { 0 }; l.hear(list[from..list.len()]); if n%5 == 0 { l.hear(list[from..list.len()]) } }
+        l.grant()
+        for nth in 0..2u64 { if l.take(nth) is .Some(c) { ran.push(c.seq) } }
+    }
+    for i in 0..ran.len() { assert ran[i] == i.to_u32()+1 }
+    assert ran.len() >= 62
+}
+
+test "a command that was overtaken still has its turn, and none has two" {
+    let l = Line {}
+    let list: Vec<wire.GameInput> = []
+    for n in 1u32..25 { list.push(wire.GameInput { seq: n }) }
+    let ran: Vec<u32> = []
+    l.late(32)
+    l.hear(list[0..4]); l.hear(list[12..20]); l.hear(list[4..12]); l.hear(list[2..14]); l.hear(list[20..24])
+    for _ in 0..32u64 { l.grant(); if l.take(0) is .Some(c) { ran.push(c.seq) }; l.hear(list[0..3]) }
+    assert ran.len() == 24
+    for i in 0..24u64 { assert ran[i] == i.to_u32()+1 }
+}
+
+test "ticks the server left out are paid back" {
+    let l = Line {}
+    let list: Vec<wire.GameInput> = []
+    for n in 1u32..21 { list.push(wire.GameInput { seq: n }) }
+    l.hear(list)
+    l.late(20); l.grant()
+    assert l.wait.len() == 20 && l.credit/PRICE <= 32
+}
+
+test "a line grants nobody more time than has passed" {
+    let l = Line {}
+    let ran: u64 = 0
+    let seq: u32 = 0
+    // Four commands a tick, for eight seconds.
+    for _ in 0..1024u64 {
+        let list: Vec<wire.GameInput> = []
+        for _ in 0..4u64 { seq += 1; list.push(wire.GameInput { seq }) }
+        l.hear(list)
+        l.grant()
+        for nth in 0..2u64 { if l.take(nth).is_some() { ran += 1 } }
+    }
+    assert ran >= 1024 && ran <= 1024+16+1
+    // Silence for a second is worth a quarter of one.
+    for _ in 0..128u64 { l.wait.clear(); l.grant() }
+    let after: u64 = 0
+    for _ in 0..64u64 {
+        let list: Vec<wire.GameInput> = []
+        for _ in 0..8u64 { seq += 1; list.push(wire.GameInput { seq }) }
+        l.hear(list); l.grant()
+        for nth in 0..2u64 { if l.take(nth).is_some() { after += 1 } }
+    }
+    assert after <= 64+32+2
+}
+
+test "a player moves by the commands their app sends" {
+    let s = Sim { game: 0, terrain: wire.Terrain.new([])? }
+    s.spawns.push(wire.Body { x: 0.0, y: 0.0, z: 0.0 }); s.angles.push(0.0)
+    s.join(1)
+    let list: Vec<wire.GameInput> = []
+    for n in 1u32..9 { list.push(wire.GameInput { seq: n, buttons: 1 }) }
+    let b = std.bytes.Bytes.new()
+    wire.put_commands(mut b,list)
+    assert wire.get_commands(b).len() == 8
+    s.commands(1,b)
+    assert s.people[0].steps && s.lines.len() == 1 && s.lines[0].wait.len() == 8
+    s.tick()
+    assert s.people[0].cmd.seq == 1
+    for _ in 0..8u64 { s.tick() }
+    assert s.people[0].cmd.seq == 8
+}

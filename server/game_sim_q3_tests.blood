@@ -1,0 +1,407 @@
+namespace uplinkd
+
+priv fn q3_duel() -> Sim fails { wire.Bad } {
+    let s = Sim { game: 0, terrain: wire.Terrain.new([])? }
+    for i in 0..2u64 {
+        s.spawns.push(wire.Body { x: i.to_f32()*256.0, y: 0.0, z: 0.0 })
+        s.angles.push(0.0)
+    }
+    s.join(1); s.join(2)
+    move s
+}
+
+priv fn q3_floor() -> wire.Terrain fails { wire.Bad } {
+    let d = std.bytes.Bytes.new()
+    d.push_u32_le(6)
+    let planes: [f32; 24] = [-1.0,0.0,0.0,1024.0, 1.0,0.0,0.0,1024.0, 0.0,-1.0,0.0,1024.0, 0.0,1.0,0.0,1024.0, 0.0,0.0,-1.0,64.0, 0.0,0.0,1.0,0.0]
+    for x in planes { d.push_u32_le(x.to_bits()) }
+    wire.Terrain.new(d)?
+}
+
+test "q3 spawns avoid occupied starts and pulse by life age" {
+    let s = q3_duel()?
+    assert s.people[1].b.x == 256.0
+    s.people[0].p.health = 0; s.now = 127
+    s.spawn(0); s.tick()
+    assert s.people[0].b.x == 0.0 && s.people[0].p.health == 125
+    assert s.people[0].rounds[2] == 100 && s.people[0].p.owned == 6
+    for _ in 0..127 { s.tick() }
+    assert s.people[0].p.health == 124
+}
+
+test "q3 ammo boxes grant exact amounts before ownership and respect map counts" {
+    let s = q3_duel()?
+    let amounts: [u16; 8] = [50,10,5,5,60,10,30,15]
+    for i in 0..8u64 {
+        s.people[0].rounds[i+2] = 0
+        let box = Prize { item: wire.GameItem { kind: 69 }, value: (i+2).to_u16() }
+        assert s.people[0].q3_take(box,0) == 40
+        assert s.people[0].rounds[i+2] == amounts[i]
+        s.people[0].rounds[i+2] = 199
+        assert s.people[0].q3_take(box,0) == 40 && s.people[0].rounds[i+2] == 200
+        assert s.people[0].q3_take(box,0) == 0
+    }
+    assert s.people[0].p.owned == 6
+    s.people[0].rounds[5] = 0
+    s.entities("[{\"classname\":\"ammo_rockets\",\"origin\":\"0 0 24\",\"count\":\"16\"}]")?
+    s.touch_world(0)
+    assert s.people[0].rounds[5] == 16
+}
+
+test "q3 empty guns choose highest usable weapon and never invent ammo" {
+    let s = q3_duel()?
+    s.people[0].equip(0,[5,7,9])
+    s.people[0].rounds[5] = 0; s.people[0].rounds[9] = 0
+    s.people[0].cmd.buttons = 64
+    s.fire(0)
+    assert s.people[0].arena.lowering == 7 && s.people[0].ready == 19
+    s.now = 19; s.fire(0)
+    assert s.people[0].p.weapon == 7 && s.people[0].ready == 51
+    s.now = 51; s.fire(0)
+    assert s.people[1].p.health == 25 && s.people[0].rounds[7] == 9
+    let mg = Prize { item: wire.GameItem { kind: 2 }, value: 40 }
+    assert s.people[0].q3_take(mg,51) == 5 && s.people[0].p.weapon == 7
+    s.people[0].rounds[7] = 0; s.people[0].rounds[2] = 0
+    s.now = 256; s.fire(0)
+    assert s.people[0].arena.lowering == 1
+}
+
+test "q3 regeneration crosses 100 in two phases and stacks durations" {
+    let s = q3_duel()?
+    let regen = Prize { item: wire.GameItem { kind: 72 }, value: 30 }
+    assert s.people[0].q3_take(regen,128) == 120
+    assert s.people[0].q3_take(regen,256) == 120 && s.people[0].regen == 7808
+    s.people[0].p.health = 99
+    s.people[0].q3_second(384)
+    assert s.people[0].p.health == 110
+    s.people[0].q3_second(512)
+    assert s.people[0].p.health == 115
+    s.people[0].p.health = 200
+    s.people[0].q3_second(640)
+    assert s.people[0].p.health == 200
+}
+
+test "q3 gauntlet only cycles on contact and suit halves direct damage" {
+    let s = q3_duel()?
+    s.people[0].equip(0,[1]); s.people[0].cmd.buttons = 64
+    s.now = 1; s.fire(0)
+    assert s.people[0].flash == 0 && s.people[0].ready == 0
+    s.people[1].b.x = 48.0; s.people[1].suit = 128
+    s.fire(0)
+    assert s.people[0].ready == 52 && s.people[1].p.health == 100
+}
+
+test "q3 grenade has upward bias without extra launch speed" {
+    let s = q3_duel()?
+    s.people[0].equip(0,[4]); s.people[0].cmd.buttons = 64
+    s.fire(0)
+    let a = s.missiles[0].shot
+    assert a.x == 14.0 && a.vz > 128.0 && s.missiles[0].expires == 319
+    assert std.f32.abs(std.f32.sqrt(a.vx*a.vx+a.vz*a.vz)-700.0) < 1.0
+}
+
+// Heights of the original's own frames: ioquake3 at 125 fps, thrown at 87°.
+test "q3 grenade fired at the floor ends where the original's does" {
+    let s = q3_duel()?
+    s.terrain = q3_floor()?
+    s.people[1].b.x = 900.0
+    s.people[0].equip(0,[4]); s.people[0].cmd.pitch = -87.0; s.people[0].cmd.buttons = 64
+    s.fire(0); s.people[0].cmd.buttons = 0
+    let a = s.missiles[0].shot
+    for _ in 0..319 { s.fly(); s.now += 1; a = if s.missiles.is_empty() { a } else { s.missiles[0].shot } }
+    assert std.f32.abs(a.x-58.0) < 2.0 && std.f32.abs(a.z-s.people[0].b.z-26.0) < 2.0
+    s.fly()
+    assert s.missiles.is_empty()
+}
+
+test "q3 plasma splash is 15 and battlesuit preserves rocket jump impulse" {
+    let s = q3_duel()?
+    let m = Missile { shot: wire.GameShot { weapon: 8, z: 1.0 }, owner: 1, damage: 20, expires: 0 }
+    s.q3_blast(m,2)
+    assert s.people[0].p.health == 110
+    s.people[0].suit = 128; m.shot.weapon = 5; m.damage = 100; m.owner = 0
+    s.q3_blast(m,2)
+    assert s.people[0].p.health == 110 && s.people[0].b.vz > 512.0
+}
+
+test "q3 telefrag scores once and bypasses fresh armor" {
+    let s = q3_duel()?
+    s.people[1].b.x = 0.0; s.people[1].p.armor = 200
+    s.q3_telefrag(0); s.q3_telefrag(0)
+    assert s.people[1].p.health == 0 && s.scores[0].kills == 1
+    s.tick(); s.tick()
+    assert s.scores[1].deaths == 1
+    let uid = s.scores[1].uid.clone()
+    let id = s.people[1].p.id
+    s.leave(id)
+    s.enter_as(id,uid,23)
+    assert s.people[1].p.skin == 23 && s.scores[s.people[1].score].deaths == 1
+}
+
+test "q3 dropped ammo adds to inventory once and never respawns" {
+    let s = q3_duel()?
+    let floor = std.bytes.Bytes.new()
+    floor.push_u32_le(6)
+    let planes: [f32; 24] = [-1.0,0.0,0.0,1024.0, 1.0,0.0,0.0,1024.0, 0.0,-1.0,0.0,1024.0, 0.0,1.0,0.0,1024.0, 0.0,0.0,-1.0,64.0, 0.0,0.0,1.0,0.0]
+    for x in planes { floor.push_u32_le(x.to_bits()) }
+    s.terrain = wire.Terrain.new(floor)?
+    s.now = 1
+    s.people[1].equip(0,[5]); s.people[1].rounds[5] = 8
+    s.damage(1,0,256)
+    assert s.prizes.len() == 1
+    s.people[0].b.x = 256.0; s.people[0].rounds[5] = 4
+    s.touch_world(0); s.touch_world(0)
+    assert s.people[0].rounds[5] == 12
+    s.now = 127; s.tick()
+    assert s.prizes.is_empty()
+}
+
+test "q3 pickup queues through cooldown and repeats only replenish ammo" {
+    let s = q3_duel()?
+    let rail = Prize { item: wire.GameItem { kind: 7 }, value: 10 }
+    s.people[0].ready = 64
+    assert s.people[0].q3_take(rail,8) == 5
+    s.now = 63; s.fire(0)
+    assert s.people[0].p.weapon == 2 && s.people[0].requested == 7
+    s.now = 64; s.fire(0)
+    assert s.people[0].arena.lowering == 7
+    s.now = 83; s.fire(0)
+    assert s.people[0].p.weapon == 7 && s.people[0].ready == 115
+    s.people[0].p.weapon = 2
+    assert s.people[0].q3_take(rail,128) == 5
+    assert s.people[0].requested == 0 && s.people[0].rounds[7] == 11
+}
+
+test "q3 snapshot confirms enemy splash and excludes self damage" {
+    let s = q3_duel()?
+    let m = Missile { shot: wire.GameShot { weapon: 5, z: 1.0 }, owner: 0, damage: 100, expires: 128 }
+    s.q3_blast(m,2)
+    assert s.people[0].arena.hits == 0
+    m.shot.x = 256.0
+    s.q3_blast(m,2)
+    s.people[0].quad = 2048
+    let .Some(frame) = wire.decode_frame(s.snapshot()) else { assert false; return }
+    assert wire.q3_hits(frame.players[0]) == 1 && wire.q3_hits(frame.players[1]) == 0
+    assert frame.players[0].owned>>34 == 16
+}
+
+test "q3 landing uses impact energy and suit immunity in the tick loop" {
+    let s = q3_duel()?
+    let floor = std.bytes.Bytes.new()
+    floor.push_u32_le(6)
+    let planes: [f32; 24] = [-1.0,0.0,0.0,1024.0, 1.0,0.0,0.0,1024.0, 0.0,-1.0,0.0,1024.0, 0.0,1.0,0.0,1024.0, 0.0,0.0,-1.0,64.0, 0.0,0.0,1.0,0.0]
+    for x in planes { floor.push_u32_le(x.to_bits()) }
+    s.terrain = wire.Terrain.new(floor)?
+    let speeds: [f32; 5] = [512.0,640.0,800.0,512.0,800.0]
+    let health: [u16; 5] = [125,120,110,105,105]
+    for j in 0..5u64 {
+        s.people[0].b = wire.Body { x: 0.0, y: 0.0, z: 2.0, vz: -speeds[j] }
+        s.people[0].cmd.buttons = if j == 3 { 32 } else { 0 }
+        if j == 4 { s.people[0].suit = 128 }
+        s.tick()
+        assert s.people[0].b.ground && s.people[0].p.health == health[j]
+    }
+    s.people[0].quad = 512
+    s.damage(0,1,512)
+    assert s.prizes.len() == 2
+    s.people[1].b.x = 0.0
+    s.touch_world(1); s.touch_world(1)
+    assert s.people[1].quad == 384 && s.people[1].suit == 128
+}
+
+test "q3 rail range ends at 8192 past muzzle and BFG lives fifteen seconds" {
+    let s = q3_duel()?
+    s.people[0].equip(0,[7]); s.people[0].cmd.buttons = 64
+    s.people[1].b.x = 8240.0
+    s.fire(0)
+    assert s.people[1].p.health == 125
+    s.now = 192; s.people[1].b.x = 8192.0
+    s.fire(0)
+    assert s.people[1].p.health == 25
+    s.now = 384; s.people[0].equip(0,[9]); s.fire(0)
+    assert s.missiles.len() == 1 && s.missiles[0].expires == 1663
+}
+
+test "q3 holdables share a slot, medkit preserves overhealth and teleport preserves gear" {
+    let s = q3_duel()?
+    let med = Prize { item: wire.GameItem { kind: 76 }, value: 1 }
+    let tele = Prize { item: wire.GameItem { kind: 75 }, value: 1 }
+    assert s.people[0].q3_take(med,0) == 60
+    assert s.people[0].q3_take(tele,0) == 0
+    assert s.q3_use(0,1024) && s.people[0].arena.holdable == 76
+    s.people[0].p.health = 1
+    assert s.q3_use(0,1024) && s.people[0].p.health == 125
+    assert s.people[0].q3_take(tele,0) == 60
+    let snapshot = s.people[0].p
+    s.people[0].q3_snapshot(mut snapshot,0)
+    assert snapshot.owned&1 != 0 && snapshot.flags&2048 == 0
+    assert !s.q3_use(0,1024) && s.people[0].arena.holdable == 75
+    assert !s.q3_use(0,0)
+    s.people[1].b.x = 512.0
+    s.people[0].p.armor = 88
+    assert s.q3_use(0,1024) && s.people[0].arena.holdable == 0
+    assert s.people[0].b.x == 256.0 && s.people[0].b.vx == 400.0
+    assert s.people[0].p.armor == 88
+}
+
+test "q3 liquid brushes respect suit, armor bypass and increasing drowning damage" {
+    let s = q3_duel()?
+    let data = std.bytes.Bytes.with_capacity(128)
+    data.push_u32_le(32); data.push_u32_le(6)
+    for axis in 0..3u64 {
+        for n in [1.0f32,-1.0f32] {
+            for j in 0..3u64 { data.push_u32_le(if axis == j { n.to_bits() } else { 0 }) }
+            data.push_u32_le(64.0f32.to_bits())
+        }
+    }
+    s.terrain.q3_liquids(data.view_of())?
+    s.people[0].p.armor = 100
+    s.q3_environment(0)
+    s.now = 1537; s.q3_environment(0)
+    assert s.people[0].p.health == 121 && s.people[0].p.armor == 100
+    s.now += 128; s.q3_environment(0)
+    assert s.people[0].p.health == 115
+    s.people[0].suit = s.now+256
+    s.now += 128; s.q3_environment(0)
+    assert s.people[0].p.health == 115 && s.people[0].arena.air == s.now+1280
+}
+
+test "q3 pickup sequence survives repeats and obituaries preserve projectile weapon" {
+    let s = q3_duel()?
+    let p = Prize { item: wire.GameItem { kind: 69 }, value: 7 }
+    assert take_prize(mut s.people[0],p,1,0) == 40
+    let a = s.people[0].arena.event
+    s.people[0].arena.turn(true)
+    assert take_prize(mut s.people[0],p,2,0) == 40
+    assert s.people[0].arena.event != a && a&63 == 15
+    s.now = 128
+    s.q3_contact(1,s.people[0].score,200,5)
+    let dead = s.people[1].p
+    s.people[1].q3_snapshot(mut dead,s.now)
+    assert dead.health == 0 && (dead.owned>>32)&255 == 5 && dead.owned.to_u16() == 1
+    // Two hundred points on a fresh player is past the gib line.
+    assert dead.owned&(1u64<<40) != 0
+}
+
+test "q3 impact timer roundtrips without affecting hits and repeated hits cannot extend it" {
+    let s = q3_duel()?
+    s.people[0].arena.hits = 255
+    s.people[0].q3_push(1.0,0.0,0.0,100)
+    assert s.people[0].b.q3_impulse == 26
+    s.people[0].b.q3_impulse = 8
+    s.people[0].q3_push(1.0,0.0,0.0,100)
+    assert s.people[0].b.q3_impulse == 8
+    for n in 0..32u64 {
+        s.people[0].b.q3_impulse = n.to_u8()
+        let p = s.people[0].p
+        s.people[0].q3_snapshot(mut p,0)
+        assert wire.q3_impulse(p) == n.to_u8() && wire.q3_hits(p) == 31
+    }
+}
+
+test "q3 two items on one tick are announced one snapshot apart" {
+    let s = q3_duel()?
+    s.people[0].arena.note(14)
+    s.people[0].arena.note(15)
+    assert s.people[0].arena.event&63 == 14
+    let first = s.people[0].arena.event
+    s.people[0].arena.turn(false)
+    assert s.people[0].arena.event == first
+    s.people[0].arena.turn(true)
+    assert s.people[0].arena.event&63 == 15 && s.people[0].arena.event>>6 != first>>6
+    s.people[0].arena.turn(true)
+    s.people[0].arena.note(16)
+    assert s.people[0].arena.event&63 == 16
+}
+
+test "q3 every pick-up reaches a snapshot, whichever tick it falls on" {
+    for beat in 0..4u64 { for gap in 0..5u64 { for first in 8..12u64 {
+        let s = q3_duel()?
+        s.beat = beat
+        let seen: Vec<u8> = []
+        for _ in 0..32u64 {
+            s.tick()
+            if s.now == first { s.people[0].arena.note(15) }
+            if s.now == first+gap { s.people[0].arena.note(4) }
+            if s.now%4 == beat { seen.push(s.people[0].arena.event&63) }
+        }
+        assert seen.contains(15) && seen.contains(4)
+    } } }
+}
+
+test "q3 the dead rise on fire after 1.7 seconds and do not shoot with it" {
+    let s = q3_duel()?
+    s.damage(0,s.people[1].score,300)
+    let press = wire.GameInput { seq: 9, buttons: 64, yaw: 45.0, pitch: 30.0 }
+    s.input(1,wire.pack(press))
+    assert s.people[0].cmd.yaw != 45.0 && s.people[0].cmd.pitch == 0.0
+    for _ in 0..217 { s.people[0].last = s.now; s.tick() }
+    assert s.people[0].p.health == 0
+    for _ in 0..8 { s.people[0].last = s.now; s.tick() }
+    assert s.people[0].p.health > 100 && s.people[0].rounds[2] == 100
+    s.damage(0,s.people[1].score,300); s.people[0].cmd.buttons = 0
+    for _ in 0..512 { s.people[0].last = s.now; s.tick() }
+    assert s.people[0].p.health == 0
+    for _ in 0..2304 { s.people[0].last = s.now; s.tick() }
+    assert s.people[0].p.health > 0
+}
+
+priv fn q3_present(s: Sim) -> u64 { let n: u64 = 0; for p in s.prizes { if p.ready <= s.now { n += 1 } }; n }
+
+test "q3 items of a team take turns and a starting point hands over its gifts" {
+    let s = q3_duel()?
+    for k in 0..3u64 { s.prizes.push(Prize { team: 1, item: wire.GameItem { kind: 5, x: 600.0+k.to_f32()*64.0, z: 24.0 }, value: 10 }) }
+    s.q3_turns()
+    assert q3_present(s) == 1 && s.prizes[0].ready == 0
+    s.now = 1000; s.q3_turn(1,1200)
+    assert q3_present(s) == 0
+    s.now = 1200
+    assert q3_present(s) == 1
+    let give = MapEntity { classname: "target_give", target: "gun", targetname: "start" }
+    let start = MapEntity { classname: "info_player_deathmatch", target: "start", origin: "0 0 24" }
+    s.q3_boons([give,start],"gun",Prize { item: wire.GameItem { kind: 3 }, value: 10 })
+    s.q3_boon(0,s.spawns[0]); s.q3_boon(1,s.spawns[1])
+    assert s.people[0].p.weapon == 3 && s.people[0].rounds[3] == 10 && s.people[1].p.weapon == 2
+}
+
+test "q3 charging alcove gives armor at once and health half a second later" {
+    let s = q3_duel()?
+    let all = [MapEntity { classname: "trigger_multiple", target: "go", wait: "0.5", mins: "-50 -50 -10", maxs: "50 50 90" },MapEntity { classname: "target_give", targetname: "go", target: "shard" },
+        MapEntity { classname: "target_delay", targetname: "go", target: "later", delay: "0.5" },MapEntity { classname: "target_give", targetname: "later", target: "pill" }]
+    s.q3_alcove(all[0],all)
+    s.q3_charge(all,"shard",Prize { item: wire.GameItem { kind: 71 }, value: 5 })
+    s.q3_charge(all,"pill",Prize { item: wire.GameItem { kind: 64 }, value: 5 })
+    s.q3_fill()
+    s.people[0].p.health = 50; s.now = 10
+    s.q3_stand(0); s.q3_stand(1)
+    assert s.people[0].p.armor == 5 && s.people[0].p.health == 50 && s.people[1].p.armor == 0
+    s.now = 73; s.q3_stand(0)
+    assert s.people[0].p.armor == 5
+    s.now = 74; s.q3_stand(0)
+    assert s.people[0].p.armor == 10 && s.people[0].p.health == 55
+}
+
+test "q3 low ammunition counts seconds over every weapon and rides above the deaths" {
+    let f = Fighter { p: wire.GamePlayer { health: 100, deaths: 7, owned: (1u64<<1)|(1u64<<2)|(1u64<<5) }, b: wire.Body { x: 0.0, y: 0.0, z: 0.0 }, cmd: wire.GameInput {}, score: 0 }
+    f.rounds[2] = 5; f.rounds[5] = 4
+    assert f.q3_low() == 0
+    f.rounds[5] = 3
+    assert f.q3_low() == 1
+    let p = f.p
+    f.q3_snapshot(mut p,0)
+    assert p.flags&24 == 0 && (p.deaths>>28)&3 == 1 && p.deaths&65535 == 7
+    f.rounds[2] = 0; f.rounds[5] = 0
+    assert f.q3_low() == 2
+}
+
+test "q3 gesture is announced once until it has played" {
+    let s = q3_duel()?
+    s.people[0].cmd.buttons = 2048; s.now = 100
+    s.q3_fire(0)
+    assert s.people[0].arena.event&63 == 38 && s.people[0].arena.gesture == 394
+    let before = s.people[0].arena.event
+    s.now = 200; s.people[0].arena.told = false; s.q3_fire(0)
+    assert s.people[0].arena.event == before
+    s.now = 394; s.q3_fire(0)
+    assert s.people[0].arena.event != before && s.people[0].arena.event&63 == 38
+}

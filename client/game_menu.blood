@@ -1,0 +1,22 @@
+namespace uplink
+
+fn character(g: u64, skin: u8) -> str {
+    let cs: [str;8] = ["Phoenix","SEAL Team 6","Elite Crew","GSG-9","Arctic","SAS","Guerrilla","GIGN"]
+    if skin == 0 || skin > wire.character_count(g.to_u8()) { return "" }
+    if g == 0 { return Q3_PEOPLE[skin.to_u64()-1].0.clone() }
+    if g == 1 { return cs[skin.to_u64()-1].clone() }
+    wire.role_name(g.to_u8(),wire.character_role(g.to_u8(),skin))
+}
+
+fn load_title(mut a: App, gpu: gfx.Gpu, res: str, game: u64) needs { mac.Sys, mac.Kit, photo.Img, std.sys.Fs } {
+    load_menu_files(mut a,gpu.device,res,game)
+    if game == 1 { cs_load_menu(mut a) }
+    if game == 0 { q3_menu_audio(mut a) }
+    let tables = image_tables("$res/Games")
+    for n in 1..wire.character_count(game.to_u8()).to_u64()+1 {
+        let data = std.sys.Fs.read("$res/Games/faces/$game/$n.png") catch { _ => continue }
+        let packed = packed_texture(gpu.device,tables,data)
+        if packed is .None { packed = photo.texture(gpu.device,data) }
+        if packed is .Some(t) { a.portraits.push((game,n,t)) }
+    }
+}

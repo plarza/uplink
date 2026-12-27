@@ -1,0 +1,78 @@
+namespace utx
+
+// Coded by scripts/archive/codec/utg.c. The numbers are what its own decoder rebuilt.
+
+test "map mesh decodes to the encoder's own result, and damage cannot trap" {
+    let src: Vec<u8> = [85,84,77,49,36,0,0,0,0,95,252,128,3,0,6,0,8,112,59,255,252,192,55,255,253,207,230,91,
+        164,179,212,200,21,3,49,13,126,245,11,181,17,170,39,216,82,132,228,24,63,231,40,159,251,111,254,24,
+        171,166,133,121,177,225,199,83,26,213,1,179,242,75,68,59,116,236,16,55,43,155,146,111,112,210,254,74,
+        108,133,49,246]
+    let .Some(out) = geometry(src) else { assert false; return }
+    assert out.len() == 1152
+    let sum: u32 = 0
+    for x in out { sum = sum.wrapping_mul(31).wrapping_add(x.to_u32()) }
+    assert sum == 1066594423
+    for i in 0..src.len() {
+        let _ = geometry(src.view_of()[0..i])
+        for v in [0u8,127u8,255u8] {
+            let bad = src.clone()
+            bad[i] = v
+            let _ = geometry(bad)
+        }
+    }
+}
+
+test "hulls decodes to the encoder's own result, and damage cannot trap" {
+    let src: Vec<u8> = [85,84,72,49,75,0,0,0,0,0,0,0,33,0,0,0,12,9,135,254,127,247,113,92,207,178,196,183,
+        2,57,76,119,25,75,20,215,198,144,234,10,46,231,251,65,49,185,50,192,0]
+    let .Some(out) = geometry(src) else { assert false; return }
+    assert out.len() == 300
+    let sum: u32 = 0
+    for x in out { sum = sum.wrapping_mul(31).wrapping_add(x.to_u32()) }
+    assert sum == 131595643
+    for i in 0..src.len() {
+        let _ = geometry(src.view_of()[0..i])
+        for v in [0u8,127u8,255u8] {
+            let bad = src.clone()
+            bad[i] = v
+            let _ = geometry(bad)
+        }
+    }
+}
+
+test "vertex animation decodes to the encoder's own result, and damage cannot trap" {
+    let src: Vec<u8> = [85,84,65,49,128,0,0,0,1,0,0,0,0,0,0,0,4,0,4,0,91,187,144,149,150,105,37,176,
+        180,131,210,94,32,153,244,203,84,138,141,175,221,119,212,192,221,150,2,101,180,128]
+    let .Some(out) = geometry(src) else { assert false; return }
+    assert out.len() == 128
+    let sum: u32 = 0
+    for x in out { sum = sum.wrapping_mul(31).wrapping_add(x.to_u32()) }
+    assert sum == 17537152
+    for i in 0..src.len() {
+        let _ = geometry(src.view_of()[0..i])
+        for v in [0u8,127u8,255u8] {
+            let bad = src.clone()
+            bad[i] = v
+            let _ = geometry(bad)
+        }
+    }
+}
+
+test "skeleton clip decodes to the encoder's own result, and damage cannot trap" {
+    let src: Vec<u8> = [85,84,75,49,192,1,0,0,16,0,0,0,6,0,3,0,0,0,0,0,6,0,0,0,0,0,240,65,
+        3,0,0,0,0,27,211,151,115,241,202,81,108,83,220,92,171,241,38,46,0,187,87,50,57,186,47,215,
+        167,184,82,50,199,229,224,58,25,84,255,189,8,208,59,211,207,37,221,133,38,187,124]
+    let .Some(out) = geometry(src) else { assert false; return }
+    assert out.len() == 448
+    let sum: u32 = 0
+    for x in out { sum = sum.wrapping_mul(31).wrapping_add(x.to_u32()) }
+    assert sum == 416848855
+    for i in 0..src.len() {
+        let _ = geometry(src.view_of()[0..i])
+        for v in [0u8,127u8,255u8] {
+            let bad = src.clone()
+            bad[i] = v
+            let _ = geometry(bad)
+        }
+    }
+}

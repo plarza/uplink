@@ -26,11 +26,121 @@ pub fn scene() -> App {
 }
 
 /// Draws one frame of `name` and saves its raw pixels.
-pub fn shoot(name: str, path: str, w: f32, h: f32) needs { mac.Sys, std.sys.Fs, std.sys.Stdio } fails { wire.Bad } {
+pub fn shoot(name: str, path: str, w: f32, h: f32) needs { gamerender.Metal, mac.Sys, mac.Kit, photo.Img, std.sys.Fs, std.sys.Stdio } fails { wire.Bad } {
     let gpu = gfx.Gpu.open()?
+    defer gpu.close_preview()
     let icons = std.sys.Fs.read("client/res/art.z") catch { _ => fail wire.Bad { why: "run from the project's folder" } }
     let k = kit.Kit.new(gfx.Letters.open(gpu.device, 2.0, icons)?)
     let a = scene()
+    if name == "fun-tree" || name == "fun-list" || name == "fun-pack" {
+        a.conns[0].membership(2,275)
+    }
+    if name == "fun-list" { a.conns[0].choosing = true; k.m.focus = kit.id("Fun opening") }
+    if name == "fun-pack" { request_pack(mut a,1,wire.NO_MAP); a.progress = PACK.1/2 }
+    if name == "fun-error" {
+        request_pack(mut a,1,275)
+        a.downloading = false
+        a.pack_error = "Connection lost"
+        a.conns[0].membership(2,275)
+    }
+    if name == "fun-full" {
+        for id in 2..66u16 {
+            if id > 2 {
+                let p = a.conns[0].clients[1].clone()
+                p.id = id
+                p.nick = "Player $id"
+                p.role = .Guest
+                p.showing.clear()
+                p.status.mic_muted = id%2 == 0
+                p.status.sound_muted = id%4 == 0
+                a.conns[0].clients.push(move p)
+            }
+            a.conns[0].membership(id,275)
+        }
+        k.m.scrolls.insert(kit.id("tree"),70.0*24.0)
+    }
+    if name == "fun-input" {
+        a.conns[0].membership(2,275)
+        a.conns[0].pick = .Server
+        let r = gfx.box(0.0,0.0,256.0,24.0)
+        k.begin(w,h,2.0,1)
+        k.m.input.x = 96.0
+        k.m.input.y = 12.0
+        k.m.input.press = true
+        fun_row(mut k,mut a,.Player { id: 2 },r)
+        if a.conns[0].pick != (Pick.Client { id: 2 }) || !a.pack_queue.is_empty() || !a.orders.is_empty() { fail wire.Bad { why: "player selection joined" } }
+        k.m.input.clear()
+        k.m.input.press = true
+        fun_row(mut k,mut a,.Lobby { map: 275,count: 1 },r)
+        k.m.input.clear()
+        k.m.input.release = true
+        fun_row(mut k,mut a,.Lobby { map: 275,count: 1 },r)
+        if a.conns[0].join_after != 275 || a.pack_queue.len() != 1 { fail wire.Bad { why: "cold join" } }
+        k.m.input.clear()
+        tree_view(mut k,mut a,gfx.box(0.0,0.0,256.0,128.0))
+        if k.m.focus != kit.id("Fun transfer") { fail wire.Bad { why: "transfer not focused" } }
+        a.downloading = false
+        a.pack_error = "Connection lost"
+        k.m.input.clear()
+        k.m.input.keys.push(kit.Key { code: kit.RETURN,text: "",mods: kit.Mods {},again: false })
+        tree_view(mut k,mut a,gfx.box(0.0,0.0,256.0,512.0))
+        if !a.downloading || a.conns[0].join_after != 275 || a.pack_queue.len() != 2 { fail wire.Bad { why: "retry lost map" } }
+        k.m.input.clear()
+        k.m.input.keys.push(kit.Key { code: kit.ESCAPE,text: "",mods: kit.Mods {},again: false })
+        tree_view(mut k,mut a,gfx.box(0.0,0.0,256.0,512.0))
+        if a.conns[0].join_after != wire.NO_MAP || k.m.focus != kit.id("Fun titles") { fail wire.Bad { why: "cancel focus" } }
+        k.m.input.clear()
+        k.m.input.x = 96.0
+        k.m.input.y = 12.0+9.0*24.0
+        k.m.scrolls.insert(kit.id("tree"),0.0)
+        tree_view(mut k,mut a,gfx.box(0.0,0.0,256.0,512.0))
+        if a.conns[0].title_index != 1 { fail wire.Bad { why: "hover focus" } }
+        k.m.input.keys.push(kit.Key { code: kit.DOWN,text: "",mods: kit.Mods {},again: false })
+        tree_view(mut k,mut a,gfx.box(0.0,0.0,256.0,512.0))
+        if a.conns[0].title_index != 2 { fail wire.Bad { why: "stationary pointer took keyboard focus" } }
+        k.m.input.clear()
+        k.m.input.x = -1.0
+        k.m.input.y = -1.0
+        a.prepared = true
+        a.conns[0].choosing = false
+        enter_lobby(mut a,275)
+        if a.orders.len() != 1 || a.conns[0].here() != 1 || !a.sounds.is_empty() { fail wire.Bad { why: "warm join changed voice" } }
+    }
+    let games = [(13u16,"fun","fun-play"), (275,"fun-cs","fun-play-cs"), (514,"fun-et","fun-play-et"), (768,"fun-tfc","fun-play-tfc")]
+    for (map, gallery, play) in games {
+        let g = (map/256).to_u64()
+        let title = name == "$gallery-title"
+        let people = name == "$gallery-characters"
+        let page: u8 = if name == "$gallery-scores" || name == "$gallery-crowd" { SCORES } else if name == "$gallery-menu" { PAUSE }
+            else if name == "fun-cs-loadout" && g == 1 { ARMORY } else { 0 }
+        if !title && !people && name != gallery && name != play && name != "$gallery-entry" && page == 0 { continue }
+        a.conns[0].membership(2,map)
+        a.conns[0].title_index = g
+        a.prepared = true
+        a.on_disk = true
+        if name == gallery || title || people {
+            a.conns[0].choosing = true
+            a.conns[0].game_list = false
+            a.conns[0].game_menu = if people { ROSTER } else if title { 0 } else { MAPS }
+        } else {
+            a.conns[0].membership(1,map)
+            a.conns[0].game_menu = page
+            a.conns[0].snapshot.players = [wire.GamePlayer { id: 1, kills: 8, deaths: 4, health: 100, armor: 64, weapon: 1, ammo: 32, role: 1 },
+                                  wire.GamePlayer { id: 2, kills: 16, deaths: 8 }]
+            if name == "$gallery-entry" { a.conns[0].snapshot.players.clear() }
+            if name == "$gallery-crowd" {
+                let c = a.conns[0].clients[1].clone()
+                for id in 3..65u16 {
+                    let one = c.clone()
+                    one.id = id; one.nick = if id == 9 { "Réseau東京Player" } else { "Player $id" }
+                    a.conns[0].clients.push(move one)
+                    a.conns[0].snapshot.players.push(wire.GamePlayer { id, kills: (id*7%31).to_u32(), deaths: (id%13).to_u32(), health: 100, role: (id%5+1).to_u8(), skin: (id%10+1).to_u8() })
+                }
+            }
+        }
+        load_title(mut a,gpu,"dist/unified",g)
+        break
+    }
     // Twice: the first frame only learns where things are.
     for n in 0..3u64 {
         k.begin(w, h, 2.0, 1000000000 + n * 16000000)

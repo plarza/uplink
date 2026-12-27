@@ -1,0 +1,182 @@
+/// What the ground and walls of an ET map are made of, a byte per brush face.
+namespace wire
+
+// Low four bits: 0 stone, 1 metal, 2 wood, 3 grass, 4 gravel, 5 roof, 6 snow,
+// 7 carpet, 8 glass, and 11, 12, 14 the grass, gravel and snow a mine can be
+// buried in. 16 is silent underfoot, 32 swallows bullets, 64 takes no
+// mark.
+pub const ET_SILENT: u8 = 16
+pub const ET_VOID: u8 = 32
+pub const ET_CLEAN: u8 = 64
+
+// Records in the shot list that are not missiles. Added to one of these, the
+// low bits above say what was struck or trodden on.
+pub const ET_HIT: u8 = 32
+pub const ET_HIT_CLEAN: u8 = 48
+pub const ET_STEP: u8 = 64
+pub const ET_LAND: u8 = 80
+
+// Bombs and shells about to go off, the sound of the aircraft, and a line for
+// the middle of one player's screen, whose number travels in x.
+pub const ET_BOMB: u8 = 26
+pub const ET_SHELL: u8 = 27
+pub const ET_PLANE: u8 = 96
+pub const ET_NOTICE: u8 = 97
+pub const ET_SKILL: u8 = 98
+// Somebody says one of thirteen things to all: which, and sixteen times how.
+pub const ET_VOICE: u8 = 99
+// A line of the statistics somebody asked for: the weapon and 32 times the
+// kills, hits and 4096 times shots, deaths and 4096 times head shots. Line 24 on
+// are the seven skills, 31 the damage dealt and taken. Then the best of all.
+pub const ET_TALLY: u8 = 100
+pub const ET_BEST: u8 = 101
+// Asked for in place of a weapon, from this number on: thirteen things to say,
+// then the two statistics.
+pub const ET_ASK: u8 = 100
+pub const ET_ASK_TALLY: u8 = 113
+pub const ET_ASK_BEST: u8 = 114
+pub const ET_ARMED: f32 = 0.0009765625
+pub const ET_AGE: f32 = 0.0000002384185791015625
+pub const ET_SPENT: f32 = 0.001953125
+/// G_weapStatIndex_MOD: knife, Luger, Colt, MP40, Thompson, Sten, FG42,
+/// Panzerfaust, flamethrower, grenade, mortar, dynamite, air strike, artillery,
+/// syringe, smoke, satchel, rifle grenade, mine, MG42, Garand, K43.
+pub fn et_line(w: u8) -> u64 {
+    match w {
+        1 => 0, 2 => 1, 14 => 2, 3 => 3, 4 => 4, 12 => 5, 11 => 6, 5 => 7, 7 => 8, 9 => 9, 8 => 10, 17 => 11,
+        23 | ET_BOMB => 12, ET_SHELL => 13, 20 => 14, 28 => 15, 19 => 16, 24 => 17, 18 => 18,
+        6 | ET_MOUNTED => 19, 13 | 16 => 20, 10 | 15 => 21, _ => 22,
+    }
+}
+/// Whether what was last seen as this has gone off, now that it is gone.
+pub fn et_burst(a: GameShot) -> bool {
+    if a.weapon == 17 || a.weapon == 18 { a.vx == ET_ARMED } else { a.weapon != 19 || a.vx != ET_SPENT }
+}
+pub const ET_SAY_SET: u8 = 1
+pub const ET_SAY_ARMING: u8 = 2
+pub const ET_SAY_ARMED: u8 = 3
+pub const ET_SAY_DEFUSING: u8 = 4
+pub const ET_SAY_BURYING: u8 = 5
+pub const ET_SAY_BURIED: u8 = 6
+pub const ET_SAY_LIFTING: u8 = 7
+pub const ET_SAY_LIFTED: u8 = 8
+pub const ET_SAY_HARD: u8 = 9
+pub const ET_SAY_MANY: u8 = 10
+pub const ET_SAY_DISARMING: u8 = 11
+pub const ET_SAY_DISARMED: u8 = 12
+pub const ET_SAY_AIR: u8 = 13
+pub const ET_SAY_AIR_ABORT: u8 = 14
+pub const ET_SAY_GUNS: u8 = 15
+pub const ET_SAY_GUNS_ABORT: u8 = 16
+// One to ten added to the first, and four levels of seven skills to the other.
+pub const ET_SAY_RANK: u8 = 16
+pub const ET_SAY_SKILL: u8 = 27
+
+pub fn et_solid(w: u8) -> bool { w == 29 || (w >= ET_HIT && w < ET_STEP) }
+pub fn et_material(w: u8) -> u8 { if w < ET_HIT { 0 } else { w&15 } }
+
+// Faces of each leaf, where its first byte is and how many it was shipped with.
+pub struct EtGround { spans: Vec<(u32,u32)> = [], kinds: Vec<u8> = [] }
+
+/// The faces are listed in the order of the collision file. The tree has moved
+/// the brushes since, and may have added bevels after their own planes.
+pub fn Terrain.et_ground(t: Terrain, brushes: [u8], kinds: [u8]) -> EtGround fails { Bad } {
+    let leaf: Vec<u64> = Vec.filled(t.faces.len()+1,std.u64.MAX)
+    for i in 0..t.nodes.len() { if t.nodes[i].end != 0 { leaf[t.nodes[i].first] = i } }
+    let spans: Vec<(u32,u32)> = Vec.filled(t.nodes.len(),(0u32,0u32))
+    let (at,face) = (0u64,0u64)
+    for i in leaf {
+        if i == std.u64.MAX { continue }
+        while brush_mark(brushes,at) != 0 { at += 68 }
+        if brushes.len()-at < 4 { fail Bad { why: "surfaces outrun the collision" } }
+        let n = std.bytes.load_u32_le(brushes,at).to_u64()
+        spans[i] = (face.to_u32(),n.to_u32())
+        at += 4+n*16; face += n
+    }
+    if at != brushes.len() || face != kinds.len() { fail Bad { why: "surfaces do not match the collision" } }
+    let own: Vec<u8> = []
+    for k in kinds { own.push(k) }
+    EtGround { spans: move spans, kinds: move own }
+}
+
+// Everyone but the engineer only wants to know what it is made of.
+priv fn EtGround.kind(g: EtGround, t: Terrain, h: Contact3) -> u8 {
+    let k = g.raw(t,h)
+    if k&15 > 10 { k-8 } else { k }
+}
+
+/// Whether a mine lying here can be armed. A map without surfaces takes any.
+pub fn EtGround.soft(g: EtGround, t: Terrain, x: f32, y: f32, z: f32) -> bool {
+    g.spans.is_empty() || g.raw(t,t.sweep(xyz(x,y,z+1.0),xyz(0.0,0.0,-16.0),0.0,0.0))&15 > 10
+}
+
+priv fn EtGround.raw(g: EtGround, t: Terrain, h: Contact3) -> u8 {
+    if h.inside || h.f >= 1.0 || h.leaf >= g.spans.len() { return 0 }
+    let first = t.nodes[h.leaf].first
+    let (at,n) = g.spans[h.leaf]
+    for j in 0..n.to_u64() {
+        let f = t.faces[first+j]
+        if f.n.x == h.n.x && f.n.y == h.n.y && f.n.z == h.n.z { return g.kinds[at.to_u64()+j] }
+    }
+    0
+}
+
+/// The face a round stopped on, from a little before the end of its path.
+pub fn EtGround.struck(g: EtGround, t: Terrain, a: GameShot, f: f32) -> u8 {
+    let d = xyz(a.vx,a.vy,a.vz)
+    let length = std.f32.sqrt(d.dot(d))
+    if length < 1.0 || g.spans.is_empty() { return 0 }
+    let back = std.f32.max(0.0,f-8.0/length)
+    g.kind(t,t.sweep(xyz(a.x,a.y,a.z).along(d,back),d.scale(24.0/length),0.0,0.0))
+}
+
+/// The first face along a line, if there is one.
+pub fn EtGround.met(g: EtGround, t: Terrain, a: GameShot) -> Option<u8> {
+    let h = t.sweep(xyz(a.x,a.y,a.z),xyz(a.vx,a.vy,a.vz),0.0,0.0)
+    if h.inside || h.f >= 1.0 { return .None }
+    .Some(if g.spans.is_empty() { 0 } else { g.kind(t,h) })
+}
+
+/// What a soldier stands on.
+pub fn EtGround.under(g: EtGround, t: Terrain, b: Body) -> u8 {
+    if g.spans.is_empty() { return 0 }
+    g.kind(t,t.sweep(xyz(b.x,b.y,b.z+1.0),xyz(0.0,0.0,-4.0),18.0,b.height(2)))
+}
+
+test "ET surfaces name the face that was hit after the tree reorders brushes" {
+    // Two boxes, the later one lower in x, so the tree swaps them.
+    let b = std.bytes.Bytes.new()
+    for x in [256.0f32,0.0] {
+        b.push_u32_le(6)
+        let planes: [(f32,f32,f32,f32);6] = [(1.0,0.0,0.0,x+64.0),(-1.0,0.0,0.0,-x),(0.0,1.0,0.0,64.0),(0.0,-1.0,0.0,0.0),(0.0,0.0,1.0,64.0),(0.0,0.0,-1.0,0.0)]
+        for p in planes { for v in [p.0,p.1,p.2,p.3] { b.push_u32_le(v.to_bits()) } }
+    }
+    let kinds: Vec<u8> = [1,1,1,1,2,1,3,3,3,3,14,3]
+    let t = Terrain.new(b.view_of())?
+    let g = t.et_ground(b.view_of(),kinds)?
+    let down = GameShot { x: 288.0, y: 32.0, z: 128.0, vz: -256.0 }
+    assert g.struck(t,down,0.25) == 2
+    down.x = 32.0
+    assert g.struck(t,down,0.25) == 6
+    assert g.soft(t,32.0,32.0,64.0) && !g.soft(t,288.0,32.0,64.0)
+    assert g.struck(t,GameShot { x: -64.0, y: 32.0, z: 32.0, vx: 256.0 },0.25) == 3
+    assert g.under(t,Body { x: 32.0, y: 32.0, z: 64.03125 }) == 6
+    assert g.under(t,Body { x: 32.0, y: 32.0, z: 512.0 }) == 0
+    // The same boxes behind a mark, for bodies only: a round passes, a soldier stands.
+    let shut = std.bytes.Bytes.new()
+    shut.push_u32_le(4)
+    for _ in 0..4u64 { for v in [0.0f32,0.0,1.0,65545.0] { shut.push_u32_le(v.to_bits()) } }
+    shut.push_bytes(b.view_of())
+    t = Terrain.new(shut.view_of())?
+    let c = t.et_ground(shut.view_of(),kinds)?
+    assert t.ray(down.x,down.y,down.z,0.0,0.0,-256.0) == 1.0
+    assert t.flight(down.x,down.y,down.z,0.0,0.0,-256.0) == 1.0
+    assert c.under(t,Body { x: 32.0, y: 32.0, z: 64.03125 }) == 6
+    // And with a mark that names missiles too.
+    let five = std.bytes.Bytes.new()
+    five.push_u32_le(4)
+    for _ in 0..4u64 { for v in [0.0f32,0.0,1.0,65549.0] { five.push_u32_le(v.to_bits()) } }
+    five.push_bytes(b.view_of())
+    t = Terrain.new(five.view_of())?
+    assert t.ray(down.x,down.y,down.z,0.0,0.0,-256.0) == 1.0 && t.flight(down.x,down.y,down.z,0.0,0.0,-256.0) < 1.0
+}

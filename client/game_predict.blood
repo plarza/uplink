@@ -1,0 +1,140 @@
+/// Predict only the local body. The server owns inventory, damage and all other players.
+namespace uplink
+
+priv const STEP_NS: u64 = wire.STEP_NS
+
+pub struct Prediction {
+    terrain: wire.Terrain
+    player: wire.GamePlayer = wire.GamePlayer {}
+    body: wire.Body = wire.Body { x: 0.0, y: 0.0, z: 0.0 }
+    started: bool = false, held: bool = false
+    // The snapshot this stands on, and the last command run since.
+    tick: u32 = 0, done: u32 = 0, last: u64 = 0, phase: u64 = 0
+    error2: f32 = 0.0
+    correction_left: u64 = 0
+    dx: f32 = 0.0, dy: f32 = 0.0, dz: f32 = 0.0
+}
+
+pub fn Prediction.new(data: [u8]) -> Prediction fails { wire.Bad } {
+    Prediction { terrain: wire.Terrain.new(data)? }
+}
+
+pub fn authoritative(p: wire.GamePlayer) -> wire.Body {
+    wire.Body { x: p.x, y: p.y, z: p.z, vx: p.vx, vy: p.vy, vz: p.vz,
+        q3_impulse: wire.q3_impulse(p), et_jump: wire.et_jump_delay(p), cs_fatigue: (p.owned>>56).to_u8(), ground: p.flags & 1 != 0, duck: p.flags & 2 != 0 }
+}
+
+priv fn predict_step(t: wire.Terrain, mut b: wire.Body, game: u8, p: wire.GamePlayer, cmd: wire.GameInput) {
+    if game == 2 && p.weapon == wire.ET_MOUNTED { if t.et_manned(b) is .Some(k) {
+        let (yaw,pitch) = t.mounts[k].hold(cmd.yaw,cmd.pitch)
+        t.et_crew(mut b,t.mounts[k],yaw,pitch)
+        return
+    } }
+    let buttons = if game == 2 { let stance = t.et_stance(mut b,cmd.yaw,p.weapon,cmd.buttons); wire.et_move(mut b,p.weapon,stance,wire.et_stamina(p)) } else { cmd.buttons }
+    if game == 3 && p.role == 4 && buttons&4096 != 0 && p.owned&(1u64<<61) == 0 && b.ground && (p.owned>>40)&511 == 0 {
+        buttons &= 0xffe0; b.vx = 0.0; b.vy = 0.0
+    }
+    let speed = wire.run_speed(game,p.role,p.weapon,if game == 2 && p.flags&64 != 0 { buttons|32768 } else { buttons },game != 1 && game != 2 && p.flags & 16 != 0)
+    if game == 3 && p.owned&(1u64<<59) != 0 { speed *= 0.5 }
+    if game == 3 { speed *= wire.tfc_limp(p.owned) }
+    if game == 1 { t.cs_move(mut b,cmd.yaw,cmd.pitch,buttons,speed); return }
+    let forward: f32 = if buttons & 1 != 0 { 1.0 } else if buttons & 2 != 0 { -1.0 } else { 0.0 }
+    let right: f32 = if buttons & 8 != 0 { 1.0 } else if buttons & 4 != 0 { -1.0 } else { 0.0 }
+    if game == 0 { t.q3_move(mut b,cmd,speed,p.flags&256 != 0); return }
+    if game == 3 { t.tfc_move(mut b,cmd.yaw,cmd.pitch,buttons,speed); return }
+    if game == 2 { t.et_walk(mut b,cmd.yaw,cmd.pitch,buttons,speed); return }
+    t.run_body(mut b,game,cmd.yaw,forward,right,buttons & 16 != 0,buttons & 32 != 0,1.0/128.0,speed)
+}
+
+priv fn Prediction.ride(mut r: Prediction, game: u8) {
+    for m in mut r.terrain.movers { r.terrain.shapes.advance(mut m) }
+    r.terrain.settle_crates()
+    r.terrain.carry(mut r.body,game)
+}
+
+priv fn Prediction.run(mut r: Prediction, game: u8, cmd: wire.GameInput) {
+    r.ride(game)
+    predict_step(r.terrain,mut r.body,game,r.player,cmd)
+    r.done = cmd.seq
+}
+
+// The server has run every command up to p.seq, each once. From where that left
+// the player, run the rest again.
+priv fn Prediction.reconcile(mut r: Prediction, game: u8, tick: u32, p: wire.GamePlayer, steps: [wire.GameInput], states: [wire.MoverState], smooth: bool) {
+    let previous = r.body
+    r.body = authoritative(p)
+    if game == 2 { wire.et_restore(mut r.body,p.armor) }
+    for c in steps { if c.seq == p.seq { r.held = c.buttons&16 != 0 } }
+    r.body.held = r.held
+    r.player = p; r.tick = tick; r.done = p.seq
+    r.terrain.restore_movers(states)
+    if p.health != 0 { for c in steps { if wire.before(r.done,c.seq) { r.run(game,c) } } }
+    if !smooth { r.dx = 0.0; r.dy = 0.0; r.dz = 0.0; r.correction_left = 0; return }
+    let (ex,ey,ez) = (previous.x-r.body.x,previous.y-r.body.y,previous.z-r.body.z)
+    r.error2 = ex*ex + ey*ey + ez*ez
+    // Only the camera carries residual error. Large corrections (teleports)
+    // must become visible immediately, with no path across intervening walls.
+    if previous.x == r.body.x && previous.y == r.body.y && previous.z == r.body.z { return }
+    r.correction_left = STEP_NS*4
+    r.dx += previous.x-r.body.x
+    r.dy += previous.y-r.body.y
+    r.dz += previous.z-r.body.z
+    if r.dx*r.dx+r.dy*r.dy+r.dz*r.dz > 1024.0 {
+        r.correction_left = 0
+        r.dx = 0.0; r.dy = 0.0; r.dz = 0.0
+    }
+}
+
+/// The player now. `steps` are the commands made so far, from the last one answered
+/// on, `next` is the one being made and `phase` how far it has got.
+pub fn Prediction.advance(mut r: Prediction, game: u8, tick: u32, p: wire.GamePlayer, steps: [wire.GameInput], next: wire.GameInput, phase: u64, now: u64, states: [wire.MoverState]) -> wire.Body {
+    r.error2 = 0.0
+    let fresh = !r.started || wire.before(r.tick,tick)
+    let elapsed = if r.started && now > r.last { now-r.last } else { 0 }
+    r.last = now
+    // Consume the old camera offset before installing a new one. Its remaining
+    // lifetime is measured in time, independent of how many displays sample it.
+    if r.correction_left != 0 {
+        let left = r.correction_left-std.num.min(elapsed,r.correction_left)
+        let scale = left.to_f32()/r.correction_left.to_f32()
+        r.dx *= scale; r.dy *= scale; r.dz *= scale
+        r.correction_left = left
+    }
+    if !fresh && r.player.health != 0 { for c in steps { if wire.before(r.done,c.seq) { r.run(game,c) } } }
+    if fresh {
+        // First what the last picture did not know yet, so that only real news counts as an error.
+        let smooth = r.started && p.health != 0 && r.player.health != 0 && p.id == r.player.id && elapsed < STEP_NS*128
+        if smooth { for c in steps { if wire.before(r.done,c.seq) { r.run(game,c) } } }
+        r.started = true
+        r.reconcile(game,tick,p,steps,states,smooth)
+    }
+    r.phase = phase
+    if r.player.health == 0 { return r.body }
+    // Preview a fraction of the next fixed step. Never feed rendered positions
+    // back into collision or the history used for server reconciliation.
+    let view = r.body
+    if phase != 0 {
+        predict_step(r.terrain,mut view,game,r.player,next)
+        r.terrain.preview_ride(mut view)
+        let f = phase.to_f32()/STEP_NS.to_f32()
+        view.x = r.body.x+(view.x-r.body.x)*f
+        view.y = r.body.y+(view.y-r.body.y)*f
+        view.z = r.body.z+(view.z-r.body.z)*f
+    }
+    view.x += r.dx; view.y += r.dy; view.z += r.dz
+    view
+}
+
+pub fn Prediction.error_units(r: Prediction) -> f32 { std.f32.sqrt(r.error2) }
+
+/// Keep the visible platform on the same fractional tick as its rider.
+pub fn Prediction.render_phase(r: Prediction, sample: wire.MoverState) -> f32 {
+    let i = sample.id.to_u64()
+    if i >= r.terrain.movers.len() { return sample.phase }
+    let m = r.terrain.movers[i]
+    let phase = m.state.phase+m.state.rate*r.phase.to_f32()/STEP_NS.to_f32()
+    if m.kind == 15 { return std.f32.clamp(phase,-1.0,1.0) }
+    if m.kind >= 13 { return phase }
+    if m.kind == 5 && phase >= 1.0 { return phase-1.0 }
+    std.f32.clamp(phase,if m.swings() { -1.0 } else { 0.0 },1.0)
+}

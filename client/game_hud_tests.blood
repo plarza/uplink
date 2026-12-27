@@ -1,0 +1,19 @@
+namespace gamerender
+
+test "HUD batches use 32-byte instances, including zero and melee cases" {
+    let b = std.bytes.Bytes.with_capacity(4096)
+    let p = wire.GamePlayer { health: 125, armor: 100, weapon: 2, ammo: 0, role: 2, flags: 65535 }
+    q3_hud(mut b,640.0,480.0,p,0,false)
+    // Seven digits, ammo, portrait, armour and six active powerups.
+    assert b.len() == 16 * 32
+    b.clear()
+    gold_hud(mut b, 640.0, p, false)
+    assert b.len() == 14 * 32
+    b.clear()
+    p.weapon = 15
+    gold_hud(mut b, 640.0, p, true)
+    assert b.len() == 12 * 32
+    b.clear()
+    territory_hud(mut b, 640.0, p)
+    assert b.len() == 13 * 32
+}

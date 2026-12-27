@@ -1,0 +1,63 @@
+namespace uplinkd
+
+test "rewind rail hits a departed pose without moving the live player" {
+    let s = Sim { game: 0, terrain: wire.Terrain.new([])? }
+    s.entities("[{\"classname\":\"info_player_deathmatch\",\"origin\":\"0 0 24\"},{\"classname\":\"info_player_start\",\"origin\":\"256 0 24\"}]")?
+    s.join(1); s.join(2)
+    for _ in 0..4 { s.tick() }
+    s.people[1].b.y = 256.0
+    s.people[1].p.health = 100
+    // A pickup queues a switch. Rewind needs the rail ready on the shot tick.
+    s.people[0].equip(0,[7])
+    s.input(1,wire.pack(wire.GameInput { seq: 2, buttons: 64, seen: 4 }))
+    s.input(1,wire.pack(wire.GameInput { seq: 1, seen: 1 }))
+    s.tick()
+    assert s.people[1].p.health == 0
+    assert s.people[1].b.y == 256.0
+    assert s.rewind_tick(0,1.0/128.0) == 0
+    assert s.rewind_tick(0,1.0) == 4
+    s.leave(2); s.join(2)
+    assert s.people[1].pose_at(4).tick == 0
+}
+
+test "rewind rejects future, regressing, stale and aliased ticks across wire wrap" {
+    let f = Fighter { p: wire.GamePlayer { health: 100 }, b: wire.Body { x: 1.0, y: 2.0, z: 3.0, duck: true }, cmd: wire.GameInput { yaw: 64.0 }, score: 0 }
+    let wrap: u64 = 4294967296
+    f.record_pose(wrap-2)
+    f.record_pose(wrap-1)
+    f.b.duck = false; f.cmd.yaw = 0.0
+    f.record_pose(wrap+1)
+    f.rewind.observe(wrap+1,4294967295)
+    assert f.rewind.at(wrap+63) == wrap-1
+    assert f.rewind.at(wrap+64) == 0
+    let prior = f.pose_at(wrap-1)
+    assert prior.b.duck && prior.yaw == 64.0
+    f.rewind.observe(wrap+1,4294967294)
+    assert f.rewind.at(wrap+2) == 0
+    f.rewind.observe(wrap+1,2)
+    assert f.rewind.at(wrap+2) == 0
+    f.rewind.observe(wrap+1,1)
+    assert f.rewind.at(wrap+2) == wrap+1
+    f.rewind.observe(wrap+1,0)
+    assert f.rewind.at(wrap+2) == 0
+    f.record_pose(wrap+17)
+    assert f.pose_at(wrap+1).tick == 0
+    f.rewind.observe(wrap+17,1)
+    assert f.rewind.at(wrap+18) == 0
+}
+
+test "rewind reaches half a second back along the line everybody saw" {
+    let f = Fighter { p: wire.GamePlayer { health: 100 }, b: wire.Body { x: 0.0, y: 0.0, z: 0.0 }, cmd: wire.GameInput {}, score: 0 }
+    // Every fourth tick is sent, and the third of four is off the line.
+    for now in 1u64..101 { f.b.x = now.to_f32(); f.b.y = if now%4 == 3 { 9.0 } else { 0.0 }; f.record_pose(now,now%4 == 1) }
+    for age in 1u64..64 {
+        let pose = f.pose_at(101-age)
+        assert pose.tick == 101-age && std.f32.abs(pose.b.x-pose.tick.to_f32()) < 0.001
+        if age > 16 { assert pose.b.y == 0.0 }
+    }
+    assert f.pose_at(20).tick == 0
+    f.rewind.observe(100,40)
+    assert f.rewind.at(101) == 40
+    f.rewind.observe(100,30)
+    assert f.rewind.at(101) == 0
+}

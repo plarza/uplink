@@ -1,0 +1,233 @@
+/// Match input contains intent only. Coordinates are feet in map units, angles in degrees.
+namespace wire
+
+@derive(bind.Pack, Copy)
+pub struct GameInput {
+    pub seq: u32 = 0
+    pub yaw: f32 = 0.0
+    pub pitch: f32 = 0.0
+    pub buttons: u16 = 0
+    pub weapon: u8 = 0
+    pub role: u8 = 0
+    pub seen: u32 = 0
+    pub skin: u8 = 0
+}
+
+@derive(bind.Pack)
+pub struct GameFrame {
+    pub movers: Vec<MoverState> = []
+    pub tick: u32 = 0
+    pub players: Vec<GamePlayer> = []
+    pub shots: Vec<GameShot> = []
+    pub items: Vec<GameItem> = []
+}
+
+@derive(bind.Pack, Copy)
+pub struct GamePlayer {
+    pub id: u16 = 0
+    pub seq: u32 = 0
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub z: f32 = 0.0
+    pub vx: f32 = 0.0
+    pub vy: f32 = 0.0
+    pub vz: f32 = 0.0
+    pub yaw: f32 = 0.0
+    pub pitch: f32 = 0.0
+    pub health: u16 = 0
+    pub armor: u16 = 0
+    pub kills: u32 = 0
+    pub deaths: u32 = 0
+    pub skin: u8 = 0
+    pub weapon: u8 = 0
+    pub role: u8 = 0
+    pub ammo: u16 = 0
+    pub flags: u16 = 0
+    pub owned: u64 = 0
+}
+
+@derive(bind.Pack, Copy)
+pub struct GameShot {
+    pub id: u16 = 0
+    pub weapon: u8 = 0
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub z: f32 = 0.0
+    pub vx: f32 = 0.0
+    pub vy: f32 = 0.0
+    pub vz: f32 = 0.0
+}
+
+@derive(bind.Pack, Copy)
+pub struct GameItem {
+    pub kind: u8 = 0
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub z: f32 = 0.0
+}
+
+pub fn weapon_name(game: u8, weapon: u8) -> str {
+    match game {
+        0 => match weapon {
+            1 => "Gauntlet",
+            2 => "Machinegun",
+            3 => "Shotgun",
+            4 => "Grenade Launcher",
+            5 => "Rocket Launcher",
+            6 => "Lightning Gun",
+            7 => "Railgun",
+            8 => "Plasma Gun",
+            9 => "BFG10K",
+            _ => "",
+        },
+        1 => match weapon {
+            1 => "Knife",
+            2 => "USP",
+            3 => "AK-47",
+            4 => "M4A1",
+            5 => "AWP",
+            6 => "Desert Eagle",
+            7 => "MP5",
+            8 => "M3",
+            9 => "HE Grenade",
+            10 => "Glock 18",
+            11 => "P228",
+            12 => "Five-SeveN",
+            13 => "Dual Elites",
+            14 => "MAC-10",
+            15 => "TMP",
+            16 => "P90",
+            17 => "UMP45",
+            18 => "XM1014",
+            19 => "Galil",
+            20 => "FAMAS",
+            21 => "Scout",
+            22 => "SG 552",
+            23 => "AUG",
+            24 => "G3SG1",
+            25 => "SG 550",
+            26 => "M249",
+            27 => "Flashbang",
+            28 => "Smoke Grenade",
+            _ => "",
+        },
+        2 => match weapon {
+            1 => "Knife",
+            2 => "Luger",
+            3 => "MP 40",
+            4 => "Thompson",
+            5 => "Panzerfaust",
+            6 => "Mobile MG42",
+            7 => "Flamethrower",
+            8 => "Mortar",
+            9 => "Grenade",
+            10 => "K43",
+            11 => "FG 42",
+            12 => "Sten",
+            13 => "Garand",
+            14 => "Colt",
+            15 => "Kar98",
+            16 => "Carbine",
+            17 => "Dynamite",
+            18 => "Landmine",
+            19 => "Satchel",
+            20 => "Syringe",
+            21 => "Med Pack",
+            22 => "Ammo Pack",
+            23 => "Airstrike",
+            24 => "Rifle Grenade",
+            25 => "Mounted MG42",
+            26 => "Pliers",
+            27 => "Binoculars",
+            28 => "Smoke Grenade",
+            _ => "",
+        },
+        3 => match weapon {
+            1 => "Crowbar",
+            2 => "Shotgun",
+            3 => "Super Shotgun",
+            4 => "Nailgun",
+            5 => "Super Nailgun",
+            6 => "Rocket Launcher",
+            7 => "Grenade Launcher",
+            8 => "Pipebomb Launcher",
+            9 => "Assault Cannon",
+            10 => "Sniper Rifle",
+            11 => "Auto Rifle",
+            12 => "Flamethrower",
+            13 => "Incendiary Cannon",
+            14 => "Tranquilizer",
+            15 => "Knife",
+            16 => "Railgun",
+            17 => "Spanner",
+            18 => "Medikit",
+            19 => "Hand Grenade",
+            20 => "Concussion Grenade",
+            21 => "MIRV",
+            22 => "Napalm Grenade",
+            23 => "EMP Grenade",
+            24 => "Caltrops",
+            25 => "Gas Grenade",
+            26 => "Nail Grenade",
+            27 => "Detpack",
+            _ => "",
+        },
+        _ => "",
+    }
+}
+
+pub fn role_name(game: u8, role: u8) -> str {
+    match game {
+        0 => match role {
+            1 => "Arena",
+            _ => "",
+        },
+        1 => match role {
+            1 => "Terrorist",
+            2 => "Counter-Terrorist",
+            _ => "",
+        },
+        2 => match role {
+            1 => "Soldier",
+            2 => "Medic",
+            3 => "Engineer",
+            4 => "Field Ops",
+            5 => "Covert Ops",
+            _ => "",
+        },
+        3 => match role {
+            1 => "Scout",
+            2 => "Sniper",
+            3 => "Soldier",
+            4 => "Demoman",
+            5 => "Medic",
+            6 => "HWGuy",
+            7 => "Pyro",
+            8 => "Spy",
+            9 => "Engineer",
+            10 => "Civilian",
+            _ => "",
+        },
+        _ => "",
+    }
+}
+
+
+/// Used by local prediction and the server.
+pub fn run_speed(game: u8, role: u8, weapon: u8, buttons: u16, haste: bool) -> f32 {
+    let base: f32 = match game {
+        1 => cs_speed(weapon,buttons),
+        2 => et_speed(weapon,buttons),
+        3 => tfc_speed(role,weapon,buttons),
+        _ => 320.0,
+    }
+    if haste { base*1.3 } else { base }
+}
+
+pub fn character_count(game: u8) -> u8 {
+    match game { 0 => 95, 1 => 8, 2 => 10, 3 => 10, _ => 0 }
+}
+pub fn character_role(game: u8, skin: u8) -> u8 {
+    if skin == 0 || skin > character_count(game) { return 0 }
+    match game { 0 => 1, 1 => 2 - skin % 2, 2 => (skin-1)%5+1, _ => skin }
+}

@@ -1,0 +1,105 @@
+namespace uplinkd
+fn stand(mut s: Sim, x: f32, y: f32, z: f32) {
+    let b = s.people[0].b
+    b.x = x; b.y = y; b.z = z; b.vx = 0.0; b.vy = 0.0; b.vz = 0.0; b.ground = true
+    s.people[0].b = b
+    s.people[0].p.health = 100
+}
+fn reset(mut s: Sim) {
+    for m in mut s.terrain.movers { m.state = wire.MoverState { id: m.state.id, phase: m.initial }; m.previous = m.initial; m.until = 0; m.activated = false }
+}
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let root = std.sys.Env.var("WORLDS") ?? ""
+        let (decks,rode,crushed,lost) = (0u64,0u64,0u64,0u64)
+        let (doors,opened,shut,freed,stuck) = (0u64,0u64,0u64,0u64,0u64)
+        let (glass,broke) = (0u64,0u64)
+        let (crates,slid) = (0u64,0u64)
+        let turn = 0u32
+        for n in 0..1024u64 {
+            if !(std.sys.Fs.exists("$root/$n/movers.bin") ?? false) { continue }
+            let s = Sim.new(n.to_u16(),"$root/$n") catch { wire.Bad { why } => { std.sys.Stdio.eprintln("BAD $n $why"); continue } }
+            s.join(1)
+            for _ in 0..8 { s.tick() }
+            for i in 0..s.terrain.movers.len() {
+                let m = s.terrain.movers[i]
+                let (cx,cy) = ((m.lo.x+m.hi.x)*0.5,(m.lo.y+m.hi.y)*0.5)
+                if m.kind == 2 || m.kind == 3 || m.kind == 9 {
+                    if m.hi.x-m.lo.x < 32.0 || m.hi.y-m.lo.y < 32.0 { continue }
+                    decks += 1
+                    reset(mut s)
+                    if m.kind == 9 { s.terrain.movers[i].state.phase = m.swing(s.now) }
+                    let at = s.terrain.movers[i].state.phase
+                    stand(mut s,cx+m.travel.x*at,cy+m.travel.y*at,m.hi.z+m.travel.z*at+0.0625)
+                    let room = s.terrain.fits(s.people[0].b,s.game)
+                    if !room { decks -= 1; continue }  // Something else already stands there.
+                    let worst = 0.0f32
+                    let moved = 0.0f32
+                    let dead = false
+                    for _ in 0..1536u64 {
+                        s.tick()
+                        if s.people[0].p.health == 0 { dead = true; break }
+                        let q = s.terrain.movers[i]
+                        let gap = std.f32.abs(s.people[0].b.z-(m.hi.z+m.travel.z*q.state.phase))
+                        worst = std.f32.max(worst,gap)
+                        moved = std.f32.max(moved,std.f32.abs(q.state.phase-at))
+                    }
+                    if dead { crushed += 1; std.sys.Stdio.eprintln("deck $n#$i kind ${m.kind} rider died") }
+                    else if worst > 1.0 { lost += 1; std.sys.Stdio.eprintln("deck $n#$i kind ${m.kind} gap $worst moved $moved") }
+                    else { rode += 1 }
+                } else if (m.kind == 1 || m.kind == 4) && !m.linked && m.health <= 0.0 {
+                    doors += 1
+                    reset(mut s)
+                    let far = s.people[0].b
+                    let best = 0.0f32
+                    stand(mut s,cx,cy,m.lo.z+1.0)
+                    // Beside it, inside the distance that sets it off.
+                    s.people[0].b.x = m.hi.x+20.0
+                    for _ in 0..64u64 {
+                        s.people[0].b.x = m.hi.x+20.0; s.people[0].b.y = cy; s.people[0].b.z = m.lo.z+1.0; s.people[0].p.health = 100
+                        s.move_brushes(); s.now += 1
+                        best = std.f32.max(best,std.f32.abs(s.terrain.movers[i].state.phase-m.initial))
+                    }
+                    if best > 0.0 || m.initial == 1.0 { opened += 1 } else { std.sys.Stdio.eprintln("door $n#$i did not open flags ${m.flags} speed ${m.speed} step ${m.step}") }
+                    // Walk off. It must come back to where it was.
+                    for _ in 0..4096u64 {
+                        s.people[0].b.x = m.hi.x+4096.0; s.people[0].p.health = 100
+                        s.move_brushes(); s.now += 1
+                        if s.terrain.movers[i].state.rate == 0.0 && s.terrain.movers[i].state.phase == m.initial { break }
+                    }
+                    if s.terrain.movers[i].state.phase == m.initial || m.wait < 0.0 { shut += 1 } else { std.sys.Stdio.eprintln("door $n#$i stays at ${s.terrain.movers[i].state.phase} from ${m.initial} wait ${m.wait} rate ${s.terrain.movers[i].state.rate} step ${m.step} flags ${m.flags}") }
+                    s.people[0].b = far
+                } else if m.kind == 13 {
+                    crates += 1
+                    // Walk into it from each side for a second. One side may be a wall.
+                    let best = 0.0f32
+                    for side in 0..4u64 {
+                        reset(mut s)
+                        s.terrain.settle_crates()
+                        let yaw = side.to_f32()*90.0
+                        let (c,k) = (std.f32.cos(yaw*0.01745329252),std.f32.sin(yaw*0.01745329252))
+                        stand(mut s,cx-c*((m.hi.x-m.lo.x)*0.5+17.5),cy-k*((m.hi.y-m.lo.y)*0.5+17.5),m.lo.z+2.0)
+                        if !s.terrain.fits(s.people[0].b,s.game) { continue }
+                        for n in 1u32..129u32 { turn += 1; s.input(1,wire.pack(wire.GameInput { seq: turn, buttons: 1, yaw })); s.tick(); s.people[0].p.health = 100 }
+                        let q = s.terrain.movers[i].shift
+                        best = std.f32.max(best,std.f32.max(std.f32.abs(q.x),std.f32.abs(q.y)))
+                    }
+                    if best > 8.0 { slid += 1 } else { std.sys.Stdio.eprintln("crate $n#$i moved $best") }
+                } else if m.kind == 6 && m.health > 0.0 && m.health < 10000.0 {
+                    glass += 1
+                    reset(mut s)
+                    let z = (m.lo.z+m.hi.z)*0.5
+                    let wide = m.hi.x-m.lo.x < m.hi.y-m.lo.y
+                    let shot = if wide { wire.GameShot { x: m.lo.x-8.0, y: cy, z, vx: m.hi.x-m.lo.x+16.0 } } else { wire.GameShot { x: cx, y: m.lo.y-8.0, z, vy: m.hi.y-m.lo.y+16.0 } }
+                    for _ in 0..512u64 {
+                        if s.terrain.movers[i].state.broken { break }
+                        s.strike_brush(shot,1.0,50)
+                    }
+                    if s.terrain.movers[i].state.broken { broke += 1 } else { std.sys.Stdio.eprintln("glass $n#$i holds health ${s.terrain.movers[i].health}") }
+                }
+            }
+        }
+        std.sys.Stdio.eprintln("decks $decks rode $rode died $crushed lost $lost | doors $doors opened $opened closed $shut | breakables $glass broke $broke | crates $crates pushed $slid")
+        0
+    }
+}

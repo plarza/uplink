@@ -1,0 +1,81 @@
+namespace gamerender
+
+test "camera motion impulses follow ammo and flash edges once" {
+    let m = Motion {}
+    let p = wire.GamePlayer { health: 100, weapon: 3, ammo: 32 }
+    let c = wire.GameInput {}
+    let _ = m.frame(1,p,c,0)
+    p.flags = 4
+    p.ammo -= 1
+    let a = m.frame(1,p,c,16000000)
+    let b = m.frame(1,p,c,32000000)
+    assert a.kick > b.kick && b.kick > 0.0
+    p.ammo -= 1
+    assert m.frame(1,p,c,48000000).kick > a.kick
+    p.flags = 2048
+    let r = m.frame(1,p,c,176000000)
+    assert r.roll > 0.32 && r.up < -1.0
+    p.ammo += 1
+    assert m.frame(1,p,c,192000000).up > r.up
+    p.weapon = 2
+    p.flags = 0
+    let d = m.frame(1,p,c,208000000)
+    assert d.up == -8.0 && d.kick == 0.0
+    p.health = 0
+    assert m.frame(1,p,c,224000000).up == 0.0
+}
+
+test "camera motion zoom respects title weapon and reload" {
+    let guns: [u8] = [7,5,11,10]
+    for i in 0..4u64 {
+        let m = Motion {}
+        let p = wire.GamePlayer { health: 100, weapon: guns[i] }
+        let c = wire.GameInput { buttons: 128 }
+        // TFC zoom is a latched weapon mode. The button can already be up.
+        if i == 3 { p.flags = 4096; c.buttons = 0 }
+        let _ = m.frame(i.to_u8(),p,c,0)
+        assert m.frame(i.to_u8(),p,c,256000000).projection > 1.9
+        p.flags |= 2048
+        assert m.frame(i.to_u8(),p,c,512000000).projection < 1.1
+        p.flags = 0
+        p.weapon = 4
+        let _ = m.frame(i.to_u8(),p,c,528000000)
+        let result = m.frame(i.to_u8(),p,c,784000000)
+        if i != 0 { assert result.projection == 1.0 }
+    }
+}
+
+test "camera motion short yaw arc landing and time discontinuity" {
+    let m = Motion {}
+    let p = wire.GamePlayer { health: 100, weapon: 3, vz: -512.0 }
+    let c = wire.GameInput { yaw: 359.0 }
+    let _ = m.frame(2,p,c,0)
+    p.flags = 1
+    c.yaw = 1.0
+    let v = m.frame(2,p,c,16000000)
+    assert v.right > 0.0 && v.right < 0.2 && v.lift == -2.0
+    assert m.frame(2,p,c,1024000000).lift == 0.0
+    assert m.frame(2,p,c,0).right == 0.0
+}
+
+priv fn walk_camera(interval: u64) -> ViewMotion {
+    let m = Motion {}
+    let p = wire.GamePlayer { health: 100, weapon: 5, flags: 1, vx: 320.0 }
+    let c = wire.GameInput { buttons: 128 }
+    let v = m.frame(3,p,c,0)
+    p.flags |= 4
+    for i in 1..(256/interval+1) {
+        c.yaw = (i*interval).to_f32()*0.064
+        v = m.frame(3,p,c,i*interval*1000000)
+    }
+    v
+}
+
+test "camera motion grounded stride and look lag integrate across display rates" {
+    let a = walk_camera(8)
+    let b = walk_camera(32)
+    assert a.lift != 0.0
+    assert std.f32.abs(a.lift-b.lift) < 0.0001
+    assert std.f32.abs(a.right-b.right) < 0.0001
+    assert std.f32.abs(a.projection-b.projection) < 0.0001
+}

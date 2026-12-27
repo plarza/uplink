@@ -1,0 +1,111 @@
+namespace uplinkd
+
+priv fn ballistics_scene(game: u8) -> Sim fails { wire.Bad } {
+    let s = Sim { game, terrain: wire.Terrain.new([])?, now: 1 }
+    s.spawns.push(wire.Body { x: 0.0, y: 0.0, z: 0.0 })
+    s.angles.push(0.0)
+    s.join(1); s.join(2)
+    s.people[0].b.ground = true
+    s.people[1].b.x = 128.0
+    move s
+}
+
+test "ballistics ET pistol finds the head in its twelve units and tracks crouch" {
+    let s = ballistics_scene(2)?
+    s.people[0].equip(2,[2]); s.people[0].et.hot = true; s.people[1].et.shield = 0
+    s.people[0].cmd.buttons = 64
+    s.people[1].b.y = 12.0
+    s.people[1].et.bareheaded = true
+    s.fire(0)
+    assert s.people[1].p.health == 82
+    s.now += 64; s.people[1].b.y = 0.0
+    s.fire(0)
+    assert s.people[1].p.health == 32
+    // Crouched, the top of the head is ten below a standing man's eye.
+    s.now += 64; s.people[1].b.duck = true
+    s.fire(0)
+    assert s.people[1].p.health == 32
+    s.now += 64; s.people[0].b.duck = true; s.people[0].cmd.pitch = 3.0
+    s.fire(0)
+    assert s.people[1].p.health == 0 && s.scores[0].kills == 1
+}
+
+test "ballistics vest protects chest but legs bypass it" {
+    let s = ballistics_scene(1)?
+    s.people[0].equip(1,[10])
+    s.people[0].cmd.buttons = 64
+    s.people[1].b.z = 12.0
+    s.fire(0)
+    assert s.people[1].p.health == 88 && s.people[1].p.armor == 94
+    s.people[0].cmd.buttons = 0
+    s.people[0].actions(1,s.now+1)
+    s.now += 128; s.people[1].b.z = 48.0
+    s.people[0].cmd.buttons = 64
+    s.fire(0)
+    assert s.people[1].p.health == 71 && s.people[1].p.armor == 94
+}
+
+test "ballistics class armor caps absorption at remaining durability" {
+    let s = ballistics_scene(3)?
+    s.people[1].p.role = 3
+    s.damage(0,1,40); s.damage(1,0,40)
+    assert s.people[0].p.health == 49 && s.people[0].p.armor == 15
+    assert s.people[1].p.health == 64 && s.people[1].p.armor == 0
+    s.damage(1,0,40)
+    assert s.people[1].p.health == 28 && s.people[1].p.armor == 0
+}
+
+test "ballistics rail traverses armored survivor once" {
+    let s = ballistics_scene(0)?
+    s.join(3); s.people[2].b.x = 256.0
+    s.people[1].p.armor = 100
+    s.people[0].equip(0,[7]); s.people[0].cmd.buttons = 64
+    s.fire(0)
+    assert s.people[1].p.health == 91 && s.people[1].p.armor == 34
+    assert s.people[2].p.health == 25 && s.scores[0].kills == 0
+}
+
+test "ballistics half second of gravity has no tick drift" {
+    let s = ballistics_scene(0)?
+    s.missiles.push(Missile { shot: wire.GameShot { weapon: 4, z: 512.0, vx: 512.0, vz: 128.0 }, owner: 0, expires: 256, damage: 100 })
+    for _ in 0..64 { s.fly(); s.now += 1 }
+    let a = s.missiles[0].shot
+    assert a.x == 256.0 && a.z == 476.0 && a.vz == -272.0
+}
+
+test "ballistics hand grenade bounces off player until fuse" {
+    let s = ballistics_scene(1)?
+    s.missiles.push(Missile { shot: wire.GameShot { weapon: 9, x: 110.0, z: 32.0, vx: 512.0 }, owner: 0, expires: 2, damage: 100 })
+    s.fly()
+    assert s.missiles.len() == 1 && s.missiles[0].shot.vx < 0.0 && s.people[1].p.health == 100
+    s.now = 2; s.fly()
+    assert s.missiles.is_empty() && s.people[1].p.health < 100
+}
+
+test "ballistics wall bounce preserves tangential travel" {
+    let s = ballistics_scene(0)?
+    let wall = std.bytes.Bytes.new()
+    wall.push_u32_le(6)
+    let planes: [f32; 24] = [-1.0,0.0,0.0,-64.0, 1.0,0.0,0.0,65.0, 0.0,-1.0,0.0,128.0, 0.0,1.0,0.0,128.0, 0.0,0.0,-1.0,64.0, 0.0,0.0,1.0,128.0]
+    for x in planes { wall.push_u32_le(x.to_bits()) }
+    s.terrain = wire.Terrain.new(wall)?
+    s.missiles.push(Missile { shot: wire.GameShot { weapon: 4, x: 63.0, z: 32.0, vx: 512.0, vy: 128.0 }, owner: 0, expires: 320, damage: 100 })
+    s.fly()
+    assert s.missiles[0].shot.vx < 0.0 && s.missiles[0].shot.vy > 0.0
+}
+
+test "ballistics blast reaches hull edge outside center radius" {
+    let s = ballistics_scene(0)?
+    s.missiles.push(Missile { shot: wire.GameShot { weapon: 5, z: 28.0 }, owner: 0, expires: 1, damage: 100 })
+    s.fly()
+    assert s.people[1].p.health == 119 && s.people[1].b.vx > 0.0
+    assert s.people[0].p.health == 75 && !s.people[0].b.ground
+}
+
+test "ballistics direct rocket applies damage once and pushes survivor" {
+    let s = ballistics_scene(0)?
+    s.missiles.push(Missile { shot: wire.GameShot { weapon: 5, x: 112.0, z: 28.0, vx: 900.0 }, owner: 0, expires: 128, damage: 100 })
+    s.fly()
+    assert s.missiles.is_empty() && s.people[1].p.health == 25
+    assert std.f32.abs(s.people[1].b.vx-500.0) < 0.001 && s.people[1].b.vz == 0.0
+}

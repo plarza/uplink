@@ -276,3 +276,202 @@ test "what is saved comes back" {
         assert back is .Some(s) && s.said.len() == 1 && s.said[0].line.text == "[é]" && s.channels == c.saved.channels && s.code == "good"
     }
 }
+test "map zero, late roster, authorized packets, atomic switch, disconnect" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Fixed } {
+        let c = new_core()?
+        let now: u64 = 1000000000
+        let bots = [bot("one", 1001), bot("two", 1002)]
+        join(mut c, mut bots[0], "one", "good", "", now)?
+        run_for(mut c, mut bots, mut now, 16)
+        let id = me(bots[0])
+        let channel = c.peers[0].client.channel
+        say(mut bots[0], .Play { map: 0 })
+        run_for(mut c, mut bots, mut now, 16)
+        assert c.peers[0].playing == 0 && channel == c.peers[0].client.channel
+        join(mut c, mut bots[1], "two", "good", "", now)?
+        run_for(mut c, mut bots, mut now, 16)
+        let seen = false
+        for d in bots[1].heard { if d is .Playing { id: who, map } { seen = who == id && map == 0 } }
+        assert seen
+        let body = std.bytes.Bytes.new()
+        let packet = std.bytes.Bytes.new()
+        for map in [1u16, 0] {
+            assert wire.game_body(mut body, wire.F_INPUT, map, "move")
+            let l = std.mem.replace(mut bots[0].link, .None)
+            if move l is .Some(k) { let link = move k; link.wrap(body, mut packet); bots[0].link = .Some(move link) }
+            c.take(bots[0].addr, packet, now)
+        }
+        assert c.inputs.len() == 1 && c.inputs[0].id == id
+        c.snapshot(id, 1, "bad")
+        assert c.out.is_empty()
+        body.resize(2048, 9)
+        c.snapshot(id, 0, body)
+        assert c.out.len() == 2
+        run_for(mut c, mut bots, mut now, 16)
+        assert bots[0].media.len() == 2 && bots[1].media.is_empty()
+        say(mut bots[0], .Play { map: 1024 })
+        run_for(mut c, mut bots, mut now, 16)
+        assert c.peers[0].playing == 0
+        say(mut bots[0], .Play { map: 256 })
+        run_for(mut c, mut bots, mut now, 16)
+        assert c.inputs.is_empty() && c.peers[0].playing == 256
+        say(mut bots[0], .Play { map: wire.NO_MAP })
+        run_for(mut c, mut bots, mut now, 16)
+        assert c.peers[0].playing == wire.NO_MAP
+        say(mut bots[0], .Play { map: 512 })
+        say(mut bots[0], .Bye { reason: "" })
+        run_for(mut c, mut bots, mut now, 16)
+        for p in c.peers { assert p.playing == wire.NO_MAP }
+    }
+}
+
+test "sixty fifth player keeps their previous lobby until a slot opens" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Fixed } {
+        let c = new_core()?
+        let now: u64 = 1000000000
+        c.saved.server.max = 128
+        let bots: Vec<Bot> = []
+        for i in 0..65u64 {
+            bots.push(bot("player$i", (1024 + i).to_u16()))
+            join(mut c, mut bots[i], "player$i", "good", "", now)?
+            if i == 64 { c.handle(i, .Play { map: 1 }) }
+            c.handle(i, .Play { map: 0 })
+        }
+        assert c.peers[64].playing == 1
+        c.handle(0, .Play { map: wire.NO_MAP })
+        c.handle(64, .Play { map: 0 })
+        assert c.peers[64].playing == 0
+        c.end_game(0)
+        for p in c.peers { assert p.playing == wire.NO_MAP }
+    }
+}
+
+priv fn route_intent(mut c: Core, i: u64, map: u16, n: u32) {
+    let data = std.bytes.Bytes.new()
+    data.push_u16_le(map)
+    data.push_u32_le(n)
+    c.media(i, wire.Media { kind: wire.F_INPUT, data }, 0)
+}
+
+test "game routing replaces a full server session and retires kicked traffic" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Fixed } {
+        let c = new_core()?
+        c.saved.server.max = 2
+        let now: u64 = 1000000000
+        let bots = [bot("admin", 1024), bot("same", 1025), bot("same", 1026), bot("other", 1027)]
+        join(mut c, mut bots[0], "admin", "", key("admin"), now)?
+        join(mut c, mut bots[1], "same", "good", "", now)?
+        let old = c.peers[1].client.id
+        c.handle(1, .Play { map: 0 })
+        route_intent(mut c, 1, 0, 1)
+        join(mut c, mut bots[2], "same", "good", "", now)?
+        let fresh = c.peers[2].client.id
+        assert fresh != 0 && fresh != old && c.at(old).is_none() && c.at(fresh) == .Some(2)
+        assert c.inputs.is_empty() && c.peers[1].playing == wire.NO_MAP && c.peers[2].playing == wire.NO_MAP
+        join(mut c, mut bots[3], "other", "good", "", now)?
+        assert c.peers[3].client.id == 0
+        c.handle(2, .Play { map: 0 })
+        route_intent(mut c, 1, 0, 2)
+        c.snapshot(old, 0, "late")
+        assert c.out.is_empty() && c.inputs.is_empty()
+        route_intent(mut c, 2, 0, 3)
+        c.snapshot(fresh, 0, "queued")
+        assert c.out.len() == 1 && c.inputs.len() == 1
+        c.handle(0, .Kick { client: fresh, reason: "" })
+        c.handle(2, .Play { map: 0 })
+        route_intent(mut c, 2, 0, 4)
+        c.snapshot(fresh, 0, "late")
+        assert c.at(fresh).is_none() && c.inputs.is_empty() && c.out.is_empty()
+        assert c.peers[2].playing == wire.NO_MAP
+    }
+}
+
+test "game routing bounds bursts per player and keeps voice independent across switches" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Fixed } {
+        let c = new_core()?
+        let now: u64 = 1000000000
+        let bots = [bot("a", 1024), bot("b", 1025), bot("c", 1026)]
+        for i in 0..3u64 { join(mut c, mut bots[i], "p$i", "good", "", now)? }
+        c.handle(2, .Join { client: 0, channel: 2 })
+        c.handle(0, .Play { map: 0 })
+        c.handle(1, .Play { map: 1 })
+        c.handle(2, .Play { map: 0 })
+        for n in 0..1024u64 {
+            route_intent(mut c, 0, 0, n.to_u32())
+            route_intent(mut c, 1, 1, n.to_u32())
+        }
+        assert c.inputs.len() == 16
+        let voice = std.bytes.Bytes.new()
+        wire.put_voice(mut voice, wire.VoiceHead { who: 0, seq: 1, flags: 0 })
+        voice.push_str("sound")
+        c.media(0, wire.Media { kind: wire.F_VOICE, data: move voice }, now)
+        c.snapshot(c.peers[0].client.id, 0, "stale")
+        c.handle(0, .Play { map: 256 })
+        assert c.out.len() == 1 && c.out[0].to == bots[1].addr
+        assert c.inputs.len() == 8 && std.bytes.load_u32_le(c.inputs[7].data, 0) == 1023
+        route_intent(mut c, 0, 0, 1024)
+        route_intent(mut c, 1, 1, 1024)
+        assert c.inputs.len() == 8 && std.bytes.load_u32_le(c.inputs[7].data, 0) == 1024
+        c.inputs.clear()
+        route_intent(mut c, 1, 1, 1025)
+        assert c.inputs.len() == 1
+        run_for(mut c, mut bots, mut now, 16)
+        assert bots[1].media.len() == 1 && bots[1].media[0].kind == wire.F_VOICE && bots[2].media.is_empty()
+    }
+}
+
+test "a game opens only with all its files and the player's own pack" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Fixed } {
+        let c = new_core()?
+        let bots = [bot("one", 1001)]
+        join(mut c, mut bots[0], "one", "good", "", 1000000000)?
+        c.library = ["/data/Games", "/bin/Games"]
+        c.handle(0, .Play { map: 5 })
+        assert c.peers[0].playing == wire.NO_MAP
+        std.sys.Fs.make_dir_all("/bin/Games/5")?
+        std.sys.Fs.write("/bin/Games/5/collision.bin", std.bytes.of_str("1234"))?
+        // Without a list of files the version is unknown, and allowed.
+        c.handle(0, .Play { map: 5 })
+        assert c.peers[0].playing == 5
+        c.handle(0, .Play { map: wire.NO_MAP })
+        std.sys.Fs.write("/bin/Games/pack.txt", std.bytes.of_str("00000000000000ff00\n5/collision.bin 4\n5/movers.bin 2\n6/collision.bin 9\n"))?
+        c.handle(0, .Play { map: 5 })
+        assert c.peers[0].playing == wire.NO_MAP
+        c.handle(0, .Pack { id: 255 })
+        c.handle(0, .Play { map: 5 })
+        assert c.peers[0].playing == wire.NO_MAP
+        std.sys.Fs.write("/bin/Games/5/movers.bin", std.bytes.of_str("ab"))?
+        c.handle(0, .Play { map: 5 })
+        assert c.peers[0].playing == 5
+        assert wire.pack_name(wire.pack_id("b7a2965068fa0310ac4e")) == "b7a2965068fa0310"
+    }
+}
+
+test "game lines keep their interval and leave with whoever typed them" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Fixed } {
+        let c = new_core()?
+        let bots = [bot("left", 1024), bot("right", 1025)]
+        for i in 0..2u64 { join(mut c, mut bots[i], "seat$i", "good", "", SEC)? }
+        // Outside a match nobody hears it.
+        c.handle(0, .GameSay { text: "hello", side: false })
+        assert c.says.is_empty()
+        for i in 0..2u64 { c.handle(i, .Play { map: 256 }) }
+        c.handle(0, .GameSay { text: " \n ", side: false })
+        assert c.says.is_empty()
+        c.handle(0, .GameSay { text: " привет ", side: true })
+        assert c.says.len() == 1 && c.says[0].text == "привет" && c.says[0].side && c.says[0].map == 256
+        // Counter-Strike waits 660 ms. The line is refused before it is queued.
+        let now = std.sys.Clock.now()+SEC
+        c.peers[0].spoke = now
+        c.handle(0, .GameSay { text: "again", side: false })
+        assert c.says.len() == 1
+        c.handle(1, .GameSay { text: "mine", side: false })
+        assert c.says.len() == 2
+        // Whoever goes to another map takes the waiting line along.
+        c.handle(0, .Play { map: 0 })
+        assert c.says.len() == 1 && c.says[0].text == "mine"
+        for _ in 0..80u64 { c.says.push(GameLine { id: 9, map: 256, text: "x", side: false }) }
+        c.handle(0, .GameSay { text: "full", side: false })
+        assert c.says.len() == 81
+    }
+}

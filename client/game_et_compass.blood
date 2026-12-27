@@ -1,0 +1,239 @@
+namespace gamerender
+
+// Preserve all 512 map texels. The upper left quadrant is the existing HUD,
+// upper right the level's map, lower left the unscaled dial and stamina art.
+const ET_HUD_SOURCE: str = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct Sprite { float4 rect; uint cell, rgb; float fill, opacity; };
+struct Varying { float4 position [[position]]; float2 uv; half4 color; float4 dial; };
+vertex Varying et_hud_vertex(uint v [[vertex_id]], uint n [[instance_id]],
+                          constant Sprite *layout [[buffer(0)]]) {
+    Sprite s = layout[n+1];
+    float2 t = float2(v&1, v>>1);
+    Varying o;
+    o.dial = 0;
+    if (s.cell>>31) {
+        // A piece of the text sheet: corner in nine bits each, size in six.
+        o.uv = (float2(s.cell&511,s.cell>>9&511)+t*float2(s.cell>>18&63,s.cell>>24&63))/512;
+        o.color = half4(half3(s.rgb>>16,(s.rgb>>8)&255,s.rgb&255)/255.0h,1.0h)*half(s.opacity);
+    } else if (s.cell == 70) {
+        // One CG_DrawSkillBar column. Texture space is already in HUD units.
+        o.uv = t*s.rect.zw;
+        o.dial = float4(0,0,0,3);
+        o.color = 1;
+    } else if (s.cell == 72) {
+        // The whole command map.
+        o.uv = (float2(512.5f,.5f)+511*t)/1024;
+        o.color = half4(half3(s.opacity),s.opacity);
+        o.dial = float4(0,0,0,5);
+    } else if (s.cell == 71) {
+        // The inside of a pair of binoculars, about its middle.
+        o.uv = (t-.5f)*s.rect.zw;
+        o.dial = float4(0,0,0,4);
+        o.color = 1;
+    } else if ((s.cell&255) == 64 || s.cell == 69) {
+        o.uv = t - 0.5;
+        o.color = 1;
+        o.dial = float4(as_type<float>(s.rgb), s.fill, s.opacity, s.cell == 69 ? 2 : 1);
+        // How far the map is zoomed in, in 1024ths above the cell.
+        if (s.cell != 69) o.color = half4(half(float(s.cell>>8)/1024));
+    } else {
+        t.y = 1 - (1-t.y)*s.fill;
+        float2 cell = float2(s.cell & 7, s.cell >> 3);
+        o.uv = (cell * 64 + 0.5 + t * 63) / 1024;
+        if (s.cell == 65) o.uv = (float2(384.5,512.5)+31*t)/1024;
+        if (s.cell == 66) o.uv = (float2(416.5,512.5)+float2(31,127)*t)/1024;
+        if (s.cell == 67 || s.cell == 68) o.uv = (float2(s.cell==67 ? 256.5 : 320.5,640.5)+63*t)/1024;
+        if (s.cell >= 80) {
+            uint g = s.cell-80;
+            o.uv = (float2(256.5+32*(g%8),704.5+32*(g/8))+t*23)/1024;
+        }
+        if (s.cell >= 128) {
+            // Command map pins, 64 texels each. From 160 the fill is a clockwise turn.
+            uint i = (s.cell-128)%32;
+            o.uv = (float2(i%8,i/8)*64+float2(.5f,768.5f)+63*float2(v&1,v>>1))/1024;
+            if (s.cell >= 160) {
+                float2 r = (float2(v&1,v>>1)-.5f)*s.rect.zw*float2(1,-1);
+                r = float2(cos(s.fill)*r.x-sin(s.fill)*r.y,sin(s.fill)*r.x+cos(s.fill)*r.y);
+                float2 at = s.rect.xy+.5f*s.rect.zw+r*float2(1,-1);
+                o.position = float4(at*layout[0].rect.xy-1,0,1);
+                o.color = half4(s.opacity);
+                return o;
+            }
+            t = float2(v&1,v>>1);
+        }
+        half3 color = half3(s.rgb >> 16, (s.rgb >> 8) & 255, s.rgb & 255)/255.0h;
+        o.color = half4(color, 1.0h)*half(s.opacity);
+    }
+    float2 point = s.rect.xy + t*s.rect.zw;
+    o.position = float4(point * layout[0].rect.xy - 1, 0, 1);
+    return o;
+}
+half4 paint(Varying in, texture2d<half> atlas) {
+    constexpr sampler lin(filter::linear, address::clamp_to_edge);
+    if (!in.dial.w) return atlas.sample(lin,in.uv)*in.color;
+    if (in.dial.w == 5) return half4(atlas.sample(lin,in.uv).rgb*in.color.a,in.color.a);
+    float2 p = in.uv;
+    if (in.dial.w == 3) {
+        float y = fmod(p.y,14.f);
+        if (y >= 13) return 0;
+        if (p.x < 1 || p.x >= 13 || y < 1 || y >= 12) return half4(0,0,0,1);
+        return half4(.15h);
+    }
+    if (in.dial.w == 4) return half4(0,0,0,smoothstep(.82f,1.18f,length(p/float2(271.5f,237.f))));
+    if (in.dial.w == 1) {
+        // CG_DrawAutoMap keeps north up and stops at the edge of the map.
+        float2 local = p*1.24f;
+        if (length(local) >= .5f) return 0;
+        float zoom = in.color.r;
+        float2 map = clamp(in.dial.xy,.5f/zoom,1.f-.5f/zoom) + local/zoom;
+        half4 c = atlas.sample(lin,(float2(512.5f,.5f)+511*map)/1024);
+        c.a = 1;
+        float cells = floor(1/in.dial.z);
+        float2 line = abs(fract((map-(1-cells*in.dial.z)*.5f)/in.dial.z+.5f)-.5f)*in.dial.z*100*zoom;
+        if (min(line.x,line.y) < .5f) c.rgb = mix(c.rgb,half3(.525f,.415f,.27f)*.6h,.4h);
+        return c;
+    }
+    float a = in.dial.z;
+    float2 q = float2(cos(a)*p.x+sin(a)*p.y,cos(a)*p.y-sin(a)*p.x);
+    half4 c = atlas.sample(lin,(float2(0.5,512.5)+255*(p+0.5))/1024);
+    if (all(abs(q)<0.5)) {
+        half4 ring = atlas.sample(lin,(float2(256.5,512.5)+127*(q+0.5))/1024);
+        c = ring+c*(1-ring.a);
+    }
+    return c;
+}
+// Blended as painted, before the display ramp, like everything in the original.
+fragment float4 et_hud_fragment(Varying in [[stage_in]], float4 under [[color(0)]], texture2d<half> atlas [[texture(0)]]) {
+    float4 c = float4(paint(in,atlas));
+    return float4(pow(saturate(c.rgb+pow(under.rgb,1.3f)*(1-c.a)),.769231f),1);
+}
+"#
+
+// worldspawn mapcoordsmins and square span, in map ID order. Y runs south.
+priv const ET_MAPS: [(f32,f32,f32);6] = [(-768.0,1664.0,8064.0),(-13568.0,2048.0,14336.0),(-4224.0,4352.0,7936.0),(-768.0,9216.0,11264.0),(-6016.0,5376.0,11264.0),(-2432.0,9024.0,11648.0)]
+
+/// How much of the map a square of its grid takes, never fewer than seven a side.
+priv fn et_square(span: f32) -> f32 {
+    let grid: f32 = 1200.0
+    while span/grid < 7.0 { grid -= 50.0 }
+    grid/span
+}
+
+/// How far out the command map is, none to all, and its left edge.
+priv fn et_drawn(wide: u64, now: u64) -> f32 {
+    let since = (now-std.num.min(now,wide)).to_f32()*0.000000004
+    if wide == 0 { 0.0 } else if wide%2 == 1 { std.f32.min(1.0,since) } else { std.f32.max(0.0,1.0-since) }
+}
+
+/// Its letters and numbers, from the sheet the messages are written with.
+fn et_squares(t: EtText, mut b: std.bytes.Bytes, width: f32, height: f32, id: u64, wide: u64, now: u64) {
+    let slide = et_drawn(wide,now)
+    if slide == 0.0 || id < 512 || id >= 518 { return }
+    let step = et_square(ET_MAPS[id-512].2)
+    let cells = (1.0/step).to_u64()
+    let edge = (1.0-cells.to_f32()*step)*0.5
+    let left = width+10.0-slide*382.0
+    let names: [str;16] = ["A","B","C","D","E","F","G","H","I","J","K","L","M","N","O","P"]
+    for i in 0..std.num.min(16,cells) {
+        let at = (edge+(i.to_f32()+0.5)*step)*352.0
+        let _ = t.write(mut b,names[i],left+at-3.0,34.0-height,0.2,1.0,0)
+        let _ = t.write(mut b,"$i",left+7.0,23.0-height+at,0.2,1.0,0)
+    }
+}
+
+fn et_compass(mut b: std.bytes.Bytes, width: f32, height: f32, p: wire.GamePlayer, id: u64, marks: [f32;128], scoped: bool, look: EtLook, wide: u64 = 0, now: u64 = 0, zoom: f32 = 5.159) {
+    if id < 512 || id >= 518 { return }
+    let m = ET_MAPS[id-512]
+    let x = (p.x-m.0)/m.2
+    let y = (m.1-p.y)/m.2
+    // CG_DrawExpandedAutoMap: in from the right in a quarter of a second.
+    let slide = et_drawn(wide,now)
+    if slide > 0.0 { et_chart(mut b,width+10.0-slide*382.0,20.0-height,x,y,p,marks,et_square(m.2)) }
+    else {
+    sprite(mut b,64|((zoom*1024.0).to_u32()<<8),width-132.0,8.0-height,124.0,124.0,x.to_bits(),y,et_square(m.2))
+    let cx = std.f32.clamp(x,0.5/zoom,1.0-0.5/zoom)
+    let cy = std.f32.clamp(y,0.5/zoom,1.0-0.5/zoom)
+    for i in 0..32u64 {
+        let kind = marks[4*i+3]
+        if kind < 0.0 { break }
+        let dx = (marks[4*i]-cx)*100.0*zoom
+        let dy = (marks[4*i+1]-cy)*100.0*zoom
+        if dx*dx+dy*dy > 2500.0 { continue }
+        // Flags hang from their poles, everything else is centred.
+        let flag = kind == 2.0
+        let left: f32 = if flag { 0.0-32.0*64.0/128.0 } else { 0.0-16.0 }
+        let top: f32 = if flag { 0.0-32.0*64.0/128.0 } else { 0.0-16.0 }
+        sprite(mut b,128+marks[4*i+2].to_u32(),width-70.0+dx+left,70.0-height+dy+top,32.0,32.0,0xffffff,1.0,1.0)
+    }
+    let red = p.skin > 5
+    let px = width-70.0+(x-cx)*100.0*zoom
+    let py = 70.0-height+(y-cy)*100.0*zoom
+    let role = (if p.role >= 1 && p.role <= 5 { p.role } else { 1 }).to_u32()
+    sprite(mut b,128,px-5.0,py-5.0,10.0,10.0,0xffff00,1.0,1.0)
+    sprite(mut b,(if red { 135u32 } else { 130 })+role,px-5.0,py-5.0,10.0,10.0,0xffffff,1.0,1.0)
+    sprite(mut b,if red { 162 } else { 161 },px-6.0,py-6.0,12.0,12.0,0xffffff,(135.0-p.yaw)*0.01745329252,1.0)
+    sprite(mut b,69,width-132.0,8.0-height,124.0,124.0,0,0.0,(look.ring-90.0)*0.01745329252)
+    }
+    for left in [4.0f32,24.0,width-16.0] {
+        sprite(mut b,66,left,-92.0,12.0,72.0,0xffffff,1.0,1.0)
+    }
+    // CG_DrawCrosshair: none while leaning or crawling. The ring opens with the spread.
+    let crawling = p.armor&1 != 0 && p.vx*p.vx+p.vy*p.vy > 100.0
+    if !scoped && p.armor&32512 == 0 && !crawling {
+        let size: f32 = 48.0*(1.0+look.aim/127.5)
+        sprite(mut b,67,(width-size)*0.5,(-height-size)*0.5,size,size,0xffffff,1.0,1.0)
+        sprite(mut b,68,width*0.5-24.0,-height*0.5-24.0,48.0,48.0,0xffffff,1.0,1.0)
+    }
+    sprite(mut b,65,4.0,-16.0,12.0,12.0,0xffffff,1.0,1.0)
+}
+
+/// The command map at 352 units a side, seven tenths opaque, with its pins.
+priv fn et_chart(mut b: std.bytes.Bytes, left: f32, top: f32, x: f32, y: f32, p: wire.GamePlayer, marks: [f32;128], step: f32) {
+    for (x0,y0,w,h) in [(-8.0f32,-8.0f32,368.0f32,8.0f32),(-8.0,352.0,368.0,8.0),(-8.0,0.0,8.0,352.0),(352.0,0.0,8.0,352.0)] { sprite(mut b,63,left+x0,top+y0,w,h,0x4a2f2c,1.0,1.0) }
+    sprite(mut b,72,left,top,352.0,352.0,0xffffff,1.0,0.7)
+    let cells = (1.0/step).to_u64()
+    for i in 0..cells+1 {
+        let at = ((1.0-cells.to_f32()*step)*0.5+i.to_f32()*step)*352.0
+        sprite(mut b,63,left+at-0.5,top,1.0,352.0,0,1.0,1.0)
+        sprite(mut b,63,left,top+at-0.5,352.0,1.0,0,1.0,1.0)
+    }
+    for i in 0..32u64 {
+        let kind = marks[4*i+3]
+        if kind < 0.0 { break }
+        let off: f32 = 16.0
+        let size: f32 = 32.0
+        sprite(mut b,128+marks[4*i+2].to_u32(),left+marks[4*i]*352.0-off,top+marks[4*i+1]*352.0-off,size,size,0xffffff,1.0,1.0)
+    }
+    if x < 0.0 || x > 1.0 || y < 0.0 || y > 1.0 { return }
+    let red = p.skin > 5
+    let role = (if p.role >= 1 && p.role <= 5 { p.role } else { 1 }).to_u32()
+    let (px,py) = (left+x*352.0,top+y*352.0)
+    sprite(mut b,128,px-8.0,py-8.0,16.0,16.0,0xffff00,1.0,1.0)
+    sprite(mut b,(if red { 135u32 } else { 130 })+role,px-8.0,py-8.0,16.0,16.0,0xffffff,1.0,1.0)
+    sprite(mut b,if red { 162 } else { 161 },px-9.0,py-9.0,18.0,18.0,0xffffff,(135.0-p.yaw)*0.01745329252,1.0)
+}
+
+// CG_DrawPlayerHead: head.md3 bounds place the camera, 8 by 10 degrees wide.
+// The rectangle is a clip space centre and half extent.
+fn et_bust(mut r: Renderer, e: mac.Obj, model: Model, rect: (f32,f32,f32,f32), light: f32) needs { mac.Sys, Metal } {
+    r.scratch.clear()
+    vector(mut r.scratch,rect.0,rect.1,light,5.5)
+    vector(mut r.scratch,rect.2,rect.3,1.0,34.0)
+    mac.vertex_bytes(e,r.scratch,32,2)
+    mac.Sys.vertex_buffer(e,model.mesh,0,3)
+    draw_mesh(e,r.batches,model)
+}
+
+fn et_head(mut r: Renderer, e: mac.Obj, p: wire.GamePlayer, w: f32, h: f32) needs { mac.Sys, Metal } {
+    if p.health == 0 { return }
+    let .Some(hud) = r.hud else { return }
+    if !hud.et_numbers { return }
+    let key = if p.skin != 0 { p.skin } else { p.role }
+    let .Some(model) = r.actors.lookup(3072+key.to_u64()) else { return }
+    let scale = std.f32.min(w/640.0,h/480.0)
+    mac.Sys.use_pipeline(e,r.pipeline)
+    Metal.use_depth(e,r.state)
+    et_bust(mut r,e,model,(-1.0+150.0*scale/w,-1.0+104.0*scale/h,62.0*scale/w,80.0*scale/h),1.0)
+}

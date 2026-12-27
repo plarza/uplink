@@ -59,34 +59,130 @@ pub fn Encoder.close(move e: Encoder) needs { Opus } { Opus.free_encoder(e.e) }
 pub struct Past { d: Option<mac.Obj>, p: Option<mac.Obj> }
 pub fn Past.open() -> Past needs { Opus } { let err = Err { code: 0 }; Past { d: Opus.past_decoder(mut err), p: Opus.past(mut err) } }
 
-/// Unpacks the sound called `name` from the app's file of them: each has its name, how
-/// many channels and samples it has, and its packets. Always comes out in stereo.
-pub fn sound(file: [u8], name: str) -> Option<Vec<f32>> needs { Opus } {
+pub fn game_sound(name: str) -> bool { name.starts_with("gun") || name.starts_with("fx") ||
+    name.starts_with("q3/") || name.starts_with("cs/") || name.starts_with("et/") || name.starts_with("tfc/") }
+
+/// A sound kept to be played: sixteen bits, and one channel when both would be alike.
+pub struct Wave { pub pcm: Vec<i16>, pub wide: bool }
+pub fn Wave.frames(w: Wave) -> u64 { if w.wide { w.pcm.len() / 2 } else { w.pcm.len() } }
+pub fn Wave.at(w: Wave, i: u64) -> (f32, f32) {
+    if w.wide { return (w.pcm[i * 2].to_f32() / 32768.0, w.pcm[i * 2 + 1].to_f32() / 32768.0) }
+    let x = w.pcm[i].to_f32() / 32768.0
+    (x, x)
+}
+priv fn short(x: f32) -> i16 { std.f32.clamp(x * 32768.0, -32768.0, 32767.0).to_i32().to_i16() }
+/// From pairs of samples.
+pub fn wave(x: [f32]) -> Wave {
+    let n = x.len() / 2
+    let wide = false
+    for i in 0..n { if x[i * 2] != x[i * 2 + 1] { wide = true; break } }
+    let pcm: Vec<i16> = Vec.with_capacity(if wide { n * 2 } else { n })
+    for i in 0..(if wide { n * 2 } else { n }) {
+        let y = if wide { x[i] } else { x[i * 2] }
+        pcm.push(short(y))
+    }
+    Wave { pcm, wide }
+}
+
+/// Keep offsets into the packed file only while preparing the banks. Validate each
+/// record before creating a decoder so a truncated tail cannot leak a decoder.
+priv struct Sound { name: str, channels: u64, frames: u64, start: u64, end: u64 }
+priv fn next_sound(file: [u8], mut at: u64) -> Option<Sound> {
+    if file.len() - at < 8 { return .None }
+    let n = file[at].to_u64()
+    let channels = file[at + 1].to_u64()
+    let frames = std.bytes.load_u32_le(file, at + 2).to_u64()
+    let count = std.bytes.load_u16_le(file, at + 6).to_u64()
+    at += 8
+    if file.len() - at < n { return .None }
+    let name = std.text.from_utf8_slice(file[at..at + n]) catch { _ => "" }
+    at += n
+    let start = at
+    for _ in 0..count {
+        if file.len() - at < 2 { return .None }
+        at += 2 + std.bytes.load_u16_le(file, at).to_u64()
+        if at > file.len() { return .None }
+    }
+    .Some(Sound { name, channels, frames, start, end: at })
+}
+
+priv fn unpack(file: [u8], entry: Sound, mut work: Vec<f32>) -> Option<Wave> needs { Opus } {
+    let ch = entry.channels
+    if (ch != 1 && ch != 2) || entry.frames == 0 || entry.start == entry.end { return .None }
+    let err = Err { code: 0 }
+    let .Some(d) = Opus.decoder(48000, ch.to_i32(), mut err) else { return .None }
+    defer { Opus.free_decoder(d) }
+    // All of it at once: a buffer that grew by doubling left twice its size behind.
+    let packets: u64 = 0
+    let at = entry.start
+    while at < entry.end { at += 2 + std.bytes.load_u16_le(file, at).to_u64(); packets += 1 }
+    let total = std.num.min(entry.frames, packets * 5760) * ch
+    let out: Vec<i16> = Vec.with_capacity(total)
+    at = entry.start
+    // Skip the encoder delay in place and omit padding from the final packet.
+    let skip: u64 = 312
+    while at < entry.end && out.len() < total {
+        let k = std.bytes.load_u16_le(file, at).to_u64()
+        at += 2
+        if k == 0 { return .None }
+        let m = Opus.decode(d, .Some(file[at..at + k]), k.to_i32(), mut work, 5760, 0)
+        if m <= 0 { return .None }
+        at += k
+        let first = std.num.min(skip, m.to_u64())
+        skip -= first
+        let end = std.num.min(m.to_u64(), first + (total - out.len()) / ch)
+        for i in first * ch..end * ch { out.push(short(work[i])) }
+    }
+    if out.is_empty() { .None } else { .Some(Wave { pcm: move out, wide: ch == 2 }) }
+}
+
+pub fn sound(file: [u8], name: str) -> Option<Wave> needs { Opus } {
     let at: u64 = 0
-    while at + 8 < file.len() {
-        let n = file[at].to_u64()
-        let ch = file[at + 1].to_u64()
-        let (long, count) = (std.bytes.load_u32_le(file, at + 2).to_u64(), std.bytes.load_u16_le(file, at + 6).to_u64())
-        let found = file[at + 8..at + 8 + n].eq(std.bytes.of_str(name))
-        at += 8 + n
-        let out: Vec<f32> = []
-        let err = Err { code: 0 }
-        let d: Option<mac.Obj> = if found { Opus.decoder(48000, ch.to_i32(), mut err) } else { .None }
-        let work: Vec<f32> = Vec.filled(if found { 5760 * ch } else { 0 }, 0.0f32)
-        for _ in 0..count {
-            let k = std.bytes.load_u16_le(file, at).to_u64()
-            if d is .Some(o) { let m = Opus.decode(o, .Some(file[at + 2..at + 2 + k]), k.to_i32(), mut work, 5760, 0); for i in 0..std.num.max(m, 0).to_u64() { out.push(work[i * ch]); out.push(work[i * ch + ch - 1]) } }
-            at += 2 + k
-        }
-        if d is .Some(o) {
-            Opus.free_decoder(o)
-            // The encoder's own head start.
-            out.drop_front(std.num.min(624, out.len()))
-            out.truncate(long * 2)
-            return .Some(out)
-        }
+    while next_sound(file, mut at) is .Some(entry) {
+        if entry.name == name { let work = Vec.filled(11520, 0.0f32); return unpack(file, entry, mut work) }
     }
     .None
+}
+
+/// Startup is delivered separately. Decode in file order, reusing one packet buffer. Publish complete banks so
+/// the mixer takes ownership in constant time without per-sound notifications.
+pub fn sound_bank(file: [u8], games: bool) -> Map<str, Wave> needs { Opus } {
+    let bank: Map<str, Wave> = Map.new()
+    let at: u64 = 0
+    let work = Vec.filled(11520, 0.0f32)
+    while next_sound(file, mut at) is .Some(entry) {
+        if entry.name.is_empty() || entry.name == "startup" || game_sound(entry.name) != games { continue }
+        if unpack(file, entry, mut work) is .Some(pcm) { bank.insert(entry.name.clone(), move pcm) }
+    }
+    bank
+}
+
+pub fn game_clips(file: [u8]) -> Vec<(str,Wave)> needs { Opus } {
+    let clips: Vec<(str,Wave)> = []
+    let at: u64 = 0
+    let work = Vec.filled(11520, 0.0f32)
+    while next_sound(file, mut at) is .Some(entry) {
+        if !game_sound(entry.name) { continue }
+        if unpack(file, entry, mut work) is .Some(pcm) { clips.push((entry.name.clone(),move pcm)) }
+    }
+    move clips
+}
+
+/// Mono sixteen-bit clips for positioned playback: a quarter of the memory.
+pub fn spot_clips(file: [u8]) -> Vec<(str,Vec<i16>)> needs { Opus } {
+    let clips: Vec<(str,Vec<i16>)> = []
+    let at: u64 = 0
+    let work = Vec.filled(11520, 0.0f32)
+    while next_sound(file, mut at) is .Some(entry) {
+        if unpack(file, entry, mut work) is .Some(pcm) {
+            if pcm.wide {
+                let mono: Vec<i16> = Vec.with_capacity(pcm.frames())
+                for i in 0..pcm.frames() { mono.push(pcm.pcm[i*2]) }
+                clips.push((entry.name.clone(),move mono))
+            } else { let Wave { pcm: mono, .. } = move pcm; clips.push((entry.name.clone(),move mono)) }
+        }
+    }
+    move clips
 }
 
 pub struct Speaker {

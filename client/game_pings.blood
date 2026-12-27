@@ -1,0 +1,17 @@
+namespace uplink
+
+/// Uplink measures everyone's round trip, but tells a client only about people
+/// it asks for. While a scoreboard is up, ask for one more player every
+/// thirty-second of a second, so a full lobby is fresh every two.
+fn score_pings(mut k: kit.Kit, mut a: App) needs { mac.Sys } {
+    let at = a.at
+    let count = a.conns[at].snapshot.players.len()
+    if count == 0 { return }
+    let slot = k.now/31250000
+    if a.ping_slot != slot {
+        a.ping_slot = slot
+        let id = a.conns[at].snapshot.players[slot%count].id
+        if id != a.conns[at].you { a.up(.Health { client: id }) }
+    }
+    k.wake(k.now+31250000)
+}

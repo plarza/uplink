@@ -1,0 +1,159 @@
+namespace gamerender
+
+// Mirrors and remote views, after R_GetPortalOrientations. The nearest portal
+// in range is drawn into a texture of its own first; its surface then shows
+// that texture where it stands on screen, under its own glass and fog.
+@derive(Copy) struct Window {
+    row: u64, mirror: bool, sways: bool, roll: f32, turn: f32
+    // Rows of three floats: plane normal, surface origin and two axes, camera origin and two axes, corners.
+    normal: [f32; 3], distance: f32
+    from: [f32; 9], to: [f32; 9]
+    low: [f32; 3], high: [f32; 3], range: f32
+}
+priv const PORTAL: u64 = 160
+
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 { a[0]*b[0]+a[1]*b[1]+a[2]*b[2] }
+fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]] }
+priv fn part(a: [f32; 9], i: u64) -> [f32; 3] { [a[3*i],a[3*i+1],a[3*i+2]] }
+
+fn open_portals(dir: str) -> Vec<Window> needs { mac.Sys, Metal } {
+    let out: Vec<Window> = []
+    let .Some(data) = Metal.data(Metal.data_class(),mac.text("$dir/portals.bin")) else { return out }
+    let n = mac.Sys.length(data)
+    if n < 8 || (n-8)%PORTAL != 0 { return out }
+    let b = Vec.filled(n,0u8)
+    let _ = mac.Sys.copy_out(mut b,Metal.bytes(data),mac.size(n))
+    if std.bytes.load_u32_le(b,0) != 0x31545055 || std.bytes.load_u32_le(b,4).to_u64() != (n-8)/PORTAL { return out }
+    for i in 0..(n-8)/PORTAL {
+        let at = 8+i*PORTAL
+        let f = [0.0f32; 38]
+        let sane = true
+        for k in 0..38u64 { f[k] = brush_float(b,at+8+4*k); if !(std.f32.abs(f[k]) < 1000000.0) { sane = false } }
+        if !sane { continue }
+        let kind = std.bytes.load_u32_le(b,at+4)
+        out.push(Window { row: std.bytes.load_u32_le(b,at).to_u64(), mirror: kind == 1, sways: kind == 2, roll: f[0], turn: f[1],
+            normal: [f[2],f[3],f[4]], distance: f[5],
+            from: [f[6],f[7],f[8],f[10],f[11],f[12],f[14],f[15],f[16]],
+            to: [f[18],f[19],f[20],f[22],f[23],f[24],f[26],f[27],f[28]],
+            low: [f[30],f[31],f[32]], range: f[33], high: [f[34],f[35],f[36]] })
+    }
+    out
+}
+
+/// The portal worth drawing from here: faced, within its range and not behind.
+fn Renderer.window(r: Renderer, eye: Pose) -> Option<u64> needs { Metal } {
+    let best: Option<u64> = .None
+    let near = 1000000.0f32
+    let ahead = [Metal.cos(eye.yaw*DEG)*Metal.cos(eye.pitch*DEG),Metal.sin(eye.yaw*DEG)*Metal.cos(eye.pitch*DEG),Metal.sin(eye.pitch*DEG)]
+    for i in 0..r.windows.len() {
+        let w = r.windows[i]
+        let e = [eye.x,eye.y,eye.z]
+        if dot3(w.normal,e) <= w.distance { continue }
+        let (far,front) = (0.0f32,-1.0f32)
+        for k in 0..3u64 { let d = std.f32.max(0.0,std.f32.max(w.low[k]-e[k],e[k]-w.high[k])); far += d*d }
+        for c in 0..8u64 {
+            let p = [if c&1 == 0 { w.low[0] } else { w.high[0] }-e[0],if c&2 == 0 { w.low[1] } else { w.high[1] }-e[1],if c&4 == 0 { w.low[2] } else { w.high[2] }-e[2]]
+            front = std.f32.max(front,dot3(p,ahead))
+        }
+        if front <= 0.0 || far > w.range*w.range || far >= near { continue }
+        near = far; best = .Some(i)
+    }
+    best
+}
+
+priv fn across(t: [[f32; 3]; 6], v: [f32; 3]) -> [f32; 3] {
+    let (a,b,c) = (dot3(v,t[0]),dot3(v,t[1]),dot3(v,t[2]))
+    [a*t[3][0]+b*t[4][0]+c*t[5][0],a*t[3][1]+b*t[4][1]+c*t[5][1],a*t[3][2]+b*t[4][2]+c*t[5][2]]
+}
+
+/// The same eye on the other side: R_MirrorPoint and R_MirrorVector.
+fn Window.pose(w: Window, eye: Pose, time: f64) -> Pose needs { Metal } {
+    let first = part(w.to,1)
+    let second = part(w.to,2)
+    let roll = w.roll
+    if w.sways { roll = if w.turn != 0.0 { (time*w.turn.to_f64()%360.0).to_f32() } else { roll+4.0*Metal.sin((time*3.0%6.283185307).to_f32()) } }
+    if roll != 0.0 {
+        let (c,s) = (Metal.cos(roll*DEG),Metal.sin(roll*DEG))
+        let side = cross3(first,second)
+        for k in 0..3u64 { second[k] = second[k]*c+side[k]*s }
+    }
+    let third = if w.mirror { part(w.from,2) } else { cross3(first,second) }
+    let (one,two) = (part(w.from,1),part(w.from,2))
+    let turn = [w.normal,one,two,first,second,third]
+    let (cy,sy) = (Metal.cos(eye.yaw*DEG),Metal.sin(eye.yaw*DEG))
+    let (cp,sp) = (Metal.cos(eye.pitch*DEG),Metal.sin(eye.pitch*DEG))
+    let (cr,sr) = (Metal.cos(eye.roll*DEG),Metal.sin(eye.roll*DEG))
+    // The same basis camera() builds: forward, left, up.
+    let ahead = [cy*cp,sy*cp,sp]
+    let left = [-(sy*cr+cy*sp*sr),cy*cr-sy*sp*sr,cp*sr]
+    let up = [sy*sr-cy*sp*cr,-cy*sr-sy*sp*cr,cp*cr]
+    let base = part(w.from,0)
+    let at = across(turn,[eye.x-base[0],eye.y-base[1],eye.z-base[2]])
+    let seen = part(w.to,0)
+    let (f,l,u) = (across(turn,ahead),across(turn,left),across(turn,up))
+    let out = eye
+    out.x = seen[0]+at[0]; out.y = seen[1]+at[1]; out.z = seen[2]+at[2]
+    out.turned = true
+    out.mirrored = w.mirror
+    out.axes = [f[0],f[1],f[2],l[0],l[1],l[2],u[0],u[1],u[2]]
+    out.plane = [-first[0],-first[1],-first[2],dot3(first,seen)]
+    out
+}
+
+/// Draws the view behind a portal. The pass shares the depth buffer, which keeps nothing.
+fn draw_behind(mut r: Renderer, cmd: mac.Obj, eye: Pose, scene: game_host.Scene, w: u64, h: u64, shape: f32, index: u64) -> bool needs { mac.Sys, Metal } {
+    let .Some(depth) = zbuffer(mut r,w,h) else { return false }
+    if r.glass is .Some(t) { if Metal.width(t) != w || Metal.height(t) != h { mac.Sys.release(t); r.glass = .None } }
+    if r.glass.is_none() {
+        let d = mac.Sys.describe_texture(mac.Sys.c_texture(),80,w,h,false)
+        mac.Sys.set_usage(d,5)
+        mac.Sys.set_storage(d,2)
+        r.glass = mac.Sys.texture(r.device,d)
+    }
+    let .Some(glass) = r.glass else { return false }
+    let pass = mac.Sys.pass(mac.Sys.c_pass())
+    let color = mac.Sys.slot(mac.Sys.attachments(pass),0)
+    mac.Sys.set_target(color,glass)
+    mac.Sys.set_load(color,2)
+    mac.Sys.set_store(color,1)
+    mac.Sys.set_clear(color,mac.Clear { r: 0.0, g: 0.0, b: 0.0, a: 1.0 })
+    let z = Metal.depth(pass)
+    mac.Sys.set_target(z,depth)
+    mac.Sys.set_load(z,2)
+    mac.Sys.set_store(z,0)
+    Metal.clear(z,0.0)
+    let .Some(e) = mac.Sys.encoder(cmd,pass) else { return false }
+    let there = r.windows[index].pose(eye,Metal.sky_time())
+    if there.mirrored { Metal.winding(e,1) }
+    let old = r.arena_eye()
+    r.look(there)
+    world_pass(mut r,e,there,shape,scene,true)
+    r.look(old)
+    mac.Sys.end_encoding(e)
+    true
+}
+
+/// The portal surface itself, showing what lies behind it.
+fn draw_window(mut r: Renderer, e: mac.Obj, index: u64, w: f32, h: f32, gain: f32) needs { mac.Sys, Metal } {
+    let .Some(glass) = r.glass else { return }
+    let .Some(program) = r.program else { return }
+    let win = r.windows[index]
+    let .Some(first) = r.starts.lookup(win.row) else { return }
+    mac.Sys.use_pipeline(e,r.pipeline)
+    Metal.use_depth(e,r.state)
+    mac.Sys.vertex_buffer(e,r.mesh,0,0)
+    mac.Sys.vertex_buffer(e,program,r.layers[first].at,3)
+    r.scratch.clear()
+    vector(mut r.scratch,(Metal.sky_time()-r.epoch).to_f32(),gain,99.0,0.0)
+    vector(mut r.scratch,0.0,0.0,0.0,9.0)
+    mac.vertex_bytes(e,r.scratch,32,2)
+    r.scratch.clear()
+    vector(mut r.scratch,win.normal[0],win.normal[1],win.normal[2],win.distance)
+    vector(mut r.scratch,1.0/w,1.0/h,0.0,0.0)
+    mac.fragment_bytes(e,r.scratch,32,3)
+    mac.Sys.use_texture(e,.Some(glass),0)
+    for i in 0..r.world {
+        let b = r.batches[i]
+        if b.id == win.row { mac.Sys.draw(e,3,b.first,b.count,1,0) }
+    }
+}

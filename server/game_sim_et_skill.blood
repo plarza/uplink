@@ -1,0 +1,175 @@
+/// Experience: what is done earns points in one of seven skills, and at 20, 50,
+/// 90 and 140 each of them makes something easier. Kept with the score, for as
+/// long as that is.
+namespace uplinkd
+
+const ET_SENSE: u64 = 0
+const ET_ENGINEER: u64 = 1
+const ET_AID: u64 = 2
+const ET_SIGNALS: u64 = 3
+const ET_LIGHT: u64 = 4
+const ET_HEAVY: u64 = 5
+const ET_COVERT: u64 = 6
+
+struct EtMerit { xp: [f32;7] = [0.0;7], rank: u8 = 0, seen: u8 = 0, since: u64 = 0 }
+
+priv fn et_level(points: f32) -> u8 {
+    if points >= 140.0 { 4 } else if points >= 90.0 { 3 } else if points >= 50.0 { 2 } else if points >= 20.0 { 1 } else { 0 }
+}
+
+fn EtMerit.levels(m: EtMerit) -> [u8;7] {
+    let out: [u8;7] = [0;7]
+    for k in 0..7u64 { out[k] = et_level(m.xp[k]) }
+    out
+}
+
+/// G_AddSkillPoints and G_UpgradeSkill.
+fn Sim.et_earn(mut s: Sim, owner: u64, skill: u64, points: f32) {
+    if owner >= s.scores.len() { return }
+    let was = s.scores[owner].merit.levels()
+    s.scores[owner].merit.xp[skill] += points
+    let now = s.scores[owner].merit.levels()
+    if now[skill] == was[skill] { return }
+    let rank = s.scores[owner].merit.rank
+    let (first,full) = (true,0u8)
+    for k in 0..7u64 {
+        if k != skill && now[skill] <= now[k] { first = false }
+        if now[k] >= 4 { full += 1 }
+    }
+    if first { rank += 1 }
+    if rank >= 4 { rank = std.num.min(10,full+3) }
+    let risen = rank > s.scores[owner].merit.rank
+    s.scores[owner].merit.rank = rank
+    for f in mut s.people {
+        if f.score != owner { continue }
+        f.et.skill = now
+        f.et.rise = wire.ET_SAY_SKILL+(skill*4).to_u8()+now[skill]-1; f.et.rise_until = s.now+32
+        if risen { f.et_note(wire.ET_SAY_RANK+rank,s.now) }
+    }
+}
+
+/// G_AddKillSkillPoints, by what did it.
+fn Sim.et_merit(mut s: Sim, owner: u64, cause: u8) {
+    let head = false
+    for f in s.people { if f.score == owner && f.et.head == s.now+16 { head = true } }
+    let (skill,points): (u64,f32) = match cause {
+        74 | 75 | 77 => (ET_COVERT,if head { 5.0 } else { 3.0 }),
+        19 => (ET_COVERT,5.0),
+        5 | 6 | 7 | 8 | 25 => (ET_HEAVY,3.0),
+        17 | 18 => (ET_ENGINEER,4.0), 24 => (ET_ENGINEER,3.0),
+        27 => (ET_SIGNALS,4.0), 23 | 26 => (ET_SIGNALS,3.0),
+        1 | 9 => (ET_LIGHT,3.0),
+        2 | 3 | 4 | 10 | 11 | 12 | 13 | 14 | 15 | 16 => (ET_LIGHT,if head { 5.0 } else { 3.0 }),
+        _ => return,
+    }
+    s.et_earn(owner,skill,points)
+}
+
+/// What a fight was, for the points that every 45 seconds alive bring:
+/// 1 dealt, 2 taken, 4 killed.
+fn Sim.et_scuffle(mut s: Sim, i: u64, owner: u64, lethal: bool) {
+    if owner >= s.scores.len() || s.people[i].score == owner { return }
+    s.scores[s.people[i].score].merit.seen |= 2
+    s.scores[owner].merit.seen |= if lethal { 5 } else { 1 }
+}
+
+fn Sim.et_sense(mut s: Sim, i: u64) {
+    let k = s.people[i].score
+    let m = s.scores[k].merit
+    if m.since == 0 { s.scores[k].merit.since = s.now; return }
+    if s.now <= m.since+5760 { return }
+    s.scores[k].merit.since = s.now; s.scores[k].merit.seen = 0
+    if m.seen == 0 { return }
+    s.et_earn(k,ET_SENSE,if m.seen&6 == 6 { 8.0 } else if m.seen&3 == 3 { 5.0 } else { 2.0 })
+}
+
+/// What a tool takes from the class bar, in ticks.
+fn Fighter.et_price(f: Fighter, w: u8) -> u64 {
+    let k = f.et.skill
+    let share: u64 = match w {
+        5 => if k[ET_HEAVY] >= 1 { 66 } else { 100 },
+        8 => if k[ET_HEAVY] >= 1 { 35 } else { 50 },
+        17 => if k[ET_ENGINEER] >= 3 { 66 } else { 100 },
+        18 => if k[ET_ENGINEER] >= 3 { 33 } else { 50 },
+        24 => 50,
+        19 | 28 => if k[ET_COVERT] >= 2 { 66 } else { 100 },
+        21 => if k[ET_AID] >= 2 { 15 } else { 25 },
+        22 => if k[ET_SIGNALS] >= 1 { 15 } else { 25 },
+        23 | wire.ET_SHELL => if k[ET_SIGNALS] >= 2 { 66 } else { 100 },
+        20 => 100,
+        _ => 0,
+    }
+    et_period(f.p.role)*share/100
+}
+
+/// One more clip, or a few more rounds, with the first level of the right skill.
+fn Fighter.et_extra(f: Fighter, w: u8) -> u16 {
+    let k = f.et.skill
+    let clip = gun(2,w).clip
+    match w {
+        2 | 14 | 12 | 15 | 16 => if k[ET_LIGHT] >= 1 { clip } else { 0 },
+        3 | 4 => if k[ET_LIGHT] >= 1 || (k[ET_AID] >= 1 && f.p.role == 2) { clip } else { 0 },
+        10 | 11 | 13 => if k[ET_LIGHT] >= 1 || k[ET_COVERT] >= 1 { clip } else { 0 },
+        24 => if k[ET_ENGINEER] >= 1 { 4 } else { 0 },
+        9 => if f.p.role == 3 && k[ET_ENGINEER] >= 1 { 4 } else if f.p.role == 2 && k[ET_AID] >= 1 { 1 } else { 0 },
+        20 => if k[ET_AID] >= 2 { 2 } else { 0 },
+        _ => 0,
+    }
+}
+
+/// STAT_MAX_HEALTH above the usual hundred.
+fn Fighter.et_hardy(f: Fighter) -> u16 { if f.et.skill[ET_SENSE] >= 3 { 15 } else { 0 } }
+
+/// A flak jacket halves whatever blows up.
+fn Fighter.et_flak(f: Fighter, w: u8) -> bool {
+    f.p.role == 3 && f.et.skill[ET_ENGINEER] >= 4 && (w == 5 || w == 8 || w == 9 || w == 24 || (w >= 17 && w <= 19) || w == 23 || w == 26 || w == 27)
+}
+
+/// Light guns load in two thirds of the time.
+fn Fighter.et_hasty(f: Fighter, w: u8, ticks: u64) -> u64 {
+    if f.et.skill[ET_LIGHT] >= 2 && (w == 2 || w == 14 || w == 3 || w == 4 || w == 11 || w == 12) { ticks*13/20 } else { ticks }
+}
+
+/// The levels and the points, told to each player once a second and at once
+/// when they rise.
+fn Sim.et_report(s: Sim, f: Fighter) -> Option<wire.GameShot> {
+    if (s.now+f.p.id.to_u64()*16)%128 >= 8 && f.et.rise_until <= s.now { return .None }
+    let m = s.scores[f.score].merit
+    let (sum,packed) = (0.0f32,0u32)
+    for k in 0..7u64 { sum += m.xp[k]; packed |= f.et.skill[k].to_u32()<<(3*k).to_u32() }
+    .Some(wire.GameShot { id: f.p.id, weapon: wire.ET_SKILL, x: sum, y: packed.to_f32(), z: m.rank.to_f32() })
+}
+
+test "ET kills earn a skill, a level pays and the highest one brings a rank" {
+    let s = Sim { game: 2, now: 1024, terrain: wire.Terrain.new([])? }
+    s.spawns.push(wire.Body { x: 0.0, y: 0.0, z: 0.0 }); s.angles.push(0.0)
+    s.join(1); s.join(2); s.spawn(0); s.spawn(1); s.now = 2048
+    let me = s.people[0].score
+    s.people[0].p.role = 1; s.people[1].et.shield = 0
+    assert s.people[0].et_price(5) == 2560
+    for _ in 0..7u64 { s.et_merit(me,5) }
+    assert s.people[0].et.skill[ET_HEAVY] == 1 && s.people[0].et_price(5) == 1689
+    assert s.people[0].et.rise == 47 && s.people[0].et.notice == 17
+    // Forty-five seconds after a kill in which he was hurt himself.
+    s.et_sense(0)
+    s.people[1].p.health = 10; s.apply_damage(1,me,18,3,false)
+    s.people[0].et.shield = 0; s.apply_damage(0,s.people[1].score,5,3,false)
+    s.now += 5761; s.et_sense(0)
+    assert s.scores[me].merit.xp[ET_SENSE] == 8.0 && s.scores[me].merit.xp[ET_LIGHT] == 3.0
+    let .Some(a) = s.et_report(s.people[0]) else { s.now += 128-(s.now+16)%128; let .Some(b) = s.et_report(s.people[0]) else { assert false; return }; assert b.x == 32.0; return }
+    assert a.x == 32.0
+}
+
+test "ET levels outlive a death and load a light gun faster" {
+    let s = Sim { game: 2, now: 1024, terrain: wire.Terrain.new([])? }
+    s.spawns.push(wire.Body { x: 0.0, y: 0.0, z: 0.0 }); s.angles.push(0.0)
+    s.join(1); s.spawn(0)
+    let me = s.people[0].score
+    let had = s.people[0].et.reserve[14]+s.people[0].et.reserve[2]
+    s.et_earn(me,ET_LIGHT,50.0)
+    s.spawn(0)
+    assert s.people[0].et.skill[ET_LIGHT] == 2 && s.people[0].et.reserve[14]+s.people[0].et.reserve[2] == had+8
+    assert s.people[0].et_hasty(3,307) == 199 && s.people[0].et_hasty(10,320) == 320
+    s.et_earn(me,ET_SENSE,90.0); s.spawn(0)
+    assert s.people[0].p.health == 115
+}

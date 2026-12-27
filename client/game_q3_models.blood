@@ -1,0 +1,661 @@
+namespace gamerender
+
+// The Arena entity renderer: original MD3 frames, tags and shader stages.
+// games/q3models.py documents the table. A bone is an origin followed by the
+// forward, left and up rows, the same twelve floats as an MD3 tag.
+@derive(Copy) struct ArenaModel {
+    frames: u64 = 1, verts: u64 = 0, group: u64 = 0, base: u64 = 0, uv: u64 = 0
+    first: u64 = 0, count: u64 = 0, tags: [u64; 5] = [0; 5]
+    low: f32 = 0.0, high: f32 = 0.0
+}
+@derive(Copy) struct ArenaEnt {
+    model: ArenaModel, at: [f32; 12], frame: u64 = 0, old: u64 = 0, back: f32 = 0.0
+    shader: u64 = 0, tint: [f32; 4] = [1.0; 4], start: f64 = 0.0, layer: u8 = 0
+    light: [f32; 9] = [1.0,1.0,1.0,0.0,0.0,0.0,0.0,0.0,1.0]
+}
+@derive(Copy) struct ArenaBatch { shader: u64, first: u64, count: u64, start: f64 }
+@derive(Copy) struct ArenaJob { ent: u64, surf: u64, shader: u64 }
+
+const Q3_ROOT: u64 = 48
+const Q3_STAGE: u64 = 148
+const Q3_SORTS: [u64; 6] = [3,4,8,9,10,16]
+
+struct Arena {
+    haze: f32 = 1.0, mirrors: bool = false, sheet: Option<mac.Obj> = .None, sides: [f32; 11] = [0.0; 11]
+    there: Pose = Pose { x: 0.0, y: 0.0, z: 0.0, yaw: 0.0, pitch: 0.0 }, beyond: [f32; 11] = [0.0; 11]
+    dir: str = "", meta: Vec<u8> = [], program: mac.Obj
+    models: Map<u64,ArenaModel>, points: Vec<Option<mac.Obj>> = [], names: Vec<str> = []
+    paints: Vec<Option<mac.Obj>> = [], pipes: Map<u64,mac.Obj>, solid: mac.Obj, clear: mac.Obj
+    table: u64 = 0, shaders: u64 = 0, stages: u64 = 0, runs: u64 = 0, tags: u64 = 0, uvs: u64 = 0
+    sprites: u64 = 0, anims: u64 = 0, people: u64 = 0, index: u64 = 0
+    ents: Vec<ArenaEnt> = [], jobs: Vec<ArenaJob> = [], batches: Vec<ArenaBatch> = [], poly: std.bytes.Bytes
+    grid: Vec<u8> = [], time: f64 = 0.0, dt: f32 = 0.0, eye: Pose, world: ArenaWorld = ArenaWorld {}
+    lights: Vec<[f32; 7]> = [], actors: Map<u16,ArenaActor>, fx: Vec<ArenaLocal> = [], marks: Vec<ArenaMark> = []
+    trails: Vec<ArenaTrail> = [], tick: u32 = 0, ready: bool = false, seed: u64 = 1, gun: ArenaGun = ArenaGun {}
+    before: Vec<wire.GamePlayer> = [], shots: Vec<wire.GameShot> = [], items: Vec<wire.GameItem> = [], born: Vec<f64> = []
+    worn: Vec<u64> = [], asked: Vec<u64> = [], fallen: Vec<(wire.GamePlayer,ArenaActor,f64)> = [], sear: f64 = 0.0, zero: f64 = 0.0, bob: f32 = 0.0, cycle: f64 = 0.0, pace: f32 = 0.0, punch: [f32; 3] = [-9.0,0.0,0.0], wound: [f32; 4] = [-9.0,0.0,0.0,0.0], wounded: u32 = 0
+    facing: f32 = 0.0, plum: f32 = -1.0e9, foe: u16 = 0, foe_at: f64 = -99.0, noises: Vec<(u8,f32,f32,f32)> = []
+    lag: Vec<f32> = [], pings: Vec<f32> = [], heard: f64 = 0.0
+}
+
+fn bone(x: f32, y: f32, z: f32) -> [f32; 12] { [x,y,z,1.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0] }
+
+// AngleVectors with Q3's sign: a positive pitch looks down.
+fn turned(x: f32, y: f32, z: f32, pitch: f32, yaw: f32, roll: f32) -> [f32; 12] needs { Metal } {
+    let (cp,sp) = (Metal.cos(pitch*DEG),Metal.sin(pitch*DEG))
+    let (cy,sy) = (Metal.cos(yaw*DEG),Metal.sin(yaw*DEG))
+    let (cr,sr) = (Metal.cos(roll*DEG),Metal.sin(roll*DEG))
+    [x,y,z, cp*cy,cp*sy,-sp, sr*sp*cy-cr*sy,sr*sp*sy+cr*cy,sr*cp, cr*sp*cy+sr*sy,cr*sp*sy-sr*cy,cr*cp]
+}
+
+// child * parent, both as bones. The child is expressed in parent space.
+fn joined(a: [f32; 12], p: [f32; 12]) -> [f32; 12] {
+    let out = p
+    for r in 0..4u64 {
+        for c in 0..3u64 {
+            let v = a[r*3]*p[3+c]+a[r*3+1]*p[6+c]+a[r*3+2]*p[9+c]
+            out[r*3+c] = if r == 0 { p[c]+v } else { v }
+        }
+    }
+    out
+}
+
+fn sized(a: [f32; 12], k: f32) -> [f32; 12] {
+    let out = a
+    for i in 3..12u64 { out[i] = a[i]*k }
+    out
+}
+
+fn Arena.number(q: Arena, at: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(q.meta,at)) }
+fn Arena.count(q: Arena, at: u64) -> u64 { q.number(at).to_u64() }
+fn Arena.sprite(q: Arena, i: u64) -> u64 { q.count(q.sprites+i*4) }
+
+fn Arena.tag(q: Arena, m: ArenaModel, tag: u64, frame: u64, old: u64, back: f32) -> [f32; 12] {
+    let out = bone(0.0,0.0,0.0)
+    if m.tags[tag] == 0 { return out }
+    let base = q.tags+(m.tags[tag]-1)*48
+    let a = base+std.num.min(frame,m.frames-1)*48
+    let b = base+std.num.min(old,m.frames-1)*48
+    for i in 0..12u64 { out[i] = q.number(a+i*4)*(1.0-back)+q.number(b+i*4)*back }
+    out
+}
+
+fn arena_pipe(device: mac.Obj, vertex: str, src: u64, dst: u64) -> mac.Obj needs { mac.Sys, Metal } fails { wire.Bad } {
+    let cache = shared(device)
+    let key = mac.text("uplink.arena.$vertex.$src.$dst")
+    if mac.Sys.get(cache,key) is .Some(pipe) { return mac.Sys.retain(pipe) }
+    let err = mac.Out { raw: 0 }
+    let name = mac.text("uplink.arena.library")
+    let lib = mac.Sys.get(cache,name)
+    if lib.is_none() {
+        let .Some(made) = arena_library(device,mut err) else { fail wire.Bad { why: "arena entity shader compilation failed" } }
+        Metal.store(cache,made,name,1)
+        lib = .Some(made)
+    }
+    let .Some(l) = lib else { fail wire.Bad { why: "no arena library" } }
+    let d = mac.Sys.new(mac.Sys.c_pipeline())
+    defer mac.Sys.release(d)
+    let .Some(v) = mac.Sys.function(l,mac.text(vertex)) else { fail wire.Bad { why: "missing $vertex" } }
+    defer mac.Sys.release(v)
+    let .Some(f) = mac.Sys.function(l,mac.text("arena_paint")) else { fail wire.Bad { why: "missing arena_paint" } }
+    defer mac.Sys.release(f)
+    mac.Sys.set_vertex(d,v)
+    mac.Sys.set_fragment(d,f)
+    let a = mac.Sys.slot(mac.Sys.attachments(d),0)
+    mac.Sys.set_format(a,80)
+    if src != 1 || dst != 0 {
+        mac.Sys.set_blend(a,true)
+        mac.Sys.set_src_rgb(a,if src == 4 { 1 } else { src }); // arena_paint applies the alpha
+        mac.Sys.set_dst_rgb(a,dst)
+        // Menu previews composite this target, so keep its coverage.
+        mac.Sys.set_src_alpha(a,0); mac.Sys.set_dst_alpha(a,1)
+    }
+    Metal.depth_format(d,252)
+    let .Some(p) = mac.Sys.pipeline(device,d,mut err) else { fail wire.Bad { why: "cannot build $vertex" } }
+    Metal.store(cache,p,key,1)
+    p
+}
+
+fn arena_library(device: mac.Obj, mut err: mac.Out) -> Option<mac.Obj> needs { mac.Sys, Metal } {
+    if mac.Sys.resources(mac.Sys.bundle(mac.Sys.c_bundle())) is .Some(root) {
+        let path = mac.read_text(root)
+        if Metal.compiled(device,mac.text("$path/arena.metallib"),mut err) is .Some(lib) { return .Some(lib) }
+    }
+    mac.Sys.library(device,mac.text(Q3_SHADER),.None,mut err)
+}
+
+fn arena_open(device: mac.Obj, dir: str) -> Arena needs { mac.Sys, Metal } fails { wire.Bad } {
+    let root = "$dir/../arena"
+    let .Some(file) = Metal.data(Metal.data_class(),mac.text("$root/models.bin")) else { fail wire.Bad { why: "missing arena models" } }
+    let meta = Vec.filled(mac.Sys.length(file),0u8)
+    let size = meta.len()
+    if size > 0 { let _ = mac.Sys.copy_out(mut meta,Metal.bytes(file),mac.size(size)) }
+    if meta.len() < Q3_ROOT || std.bytes.load_u32_le(meta,0) != 0x4d335155 { fail wire.Bad { why: "invalid arena models" } }
+    let n: [u64; 12] = [0; 12]
+    for i in 1..12u64 { n[i] = std.bytes.load_u32_le(meta,i*4).to_u64() }
+    let table = Q3_ROOT+n[1]*52
+    let shaders = table+n[2]*20
+    let stages = shaders+n[3]*40
+    let runs = stages+n[4]*Q3_STAGE
+    let tags = runs+n[5]*4
+    let uvs = tags+n[6]*48
+    let sprites = uvs+n[7]*8
+    let anims = sprites+n[9]*4
+    let people = anims+n[10]*416
+    let index = people+n[11]*4
+    if index+n[8]*2 != meta.len() { fail wire.Bad { why: "truncated arena models" } }
+    let .Some(list) = Metal.text(mac.Sys.c_string(),mac.text("$root/images.txt"),4,0) else { fail wire.Bad { why: "missing arena images" } }
+    let names: Vec<str> = []
+    for line in mac.read_text(list).lines() { if !line.is_empty() { names.push(line.clone()) } }
+    let .Some(program) = mac.Sys.buffer(device,meta,meta.len(),0) else { fail wire.Bad { why: "cannot upload arena models" } }
+    let d = mac.Sys.new(Metal.depth_class())
+    defer mac.Sys.release(d)
+    Metal.compare(d,6)
+    Metal.write_depth(d,true)
+    let .Some(solid) = Metal.state(device,d) else { fail wire.Bad { why: "no arena depth" } }
+    Metal.write_depth(d,false)
+    let .Some(clear) = Metal.state(device,d) else { fail wire.Bad { why: "no arena depth" } }
+    let models: Map<u64,ArenaModel> = Map.new()
+    let q = Arena { dir: root, program, models: Map.new(), pipes: Map.new(), solid, clear, names: move names,
+        table, shaders, stages, runs, tags, uvs, sprites, anims, people, index, actors: Map.new(),
+        poly: std.bytes.Bytes.with_capacity(65536), eye: Pose { x: 0.0, y: 0.0, z: 0.0, yaw: 0.0, pitch: 0.0 }, meta: move meta }
+    for i in 0..n[1] {
+        let at = Q3_ROOT+i*52
+        let v: [u64; 13] = [0; 13]
+        for j in 0..13u64 { v[j] = q.count(at+j*4) }
+        models.insert(v[0],ArenaModel { group: v[1], frames: std.num.max(v[2],1), verts: v[3], base: v[4], uv: v[5], first: v[6], count: v[7],
+            tags: [v[8],v[9],v[10],v[11],v[12]] })
+    }
+    q.models = move models
+    for _ in 0..n[10]+1 { q.points.push(.None) }
+    for _ in 0..q.names.len() { q.paints.push(.None) }
+    q.zero = Metal.sky_time()-10.0
+    move q
+}
+
+fn arena_close(move q: Arena) needs { mac.Sys } {
+    for p in q.points { if p is .Some(b) { mac.Sys.release(b) } }
+    if q.sheet is .Some(b) { mac.Sys.release(b) }
+    for p in q.pipes.values() { mac.Sys.release(p) }
+    mac.Sys.release(q.solid); mac.Sys.release(q.clear); mac.Sys.release(q.program)
+}
+
+fn Arena.people_count(q: Arena) -> u64 { (q.index-q.people)/4 }
+
+// Time deltas per vertex, low bytes before high bytes, normals as two bytes.
+fn arena_points(data: [u8], shapes: [ArenaModel]) -> Vec<u8> fails { wire.Bad } {
+    let total = 0u64
+    for m in shapes { total += m.frames*m.verts*8 }
+    if data.len() != total { fail wire.Bad { why: "arena frames do not match" } }
+    let out = Vec.filled(total,0u8)
+    let (src,dst) = (0u64,0u64)
+    for m in shapes {
+        let n = m.frames*m.verts
+        for c in 0..3u64 {
+            for v in 0..m.verts {
+                let last: u32 = 0
+                let from = src+c*n+v*m.frames
+                let to = dst+v*8+c*2
+                for f in 0..m.frames {
+                    last = (last+data[from+f].to_u32()+(data[from+3*n+f].to_u32()<<8))&65535
+                    out[to] = (last&255).to_u8()
+                    out[to+1] = (last>>8).to_u8()
+                    to += m.verts*8
+                }
+            }
+        }
+        for c in 0..2u64 {
+            for v in 0..m.verts {
+                let last: u8 = 0
+                let from = src+6*n+c*n+v*m.frames
+                let to = dst+v*8+6+c
+                for f in 0..m.frames {
+                    last = last.wrapping_add(data[from+f])
+                    out[to] = last
+                    to += m.verts*8
+                }
+            }
+        }
+        src += n*8; dst += n*8
+    }
+    move out
+}
+
+fn Arena.group(mut q: Arena, device: mac.Obj, k: u64) -> bool needs { mac.Sys, Metal } {
+    if k >= q.points.len() { return false }
+    if q.points[k].is_some() { return true }
+    let shapes: Vec<ArenaModel> = []
+    let next = 0u64
+    let left = q.models.len()
+    // Skins repeat the same geometry. Collect each part once, in file order.
+    while left > 0 {
+        let found = false
+        for m in q.models.values() {
+            if m.group == k && m.verts > 0 && m.base == next { shapes.push(m); next += m.frames*m.verts; found = true; break }
+        }
+        if !found { break }
+        left -= 1
+    }
+    let cache = shared(device)
+    let key = Metal.standard(mac.text("${q.dir}/p$k.points"))
+    let made = mac.Sys.get(cache,key)
+    let data: Vec<u8> = []
+    if made is .Some(b) {
+        let n = mac.Sys.length(b)
+        data = Vec.filled(n,0u8)
+        let _ = mac.Sys.copy_out(mut data,Metal.room(b),mac.size(n))
+    } else {
+        let .Some(file) = Metal.data(Metal.data_class(),mac.text("${q.dir}/p$k.lzma")) else { return false }
+        let raw = uplink.decode_asset(file) catch { _ => return false }
+        data = arena_points(raw,shapes) catch { wire.Bad { why } => { return false } }
+    }
+    // Head bounds place the status bar camera exactly as CG_DrawHead does.
+    let bounds: Vec<(u64,f32,f32)> = []
+    for m in shapes {
+        if m.frames != 1 { continue }
+        let (lo,hi) = (1.0e9f32,-1.0e9f32)
+        for i in 0..m.verts {
+            let at = (m.base+i)*8+4
+            let raw = data[at].to_i32()+(data[at+1].to_i32()<<8)
+            let z = (if raw >= 32768 { raw-65536 } else { raw }).to_f32()/64.0
+            lo = std.f32.min(lo,z); hi = std.f32.max(hi,z)
+        }
+        bounds.push((m.base,lo,hi))
+    }
+    for key in q.models.keys() {
+        let .Some(m) = q.models.lookup(key) else { continue }
+        if m.group != k { continue }
+        for b in bounds { if b.0 == m.base && m.frames == 1 { m.low = b.1; m.high = b.2; q.models.insert(key,m) } }
+    }
+    if made is .Some(b) { q.points[k] = .Some(mac.Sys.retain(b)) }
+    else if mac.Sys.buffer(device,data,data.len(),0) is .Some(b) { q.points[k] = .Some(b); Metal.store(cache,b,key,data.len()) }
+    q.points[k].is_some()
+}
+
+// Everything but the players is resident before the first frame. A character
+// is decoded when somebody wearing it enters the match, off the display thread.
+fn arena_ready(mut r: Renderer, mut q: Arena, skins: [u64], weapons: bool = true) needs { mac.Sys, Metal } fails { wire.Bad } {
+    let want: Vec<bool> = Vec.filled(q.names.len(),false)
+    let device = r.device
+    let missing = false
+    let shaders: Vec<u64> = []
+    if weapons && q.points[0].is_none() {
+        if !q.group(device,0) { fail wire.Bad { why: "cannot load arena weapons" } }
+        for i in 0..(q.anims-q.sprites)/4 { shaders.push(q.sprite(i)) }
+        for m in q.models.values() { if m.group == 0 { for s in m.first..m.first+m.count { shaders.push(q.count(q.table+s*20+16)) } } }
+    }
+    for skin in skins {
+        for part in 0..3u64 {
+            let .Some(m) = q.models.lookup(1000+4*skin+part) else { continue }
+            if !q.group(device,m.group) { fail wire.Bad { why: "cannot load character $skin" } }
+            for s in m.first..m.first+m.count { shaders.push(q.count(q.table+s*20+16)) }
+        }
+    }
+    for shader in shaders {
+        let first = q.count(q.shaders+shader*40)
+        for s in first..first+q.count(q.shaders+shader*40+4) {
+            let at = q.stages+s*Q3_STAGE
+            let run = q.count(at)
+            for i in run..run+q.count(at+4) {
+                let image = q.count(q.runs+i*4)
+                if q.paints[image].is_none() { want[image] = true; missing = true }
+            }
+            for name in ["arena_model","arena_poly"] {
+                let (src,dst) = (q.count(at+12),q.count(at+16))
+                let key = src*16+dst+(if name == "arena_poly" { 256 } else { 0 })
+                if q.pipes.lookup(key).is_none() { q.pipes.insert(key,arena_pipe(device,name,src,dst)?) }
+            }
+        }
+    }
+    if !missing { return }
+    let table = ""
+    for i in 0..want.len() { if want[i] { table = "$table${q.names[i]}\t${q.names[i]}\n" } }
+    let cache = material_textures(mut r,q.dir,table)?
+    for i in 0..want.len() { if want[i] { q.paints[i] = cache.lookup(q.names[i]) } }
+    upload(mut r)?
+    r.loaded = Map.new()
+}
+
+priv fn skin_key(root: str, skin: u64) -> mac.Obj needs { mac.Sys, Metal } { Metal.standard(mac.text("$root/skin$skin")) }
+
+/// On the maps' own thread: leaves a character's shapes and pictures in the shared cache.
+fn arena_fetch(device: mac.Obj, dir: str, skin: u64) needs { mac.Sys, Metal } {
+    let r = shell(device,dir,Vec.filled(32,0u8)) catch { _ => return }
+    let q = arena_open(device,dir) catch { _ => { close(move r); return } }
+    let done = try { arena_ready(mut r,mut q,[skin],false)?; finish_textures(mut r)?; true } catch { _ => false }
+    // Also after a failure, so that nobody waits for it.
+    let sign = mac.Sys.new(mac.Sys.c_array())
+    Metal.store(shared(device),sign,skin_key(q.dir,skin),if done { 1 } else { 2 })
+    mac.Sys.release(sign)
+    arena_close(move q)
+    close(move r)
+}
+
+/// Characters seen for the first time. Sarge stands in for the few milliseconds one takes.
+fn arena_meet(mut r: Renderer, mut q: Arena, players: [wire.GamePlayer]) needs { mac.Sys, Metal } {
+    for p in players {
+        let s = p.skin.to_u64()
+        if s == 0 || s > q.people_count() || q.worn.contains(s) { continue }
+        if mac.Sys.get(shared(r.device),skin_key(q.dir,s)).is_some() {
+            q.worn.push(s)
+            let _ = (try arena_ready(mut r,mut q,[s])).ok()
+            return
+        }
+        if q.asked.contains(s) { continue }
+        q.asked.push(s)
+        fetch_skin(r.device,"${q.dir}/../0",s)
+    }
+}
+
+// Clip rows for one of three depth ranges: the world, the gun in front of it,
+// and status bar models in front of everything.
+fn Arena.view(q: Arena, layer: u8, aspect: f32) -> [f32; 16] needs { Metal } {
+    let e = q.eye
+    let a = turned(e.x,e.y,e.z,-e.pitch,e.yaw,e.roll)
+    let up = e.projection*4.0/3.0
+    let side = up*aspect
+    if e.turned { for i in 0..9u64 { a[3+i] = e.axes[i] } }
+    let rows: [f32; 16] = [0.0; 16]
+    for i in 0..3u64 { rows[i] = -a[6+i]*side; rows[4+i] = a[9+i]*up; rows[12+i] = a[3+i] }
+    for r in [0u64,4,12] { rows[r+3] = -(rows[r]*e.x+rows[r+1]*e.y+rows[r+2]*e.z) }
+    if layer != 1 { rows[11] = 0.5 } else { for i in 0..4u64 { rows[8+i] = rows[12+i]*0.625 }; rows[11] += 0.375 }
+    rows
+}
+
+fn row4(mut b: std.bytes.Bytes, v: [f32; 16], r: u64, at: [f32; 12]) {
+    for k in 0..3u64 { b.push_u32_le((v[r*4]*at[3+k*3]+v[r*4+1]*at[4+k*3]+v[r*4+2]*at[5+k*3]).to_bits()) }
+    b.push_u32_le((v[r*4]*at[0]+v[r*4+1]*at[1]+v[r*4+2]*at[2]+v[r*4+3]).to_bits())
+}
+
+// The entity's own frame turns the eye and the light into model space.
+fn Arena.uniforms(q: Arena, mut b: std.bytes.Bytes, t: ArenaEnt, clip: [f32; 16], eye: [f32; 3], near: f32) {
+    b.clear()
+    for r in 0..4u64 { row4(mut b,clip,r,t.at) }
+    for c in 0..3u64 { vector(mut b,t.at[3+c],t.at[6+c],t.at[9+c],t.at[c]) }
+    let (x,y,z) = (eye[0]-t.at[0],eye[1]-t.at[1],eye[2]-t.at[2])
+    let (e,l) = ([0.0f32; 3],[0.0f32; 3])
+    for k in 0..3u64 {
+        let (a,c,d) = (t.at[3+k*3],t.at[4+k*3],t.at[5+k*3])
+        let len = std.f32.max(a*a+c*c+d*d,0.000001)
+        e[k] = (x*a+y*c+z*d)/len
+        l[k] = (t.light[6]*a+t.light[7]*c+t.light[8]*d)/std.f32.sqrt(len)
+    }
+    vector(mut b,e[0],e[1],e[2],0.0)
+    vector(mut b,t.tint[0],t.tint[1],t.tint[2],t.tint[3])
+    vector(mut b,t.light[0],t.light[1],t.light[2],(q.time-t.start).to_f32())
+    vector(mut b,t.light[3],t.light[4],t.light[5],t.back)
+    vector(mut b,l[0],l[1],l[2],near)
+    let m = t.model
+    b.push_u32_le((m.base+std.num.min(t.frame,m.frames-1)*m.verts).to_u32())
+    b.push_u32_le((m.base+std.num.min(t.old,m.frames-1)*m.verts).to_u32())
+    b.push_u32_le(m.uv.to_u32()); b.push_u32_le(0)
+}
+
+fn Arena.stage(q: Arena, e: mac.Obj, s: u64, poly: bool, time: f64) -> bool needs { mac.Sys } {
+    let at = q.stages+s*Q3_STAGE
+    let frames = q.count(at+4)
+    let run = q.count(at)
+    let fps = q.number(at+8).to_f64()
+    let image = q.count(q.runs+(run+(std.f64.max(0.0,time)*fps).to_u64()%frames)*4)
+    let .Some(paint) = q.paints[image] else { return false }
+    let .Some(pipe) = q.pipes.lookup(q.count(at+12)*16+q.count(at+16)+(if poly { 256 } else { 0 })) else { return false }
+    mac.Sys.use_pipeline(e,pipe)
+    mac.Sys.use_texture(e,.Some(paint),0)
+    mac.Sys.vertex_buffer(e,q.program,at,4)
+    mac.Sys.fragment_buffer(e,q.program,at,4)
+    true
+}
+
+/// Sort keys below nine are opaque or decals and precede translucent world surfaces.
+fn Arena.flush(mut q: Arena, mut scratch: std.bytes.Bytes, e: mac.Obj, device: mac.Obj, aspect: f32, from: u8, late: bool) needs { mac.Sys, Metal } {
+    let eye = [q.eye.x,q.eye.y,q.eye.z]
+    // One copy of the sprites serves every pass of the frame.
+    if q.sheet.is_none() && q.poly.len() > 0 { q.sheet = mac.Sys.buffer(device,q.poly,q.poly.len(),0) }
+    scratch.clear()
+    vector(mut scratch,q.eye.x,q.eye.y,q.eye.z,q.haze)
+    mac.fragment_bytes(e,scratch,16,1)
+    for key in Q3_SORTS {
+        if (key >= 8) != late { continue }
+        let bound = q.ents.len()
+        for j in q.jobs {
+            if q.count(q.shaders+j.shader*40+12) != key { continue }
+            let t = q.ents[j.ent]
+            if t.layer != from { continue }
+            if bound != j.ent {
+                let .Some(points) = q.points[t.model.group] else { continue }
+                q.uniforms(mut scratch,t,q.view(t.layer,aspect),eye,if t.layer != 1 { 1.0 } else { 0.5 })
+                mac.Sys.vertex_buffer(e,points,0,0)
+                mac.Sys.vertex_buffer(e,q.program,q.uvs,2)
+                mac.Sys.vertex_buffer(e,q.program,q.index,3)
+                bound = j.ent
+            }
+            q.surface(mut scratch,e,j,t)
+        }
+        // Sort nearest: beams and blood cover even the gun. The pass for one's own
+        // body in a mirror adds none: the world's pass there has drawn them.
+        if from == (if key == 16 { 1u8 } else { 0u8 }) && q.sheet is .Some(buf) {
+            for b in q.batches {
+                let shade = q.shaders+b.shader*40
+                if q.count(shade+12) != key { continue }
+                camera(mut scratch,e,q.eye,aspect)
+                scratch.clear()
+                vector(mut scratch,q.eye.x,q.eye.y,q.eye.z,q.haze)
+                mac.fragment_bytes(e,scratch,16,1)
+                mac.Sys.vertex_buffer(e,buf,0,0)
+                mac.Sys.vertex_buffer(e,q.program,shade,5)
+                Metal.use_depth(e,q.clear)
+                Metal.cull(e,0)
+                let first = q.count(shade)
+                for s in first..first+q.count(shade+4) {
+                    if q.stage(e,s,true,q.time-b.start) { mac.Sys.draw(e,3,b.first,b.count,1,0) }
+                }
+            }
+        }
+    }
+    Metal.cull(e,0)
+}
+
+fn Arena.surface(q: Arena, mut scratch: std.bytes.Bytes, e: mac.Obj, j: ArenaJob, t: ArenaEnt) needs { mac.Sys, Metal } {
+    let shade = q.shaders+j.shader*40
+    let surf = q.table+j.surf*20
+    let flags = q.count(shade+8)
+    let n = scratch.len()
+    if n < 16 { return }
+    scratch.truncate(208)
+    scratch.push_u32_le(q.number(surf).to_u32())
+    scratch.push_u32_le(q.number(surf+8).to_u32())
+    scratch.push_u32_le(0); scratch.push_u32_le(0)
+    mac.vertex_bytes(e,scratch,scratch.len(),1)
+    mac.Sys.vertex_buffer(e,q.program,shade,5)
+    Metal.cull(e,if flags&3 == 1 { 0 } else if flags&3 == 2 { 1 } else { 2 })
+    let first = q.count(shade)
+    for s in first..first+q.count(shade+4) {
+        let at = q.stages+s*Q3_STAGE
+        let opaque = (q.count(at+12) == 1 && q.count(at+16) == 0) || q.count(at+20)&16 != 0
+        Metal.use_depth(e,if opaque { q.solid } else { q.clear })
+        if q.stage(e,s,false,q.time-t.start) { mac.Sys.draw(e,3,0,q.count(surf+12),1,0) }
+    }
+}
+
+// Lighting waits until every flash and missile of the frame is known.
+fn lamp(x: f32, y: f32, z: f32) -> [f32; 9] { [x,y,z,-1.0,0.0,0.0,0.0,0.0,0.0] }
+fn Arena.illuminate(mut q: Arena) needs { Metal } {
+    let at = lamp(1.0e9,0.0,0.0)
+    let last = at
+    for i in 0..q.ents.len() {
+        let l = q.ents[i].light
+        if l[3] >= 0.0 { continue }
+        if i == 0 || l[0] != at[0] || l[1] != at[1] || l[2] != at[2] { at = l; last = q.lit(l[0],l[1],l[2]) }
+        q.ents[i].light = last
+    }
+}
+
+/// Empties the lists for a new picture.
+fn Arena.wipe(mut q: Arena) needs { mac.Sys } {
+    if q.sheet is .Some(b) { mac.Sys.release(b); q.sheet = .None }
+    q.ents.clear(); q.jobs.clear(); q.batches.clear(); q.poly.clear(); q.lights.clear()
+}
+// R_CullLocalBox: nothing is drawn that cannot be seen. The eye's axes and how
+// far sideways and up it sees for each unit ahead, set once a frame.
+fn arena_sides(eye: Pose, wide: f32) -> [f32; 11] needs { Metal } {
+    let a = if eye.turned { eye.axes } else { let t = turned(0.0,0.0,0.0,-eye.pitch,eye.yaw,eye.roll); [t[3],t[4],t[5],t[6],t[7],t[8],t[9],t[10],t[11]] }
+    // A little more than the lens shows, for one that breathes under water.
+    let tall = eye.projection*4.0/3.0*0.9
+    [a[0],a[1],a[2],a[3],a[4],a[5],a[6],a[7],a[8],tall*wide,tall]
+}
+/// Is it outside this eye's view, and the view through the portal if one is in sight?
+fn Arena.unseen(q: Arena, at: [f32; 12], reach: f32) -> bool {
+    if !arena_outside(q.eye,q.sides,at,reach) { return false }
+    !q.mirrors || arena_outside(q.there,q.beyond,at,reach)
+}
+fn arena_outside(eye: Pose, s: [f32; 11], at: [f32; 12], reach: f32) -> bool {
+    let d = [at[0]-eye.x,at[1]-eye.y,at[2]-eye.z]
+    let r = reach*std.f32.max(1.0,std.f32.sqrt(at[3]*at[3]+at[4]*at[4]+at[5]*at[5]))
+    let z = d[0]*s[0]+d[1]*s[1]+d[2]*s[2]
+    if z < -r { return true }
+    let x = std.f32.abs(d[0]*s[3]+d[1]*s[4]+d[2]*s[5])
+    let y = std.f32.abs(d[0]*s[6]+d[1]*s[7]+d[2]*s[8])
+    x*s[9]-z > r*std.f32.sqrt(1.0+s[9]*s[9]) || y*s[10]-z > r*std.f32.sqrt(1.0+s[10]*s[10])
+}
+
+fn Arena.push(mut q: Arena, t: ArenaEnt) {
+    if t.model.count == 0 { return }
+    // No character is wider than 89 units about its origin and no other model than 181.
+    if q.unseen(t.at,if t.model.group == 0 { 184.0 } else { 92.0 }) { return }
+    let id = q.ents.len()
+    q.ents.push(t)
+    for s in t.model.first..t.model.first+t.model.count {
+        q.jobs.push(ArenaJob { ent: id, surf: s, shader: if t.shader != 0 { t.shader-1 } else { q.count(q.table+s*20+16) } })
+    }
+}
+
+fn Arena.point(mut q: Arena, x: f32, y: f32, z: f32, u: f32, v: f32, tint: u32, time: f32) {
+    for n in [x,y,z,u,v] { q.poly.push_u32_le(n.to_bits()) }
+    q.poly.push_u32_le(tint); q.poly.push_u32_le(time.to_bits())
+}
+
+// Sprites that share a still image join one draw.
+fn Arena.batch(mut q: Arena, shader: u64, start: f64, count: u64) {
+    let first = q.poly.len()/28-count
+    let moving = false
+    let at = q.count(q.shaders+shader*40)
+    for s in at..at+q.count(q.shaders+shader*40+4) { if q.count(q.stages+s*Q3_STAGE+4) > 1 { moving = true } }
+    let n = q.batches.len()
+    if n > 0 {
+        let last = q.batches[n-1]
+        if last.shader == shader && last.first+last.count == first && (!moving || last.start == start) {
+            q.batches[n-1].count += count
+            return
+        }
+    }
+    q.batches.push(ArenaBatch { shader, first, count, start })
+}
+
+fn arena_tint(r: f32, g: f32, b: f32, a: f32) -> u32 {
+    arena_byte(r) | arena_byte(g)<<8 | arena_byte(b)<<16 | arena_byte(a)<<24
+}
+fn arena_byte(v: f32) -> u32 { (std.f32.clamp(v,0.0,1.0)*255.0).to_u32() }
+
+fn Arena.billboard(mut q: Arena, shader: u64, x: f32, y: f32, z: f32, radius: f32, spin: f32, tint: u32, start: f64) needs { Metal } {
+    let e = q.eye
+    let a = turned(0.0,0.0,0.0,-e.pitch,e.yaw,e.roll)
+    let (c,s) = (Metal.cos(spin*DEG)*radius,Metal.sin(spin*DEG)*radius)
+    let (l,u) = ([0.0f32; 3],[0.0f32; 3])
+    for i in 0..3u64 { l[i] = c*a[6+i]-s*a[9+i]; u[i] = c*a[9+i]+s*a[6+i] }
+    let time = (q.time-start).to_f32()
+    for k in [0u64,1,3,3,1,2] {
+        let (p,o) = (if k == 0 || k == 3 { 1.0f32 } else { -1.0 },if k < 2 { 1.0f32 } else { -1.0 })
+        q.point(x+p*l[0]+o*u[0],y+p*l[1]+o*u[1],z+p*l[2]+o*u[2],0.5-0.5*p,0.5-0.5*o,tint,time)
+    }
+    q.batch(shader,start,6)
+}
+
+// A camera-facing strip, for the lightning bolt and the rail core.
+fn Arena.beam(mut q: Arena, shader: u64, a: [f32; 3], b: [f32; 3], width: f32, spans: f32, tint: u32, start: f64, spin: f32) needs { Metal } {
+    let d = [b[0]-a[0],b[1]-a[1],b[2]-a[2]]
+    let len = std.f32.sqrt(d[0]*d[0]+d[1]*d[1]+d[2]*d[2])
+    if len < 0.01 { return }
+    let e = [q.eye.x-a[0],q.eye.y-a[1],q.eye.z-a[2]]
+    let n = [d[1]*e[2]-d[2]*e[1],d[2]*e[0]-d[0]*e[2],d[0]*e[1]-d[1]*e[0]]
+    let size = std.f32.sqrt(n[0]*n[0]+n[1]*n[1]+n[2]*n[2])
+    if size < 0.0001 { return }
+    if spin != 0.0 {
+        let w = [d[1]*n[2]-d[2]*n[1],d[2]*n[0]-d[0]*n[2],d[0]*n[1]-d[1]*n[0]]
+        for i in 0..3u64 { n[i] = n[i]*Metal.cos(spin*DEG)+w[i]/len*Metal.sin(spin*DEG) }
+    }
+    let k = width/size
+    let time = (q.time-start).to_f32()
+    let u = len/spans
+    for i in [0u64,1,2,2,1,3] {
+        let (p,s) = (if i > 1 { b } else { a },if i%2 == 0 { k } else { -k })
+        q.point(p[0]+n[0]*s,p[1]+n[1]*s,p[2]+n[2]*s,if i > 1 { u } else { 0.0 },(i%2).to_f32(),tint,time)
+    }
+    q.batch(shader,start,6)
+}
+
+// R_SetupEntityLighting: trilinear light grid, a fixed ambient floor, then
+// each dynamic light bends and brightens the directed part.
+fn Arena.lit(q: Arena, x: f32, y: f32, z: f32) -> [f32; 9] needs { Metal } {
+    let out: [f32; 9] = [0.714,0.714,0.714,0.588,0.588,0.588,0.4286,0.2857,0.8571]
+    if q.grid.len() < 48 { return q.lights_on(out,x,y,z) }
+    let n: [u64; 3] = [0; 3]
+    let cell: [u64; 3] = [0; 3]
+    let part: [f32; 3] = [0.0; 3]
+    let p = [x,y,z]
+    for i in 0..3u64 {
+        n[i] = std.bytes.load_u32_le(q.grid,4+4*i).to_u64()
+        if n[i] == 0 { return q.lights_on(out,x,y,z) }
+        let v = std.f32.clamp((p[i]-brush_float(q.grid,16+4*i))/brush_float(q.grid,32+4*i),0.0,(n[i]-1).to_f32())
+        cell[i] = v.to_u64()
+        part[i] = v-cell[i].to_f32()
+    }
+    let base = 48+48*std.bytes.load_u32_le(q.grid,28).to_u64()
+    let sum: [f32; 9] = [0.0; 9]
+    let total = 0.0f32
+    for i in 0..8u64 {
+        let weight = 1.0f32
+        let g: [u64; 3] = [0; 3]
+        for a in 0..3u64 {
+            let high = (i>>a)&1
+            g[a] = std.num.min(cell[a]+high,n[a]-1)
+            weight *= if high == 1 { part[a] } else { 1.0-part[a] }
+        }
+        let at = base+8*(g[0]+n[0]*(g[1]+n[1]*g[2]))
+        if q.grid[at].to_u32()+q.grid[at+1].to_u32()+q.grid[at+2].to_u32() == 0 { continue }
+        total += weight
+        for s in 0..2u64 {
+            // Four-fold shift, scaled back when a channel would clip.
+            let top = 510.0f32
+            for c in 0..3u64 { top = std.f32.max(top,q.grid[at+3*s+c].to_f32()*4.0) }
+            for c in 0..3u64 { sum[3*s+c] += weight*q.grid[at+3*s+c].to_f32()*8.0/top }
+        }
+        let (lng,lat) = (q.grid[at+6].to_f32()*0.0245436926,q.grid[at+7].to_f32()*0.0245436926)
+        sum[6] += weight*Metal.cos(lat)*Metal.sin(lng)
+        sum[7] += weight*Metal.sin(lat)*Metal.sin(lng)
+        sum[8] += weight*Metal.cos(lng)
+    }
+    if total <= 0.0 { return q.lights_on(out,x,y,z) }
+    for c in 0..3u64 {
+        out[c] = sum[c]/total*0.6+0.12549
+        out[3+c] = sum[3+c]/total
+    }
+    for c in 0..3u64 { out[6+c] = sum[6+c] }
+    q.lights_on(out,x,y,z)
+}
+
+fn Arena.lights_on(q: Arena, base: [f32; 9], x: f32, y: f32, z: f32) -> [f32; 9] {
+    let out = base
+    let level = std.f32.max(out[3],std.f32.max(out[4],out[5]))
+    let d = [out[6]*level,out[7]*level,out[8]*level]
+    for l in q.lights {
+        let (dx,dy,dz) = (l[0]-x,l[1]-y,l[2]-z)
+        let r = std.f32.max(16.0,std.f32.sqrt(dx*dx+dy*dy+dz*dz))
+        let k = 32.0*l[3]*l[3]/(r*r)/255.0
+        if k < 0.004 { continue }
+        for c in 0..3u64 { out[3+c] += k*l[4+c] }
+        d[0] += k*dx/r; d[1] += k*dy/r; d[2] += k*dz/r
+    }
+    let len = std.f32.max(0.0001,std.f32.sqrt(d[0]*d[0]+d[1]*d[1]+d[2]*d[2]))
+    for c in 0..3u64 { out[c] = std.f32.min(1.0,out[c]); out[6+c] = d[c]/len }
+    out
+}

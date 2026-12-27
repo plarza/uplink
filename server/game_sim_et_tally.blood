@@ -1,0 +1,70 @@
+/// The statistics of each player by weapon, as the original counts them: shots,
+/// hits, kills, deaths and head shots. Kept with the score.
+namespace uplinkd
+
+struct EtTally { rows: [[u16;5];22] = [[0;5];22], dealt: u32 = 0, taken: u32 = 0 }
+
+// cQualifyingShots: how many it takes to be ranked with each.
+priv const ET_ENOUGH: [u16;22] = [10,15,15,30,30,30,30,3,100,5,5,5,3,3,5,3,3,5,10,100,30,30]
+
+priv fn EtTally.add(mut t: EtTally, k: u64, column: u64) { if k < 22 && t.rows[k][column] < 4095 { t.rows[k][column] += 1 } }
+
+fn Sim.et_spent(mut s: Sim, i: u64, w: u8) { s.scores[s.people[i].score].tally.add(wire.et_line(w),0) }
+
+fn Sim.et_headed(mut s: Sim, i: u64, w: u8) { s.scores[s.people[i].score].tally.add(wire.et_line(w),4) }
+
+/// G_addStats: only what one player does to another.
+fn Sim.et_count(mut s: Sim, i: u64, owner: u64, w: u8, harm: u16, lethal: bool) {
+    let me = s.people[i].score
+    if owner >= s.scores.len() || me == owner || w == 0 { return }
+    let k = wire.et_line(w)
+    s.scores[owner].tally.dealt += harm.to_u32()
+    s.scores[me].tally.taken += harm.to_u32()
+    s.scores[owner].tally.add(k,1)
+    if lethal { s.scores[owner].tally.add(k,2); s.scores[me].tally.add(k,3) }
+}
+
+priv fn et_row(id: u16, kind: u8, k: u64, r: [u16;5]) -> wire.GameShot {
+    wire.GameShot { id, weapon: kind, x: (k+32*r[2].to_u64()).to_f32(), y: (r[1].to_u64()+4096*r[0].to_u64()).to_f32(), z: (r[3].to_u64()+4096*r[4].to_u64()).to_f32() }
+}
+
+/// G_createStats, or G_weaponStatsLeaders_cmd: whoever hits most often with each.
+fn Sim.et_sheet(s: Sim, f: Fighter, mut out: Vec<wire.GameShot>) {
+    if out.len() > 768 { return }
+    if f.et.sheet == wire.ET_ASK_TALLY {
+        let t = s.scores[f.score].tally
+        for k in 0..22u64 { let r = t.rows[k]; if r[0]|r[1]|r[3] != 0 { out.push(et_row(f.p.id,wire.ET_TALLY,k,r)) } }
+        for k in 0..7u64 { let xp = s.scores[f.score].merit.xp[k]; if xp > 0.0 { out.push(wire.GameShot { id: f.p.id, weapon: wire.ET_TALLY, x: (24+k).to_f32(), y: xp }) } }
+        out.push(wire.GameShot { id: f.p.id, weapon: wire.ET_TALLY, x: 31.0, y: t.dealt.to_f32(), z: t.taken.to_f32() })
+        return
+    }
+    for k in 0..22u64 {
+        let (best,who) = (0.0f32,s.people.len())
+        for i in 0..s.people.len() {
+            let r = s.scores[s.people[i].score].tally.rows[k]
+            if r[0] < ET_ENOUGH[k] { continue }
+            let share = r[1].to_f32()/r[0].to_f32()
+            if who == s.people.len() || share > best { best = share; who = i }
+        }
+        if who < s.people.len() { out.push(et_row(s.people[who].p.id,wire.ET_BEST,k,s.scores[s.people[who].score].tally.rows[k])) }
+    }
+}
+
+test "ET counts shots, hits, kills and damage by weapon, and ranks the best" {
+    let s = Sim { game: 2, now: 8192, terrain: wire.Terrain.new([])? }
+    s.spawns.push(wire.Body { x: 0.0, y: 0.0, z: 0.0 }); s.angles.push(0.0)
+    s.join(1); s.join(2); s.spawn(0); s.spawn(1)
+    s.people[0].et.shield = 0; s.people[1].et.shield = 0
+    let (a,b) = (s.people[0].score,s.people[1].score)
+    for _ in 0..40u64 { s.et_spent(0,4) }
+    s.apply_damage(1,a,20,4,false); s.apply_damage(1,a,200,4,false); s.apply_damage(0,a,5,9,false)
+    assert s.scores[a].tally.rows[4] == [40,2,1,0,0] && s.scores[b].tally.rows[4] == [0,0,0,1,0] && s.scores[a].tally.rows[9][1] == 0
+    assert s.scores[a].tally.dealt == 220 && s.scores[b].tally.taken == 220
+    let out: Vec<wire.GameShot> = []
+    s.people[1].et.sheet = wire.ET_ASK_BEST
+    s.et_sheet(s.people[1],mut out)
+    assert out.len() == 1 && out[0].id == s.people[0].p.id && out[0].x == 36.0 && out[0].y == 163842.0
+    out.clear(); s.people[0].et.sheet = wire.ET_ASK_TALLY
+    s.et_sheet(s.people[0],mut out)
+    assert out.len() == 3 && out[1].x == 28.0 && out[2].y == 220.0
+}

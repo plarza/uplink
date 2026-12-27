@@ -1,0 +1,25 @@
+namespace gamerender
+
+// The compass and limbo screen use the same opaque 512-square command map.
+fn command_map(dir: str, map: u64) -> Option<Vec<u8>> needs { mac.Sys, Metal } {
+    if map < 512 || map >= 518 { return .None }
+    let names = ["battery","fueldump","goldrush","oasis","radar","railgun"]
+    let path = "$dir/../menu/2/${names[map-512]}_cc.png"
+    if uplink.packed_menu(path) is .Some(img) { return if img.w == 512 && img.h == 512 { .Some(img.pixels.clone()) } else { .None } }
+    let .Some(data) = Metal.data(Metal.data_class(),mac.text(path)) else {
+        return uplink.atlas_bytes("$dir/../et/$map.rgba",1048576)
+    }
+    let .Some(src) = Metal.source(data,0) else { return .None }
+    defer Metal.release(src)
+    let .Some(img) = Metal.image(src,0,0) else { return .None }
+    defer Metal.release(img)
+    if Metal.wide(img).to_u64() != 512 || Metal.tall(img).to_u64() != 512 { return .None }
+    let space = mac.Sys.space_named(mac.text("kCGColorSpaceSRGB"))
+    defer Metal.release(space)
+    let .Some(ctx) = mac.Sys.bitmap(.None,mac.size(512),mac.size(512),mac.size(8),mac.size(2048),.Some(space),1) else { return .None }
+    defer Metal.release(ctx)
+    Metal.paint(ctx, mac.Rect { x: 0.0, y: 0.0, w: 512.0, h: 512.0 }, img)
+    let bytes = Vec.filled(1048576,0u8)
+    let _ = mac.Sys.copy_out(mut bytes,mac.Sys.pixels(ctx),mac.size(1048576))
+    .Some(move bytes)
+}

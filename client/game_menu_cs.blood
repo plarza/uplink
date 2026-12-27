@@ -1,0 +1,415 @@
+namespace uplink
+
+struct CsChoice { page: u8, action: u8, y: f32, text: str, pic: str }
+struct CsArt {
+    pics: Vec<(str,mac.Obj)> = []
+    fonts: Vec<MenuFont> = []
+    choices: Vec<CsChoice> = []
+    hover: u64 = 0, first_map: u64 = 0
+    requested: u8 = 0, requested_at: u32 = 0
+    // The Options window: whether it is up, what is picked in it, which list hangs open and from which line.
+    options: bool = false, logo: u8 = 0, ink: u8 = 0, cross: u8 = 0, list: u8 = 0, first: u64 = 0
+}
+
+fn cs_load_menu(mut a: App) {
+    if a.cs_art.fonts.len() == 4 { return }
+    let data = menu_text(a,1,"menu.txt")
+    let rows: Vec<str> = data.split("\n")
+    if rows.len() < 4 { return }
+    let art = CsArt {}
+    let names: Vec<str> = ["back","logo","word","armed"]
+    for i in 0..rows.len() {
+        let fields: Vec<str> = rows[i].split("\t")
+        if i < 4 {
+            if fields.len() != 128 { return }
+            let .Some(sheet) = menu_texture(a,1,"font$i.png") else { return }
+            let font = MenuFont { sheet, glyphs: [], nearest: false }
+            for j in 0..128u64 {
+                let x = (j%16).to_f32()/16.0
+                let y = (j/16).to_f32()/8.0
+                let advance = (std.num.parse_u64(fields[j]) ?? 0).to_f32()/64.0
+                font.glyphs.push(MenuGlyph { uv: (x,y,x+0.0625,y+0.125), left: -2.0, top: -16.0, w: 32.0, h: 32.0, advance })
+            }
+            art.fonts.push(move font)
+        } else if fields.len() == 5 {
+            let page = (std.num.parse_u64(fields[0]) ?? 0).to_u8()
+            let action = (std.num.parse_u64(fields[1]) ?? 0).to_u8()
+            let y = (std.num.parse_u64(fields[2]) ?? 0).to_f32()
+            if fields[4] != "-" { names.push(fields[4].clone()) }
+            art.choices.push(CsChoice { page,action,y,text: fields[3].clone(),pic: fields[4].clone() })
+        }
+    }
+    for name in names {
+        if menu_texture(a,1,"$name.png") is .Some(t) { art.pics.push((name.clone(),t)) }
+    }
+    let clips: Vec<(str,voice.Wave)> = []
+    let samples = menu_text(a,1,"audio.txt")
+    for name in samples.lines() {
+        let wav = menu_data(a,1,"$name.wav")
+        if wav.len() < 44 || std.bytes.load_u16_le(wav,22) != 1 { continue }
+        let rate = std.bytes.load_u32_le(wav,24).to_u64()
+        let stride = std.bytes.load_u16_le(wav,32).to_u64()
+        if (stride != 1 && stride != 2) || rate < 8000 || rate > 48000 { continue }
+        let pos = 12u64
+        while pos+8 <= wav.len() && std.bytes.load_u32_le(wav,pos) != 0x61746164 {
+            let len = std.bytes.load_u32_le(wav,pos+4).to_u64()
+            pos += 8+len+len%2
+        }
+        if pos+8 >= wav.len() { continue }
+        let count = std.bytes.load_u32_le(wav,pos+4).to_u64()/stride
+        if count < 2 || count > (wav.len()-pos-8)/stride { continue }
+        let pcm: Vec<f32> = []
+        for i in 0..count*48000/rate {
+            let frame = i*rate/48000
+            let offset = pos+8+frame*stride
+            let next = if frame+1 < count { offset+stride } else { offset }
+            let t = (i*rate%48000).to_f32()/48000.0
+            let x = if stride == 1 { (wav[offset].to_f32()-128.0)*256.0 } else { std.bytes.load_u16_le(wav,offset).to_i16().to_f32() }
+            let y = if stride == 1 { (wav[next].to_f32()-128.0)*256.0 } else { std.bytes.load_u16_le(wav,next).to_i16().to_f32() }
+            let sample = (x+(y-x)*t)/32768.0
+            pcm.push(sample); pcm.push(sample)
+        }
+        clips.push(("fx1_$name",voice.wave(pcm)))
+    }
+    a.sounds.push(.GameBank { clips: move clips })
+    a.cs_art = move art
+    cs_room_open(mut a)
+}
+
+fn CsArt.image(a: CsArt, mut k: kit.Kit, name: str, r: gfx.Box) {
+    for pic in a.pics {
+        if pic.0 == name { k.c.sprite(r,pic.1,(0.0,0.0,1.0,1.0),kit.WHITE,false,false); return }
+    }
+}
+
+/// Face 4 is the scoreboard's: the main menu's Trebuchet at list size.
+priv const BOARD: u64 = 4
+
+fn CsArt.label(a: CsArt, mut k: kit.Kit, v: MenuSpace, face: u64, s: str, x: f32, y: f32, w: f32, color: u32) {
+    let f = if face == BOARD { 2 } else { face }
+    let size = if face == BOARD { 0.62*cs_type(v) } else if f == 0 { cs_type(v) } else if f == 1 { 0.9*cs_type(v) } else { 1.0 }
+    let scale = std.f32.min(size,w/std.f32.max(1.0,a.fonts[f].width(s)))
+    let space = MenuSpace { x: v.x+x*v.sx,y: v.y+y*v.sy,sx: v.sx*scale,sy: v.sy*size }
+    let _ = a.fonts[f].draw(mut k.c,space,s,0.0,0.0,gfx.ink(color))
+}
+
+/// ClientScheme.res picks a height in pixels for each range of screen rows, so
+/// its type gets relatively smaller as the window grows.
+fn cs_type(v: MenuSpace) -> f32 {
+    let rows = v.sy*480.0
+    let tall: f32 = if rows < 600.0 { 12.0 } else if rows < 768.0 { 13.0 } else if rows < 1024.0 { 14.0 } else if rows < 1200.0 { 20.0 } else { 24.0*rows/1200.0 }
+    std.f32.clamp(tall/(13.365*v.sy),0.5,1.0)
+}
+
+fn CsArt.right(a: CsArt, mut k: kit.Kit, v: MenuSpace, s: str, edge: f32, y: f32, color: u32) {
+    a.label(mut k,v,BOARD,s,edge-a.fonts[2].width(s)*0.62*cs_type(v),y,120.0,color)
+}
+
+/// The scheme's face where it has the letters, CoreText for the rest.
+fn cs_text(mut k: kit.Kit, a: CsArt, v: MenuSpace, s: str, x: f32, y: f32, w: f32, color: u32) needs { mac.Sys } {
+    let plain = true
+    for i in 0..s.len() { if s.byte(i) >= 128 { plain = false; break } }
+    if plain { a.label(mut k,v,BOARD,s,x,y,w,color); return }
+    let font = gfx.Type { size: v.sy*14.0*cs_type(v) }
+    let fitted = k.l.fit(s,font,w*v.sx)
+    let _ = k.mid(fitted,v.x+x*v.sx,v.y+y*v.sy,font,gfx.ink(color))
+}
+
+// Where the running client puts a row of BuyMenu.res, in 640 by 480 units.
+priv fn cs_row(index: u64, count: u64) -> f32 {
+    149.4+index.to_f32()*(if count > 8 { 25.0 } else { 31.25 })
+}
+
+fn cs_bevel(mut k: kit.Kit, r: gfx.Box, inset: bool, color: u32) {
+    let hi = gfx.ink(if inset { 0x282e22 } else { 0x889180 })
+    let lo = gfx.ink(if inset { 0x889180 } else { 0x282e22 })
+    k.c.fill(r,lo)
+    k.c.fill(gfx.box(r.x,r.y,r.w-1.0,r.h-1.0),hi)
+    k.c.fill(r.shrink(1.0),gfx.ink(color))
+}
+
+fn cs_browser(mut k: kit.Kit, mut a: App, v: MenuSpace) needs { mac.Sys } {
+    let at = a.at
+    let maps: Vec<u16> = []
+    for m in GAME_MAPS { if m.0/256 == 1 { maps.push(m.0) } }
+    let focus = navigate(mut k,mut a.conns[at],maps.len(),1,16)
+    cs_bevel(mut k,v.rect(48.0,32.0,544.0,416.0),false,0x4c5844)
+    a.cs_art.label(mut k,v,3,"Servers",60.0,48.0,320.0,0xffffff)
+    for (x,w,s) in [(60.0f32,380.0f32,"Map"),(440.0,140.0,"Players")] {
+        cs_bevel(mut k,v.rect(x,68.0,w,22.0),false,0x4c5844)
+        a.cs_art.label(mut k,v,3,s,x+8.0,79.0,w-16.0,0xd8ded3)
+    }
+    cs_bevel(mut k,v.rect(60.0,90.0,520.0,322.0),true,0x3e4637)
+    if focus < a.cs_art.first_map { a.cs_art.first_map = focus }
+    if focus >= a.cs_art.first_map+16 { a.cs_art.first_map = focus-15 }
+    let start = a.cs_art.first_map
+    let target = wire.NO_MAP
+    let join = v.rect(424.0,418.0,76.0,22.0)
+    let occupancy = 0u64
+    for p in a.conns[at].playing { if p.1 == maps[focus] { occupancy += 1 } }
+    let full = occupancy >= 64 && maps[focus] != a.conns[at].arena
+    cs_bevel(mut k,join,!full && k.over(join),0x4c5844)
+    a.cs_art.label(mut k,v,3,if full { "Full" } else { "Connect" },432.0,429.0,62.0,if full { 0xa0aa95 } else { 0xffffff })
+    let connect = k.pressed(join) || k.take_key(kit.RETURN)
+    if maps.len() > 16 {
+        let track = v.rect(564.0,92.0,14.0,318.0)
+        cs_bevel(mut k,track,true,0x5a6a50)
+        let unit = 318.0/maps.len().to_f32()
+        cs_bevel(mut k,v.rect(565.0,92.0+start.to_f32()*unit,12.0,16.0*unit),false,0x4c5844)
+        if k.over(track) && k.m.input.held {
+            let middle = (k.m.input.y-track.y)/track.h*maps.len().to_f32()
+            let first = std.num.min(maps.len()-16,std.f32.max(0.0,middle-7.5).to_u64())
+            a.cs_art.first_map = first
+            a.conns[at].menu_cursor = first+(focus-start)
+            if first != start { k.wake(k.now+1) }
+        }
+    }
+    for i in start..std.num.min(start+16,maps.len()) {
+        let id = maps[i]
+        let n = 0u64
+        for p in a.conns[at].playing { if p.1 == id { n += 1 } }
+        let y = 91.0+(i-start).to_f32()*20.0
+        let r = v.rect(62.0,y,500.0,20.0)
+        if k.pressed(r) { a.conns[at].menu_cursor = i }
+        if a.conns[at].menu_cursor == i { k.c.fill(r,gfx.ink(0x958831)); consider(a,id) }
+        a.cs_art.label(mut k,v,3,map_name(id),68.0,y+10.0,360.0,0xffffff)
+        a.cs_art.label(mut k,v,3,"$n / 64",448.0,y+10.0,120.0,0xd8ded3)
+        if (n < 64 || id == a.conns[at].arena) && ((k.over(r) && k.m.input.twice) || (i == focus && connect)) { target = id }
+    }
+    let close = v.rect(508.0,418.0,72.0,22.0)
+    cs_bevel(mut k,close,k.over(close),0x4c5844)
+    a.cs_art.label(mut k,v,3,"Cancel",516.0,429.0,60.0,0xffffff)
+    a.cs_art.label(mut k,v,3,if full { "Server is full." } else { a.conns[at].denied },64.0,429.0,352.0,0xffba00)
+    if k.pressed(close) { menu_sound(mut a,"fx1_buttonclick"); menu_back(mut a.conns[at]) }
+    if target != wire.NO_MAP {
+        menu_sound(mut a,"fx1_buttonclick")
+        if target != a.conns[at].arena { a.conns[at].game_menu = 14 }
+        enter_lobby(mut a,target)
+        k.wake(k.now+1)
+    }
+}
+
+fn cs_scores(mut k: kit.Kit, mut a: App, v: MenuSpace) needs { mac.Sys } {
+    let at = a.at
+    score_pings(mut k,mut a)
+    let list = a.conns[at].snapshot.players.clone()
+    list.sort_by { p,q =>
+        if p.kills > q.kills { .Less } else if p.kills < q.kills { .Greater }
+        else if p.deaths < q.deaths { .Less } else if p.deaths > q.deaths { .Greater } else if p.id < q.id { .Less } else if p.id > q.id { .Greater } else { .Equal }
+    }
+    // Eighteen pixel rows at 768, never closer than the type allows.
+    let step = std.f32.max(11.25,13.75*cs_type(v))
+    let rows = (318.0/step).to_u64()
+    let focus = navigate(mut k,mut a.conns[at],list.len(),1,rows)
+    let start = focus/rows*rows
+    let box = v.rect(80.0,56.5,479.5,367.0)
+    k.c.fill(box,gfx.ink(0).fade(0.6))
+    k.c.frame(box,gfx.ink(0xffb000),0.0)
+    let gold: u32 = 0xffb000
+    a.cs_art.label(mut k,v,BOARD,"Counter-Strike",89.5,64.5,120.0,gold)
+    a.cs_art.label(mut k,v,BOARD,map_name(a.conns[at].arena),240.0,64.5,140.0,gold)
+    // The columns of ScoreBoard.res as the client lays them out.
+    a.cs_art.right(mut k,v,"Score",477.0,64.5,gold)
+    a.cs_art.right(mut k,v,"Deaths",511.0,64.5,gold)
+    a.cs_art.right(mut k,v,"Latency",550.0,64.5,gold)
+    k.c.fill(v.rect(80.0,75.0,479.5,0.625),gfx.ink(gold))
+    let count = if list.len() == 1 { "1 player" } else { "${list.len()} players" }
+    let pages = std.num.max(1u64,(list.len()+rows-1)/rows)
+    a.cs_art.label(mut k,v,BOARD,"Free-for-all   -   $count",89.5,87.5,240.0,gold)
+    if pages > 1 { a.cs_art.right(mut k,v,"${start/rows+1} / $pages",550.0,87.5,gold) }
+    k.c.fill(v.rect(80.0,94.0,479.5,0.625),gfx.ink(gold))
+    for i in start..std.num.min(list.len(),start+rows) {
+        let p = list[i]
+        let c = a.conns[at]
+        let nick = if c.at(p.id) is .Some(n) { c.clients[n].nick.clone() } else { "#${p.id}" }
+        let y = 102.5+(i-start).to_f32()*step
+        // Team colours follow the character: the odd skins are terrorists.
+        let color: u32 = if (if p.skin != 0 { p.skin } else { p.role })%2 == 0 { 0x99ccff } else { 0xff6666 }
+        if p.id == c.you { k.c.fill(v.rect(80.5,y-step*0.5,478.5,step),kit.WHITE.fade(0.12)) }
+        a.cs_art.label(mut k,v,BOARD,"${i+1}",89.5,y,18.0,color)
+        cs_text(mut k,a.cs_art,v,nick,110.0,y,300.0,color)
+        a.cs_art.right(mut k,v,"${p.kills}",477.0,y,color)
+        a.cs_art.right(mut k,v,"${p.deaths}",511.0,y,color)
+        let ping = if p.id == c.you { c.ping } else { 0u32 }
+        for h in a.pings { if h.0 == p.id && h.1.ping > 0 { ping = (h.1.ping+500)/1000; break } }
+        if ping != 0 { a.cs_art.right(mut k,v,"$ping",550.0,y,color) }
+    }
+    if k.take_key(kit.RETURN) { menu_back(mut a.conns[at]) }
+}
+
+fn menu_cs(mut k: kit.Kit, mut a: App, b: gfx.Box) needs { mac.Sys } {
+    if a.cs_art.fonts.len() != 4 { menu_fallback(mut k,mut a,b,1); return }
+    let at = a.at
+    let page = a.conns[at].game_menu
+    let live = a.conns[at].arena != wire.NO_MAP
+    let v = menu_space(b,640.0,480.0,true)
+    if !live {
+        let w = std.f32.max(b.w,b.h*4.0/3.0)
+        a.cs_art.image(mut k,"back",gfx.box(b.x+(b.w-w)*0.5,b.y+(b.h-w*0.75)*0.5,w,w*0.75))
+    }
+    if page == 14 {
+        if !a.conns[at].denied.is_empty() { a.conns[at].game_menu = MAPS; k.wake(k.now+1); return }
+        cs_bevel(mut k,v.rect(130.0,184.0,380.0,112.0),false,0x4c5844)
+        a.cs_art.label(mut k,v,3,"Connecting to server...",150.0,228.0,320.0,0xd8ded3)
+        let close = v.rect(418.0,248.0,72.0,24.0)
+        cs_bevel(mut k,close,k.over(close),0x4c5844)
+        a.cs_art.label(mut k,v,3,"Cancel",426.0,260.0,56.0,0xffffff)
+        if k.pressed(close) {
+            a.up(.Play { map: a.conns[at].arena })
+            a.conns[at].game_menu = MAPS
+            k.wake(k.now+1)
+        }
+        return
+    }
+    if page != 17 { a.cs_art.options = false }
+    if page == 17 { cs_options(mut k,mut a,v); return }
+    if page == 15 { cs_commands(mut k,mut a,v); return }
+    if page == 16 { cs_brief(mut k,mut a,v); return }
+    if page == MAPS { cs_browser(mut k,mut a,v); return }
+    if page == SCORES { cs_scores(mut k,mut a,v); return }
+    let main = page == 0 || page == PAUSE
+    let rows: Vec<u64> = []
+    if !main {
+        let box = v.rect(31.25,31.25,577.5,417.5)
+        let shade = gfx.ink(0).fade(if live { 0.5 } else { 0.72 })
+        k.c.panel(box,shade,shade,v.sx*10.0,gfx.NONE,0.0)
+        a.cs_art.image(mut k,"logo",v.rect(43.5,42.0,38.0,38.0))
+        k.c.across(v.rect(31.25,91.2,577.5,2.0),kit.WHITE,kit.WHITE.fade(0.25))
+        if page == ARMORY {
+            a.cs_art.label(mut k,v,0,"SHOP BY CATEGORY",93.5,129.5,160.0,0xffb000)
+            k.c.fill(v.rect(266.0,150.0,1.0,270.0),gfx.ink(0xffb000).fade(0.8))
+        }
+    } else if live { k.c.fill(b,gfx.ink(0).fade(0.5)) }
+    for i in 0..a.cs_art.choices.len() {
+        let row = a.cs_art.choices[i]
+        if row.page != page { continue }
+        if row.action == 254 { a.cs_art.label(mut k,v,1,row.text,92.5,62.5,500.0,0xffb000) }
+        else { rows.push(i) }
+    }
+    let n = rows.len()
+    if n == 0 { return }
+    let prev = a.conns[at].menu_cursor
+    let focus = navigate(mut k,mut a.conns[at],n,1,n)
+    let x = b.x+64.0*v.sx
+    let y = b.bottom()-(48.0+n.to_f32()*32.0)*v.sy
+    let boxes: Vec<gfx.Box> = []
+    for i in 0..n {
+        let r = if main { gfx.box(x,y+i.to_f32()*32.0*v.sy,240.0*v.sx,32.0*v.sy) }
+            else { v.rect(93.1,cs_row(i,n),157.0,21.0) }
+        if k.over(r) && a.conns[at].menu_moved && prev == focus { a.conns[at].menu_cursor = i }
+        boxes.push(r)
+    }
+    let sel = a.conns[at].menu_cursor
+    if page == ROSTER {
+        a.cs_art.label(mut k,v,0,"Free-for-all",281.0,152.0,300.0,0xffb000)
+        a.cs_art.label(mut k,v,0,"Your selection changes your appearance only.",281.0,164.0,320.0,0xffb000)
+        let team = if sel == 1 { "urban" } else { "terror" }
+        if sel < 2 { a.cs_art.image(mut k,team,v.rect(281.0,176.0,264.0,264.0)) }
+        else { a.cs_art.label(mut k,v,0,"RANDOMLY SELECT A CHARACTER CLASS",281.0,186.0,320.0,0xffb000) }
+    }
+    let hover = page.to_u64()*32+sel+1
+    if a.cs_art.hover != hover {
+        if a.cs_art.hover != 0 && a.cs_art.hover/32 == hover/32 && (prev != sel || k.m.input.press || a.conns[at].menu_moved) { menu_sound(mut a,"fx1_buttonrollover") }
+        a.cs_art.hover = hover
+    }
+    if k.m.input.release { menu_sound(mut a,"fx1_buttonclickrelease") }
+    if main {
+        a.cs_art.image(mut k,if k.over(boxes[sel]) { "armed" } else { "word" },gfx.box(x,y-56.0*v.sy,207.0*v.sx,32.0*v.sy))
+    }
+    let owned = 0u64
+    for p in a.conns[at].snapshot.players { if p.id == a.conns[at].you { owned = p.owned } }
+    if page == ARMORY {
+        let pending = a.cs_art.requested
+        let tick = a.conns[at].snapshot.tick
+        if wire.cs_owned(owned,pending) || tick.wrapping_sub(a.cs_art.requested_at) >= 256 { a.cs_art.requested = 0 }
+        for slot in 1..3u8 {
+            let y = if slot == 1 { 194.0f32 } else { 219.0f32 }
+            let id = wire.cs_select(owned,slot,0)
+            a.cs_art.label(mut k,v,0,if slot == 1 { "PRIMARY WEAPON" } else { "SECONDARY WEAPON" },281.0,y,130.0,0xffb000)
+            if a.cs_art.requested != 0 && wire.cs_slot(pending) == slot {
+                a.cs_art.label(mut k,v,0,": ${wire.weapon_name(1,pending)}  (BUYING)",400.0,y,190.0,0xffffff)
+            } else if id != 0 { a.cs_art.label(mut k,v,0,": ${wire.weapon_name(1,id)}",400.0,y,190.0,0xffb000) }
+        }
+        let r = v.rect(280.6,149.4,157.0,21.0)
+        k.c.fill(r,if k.over(r) { gfx.ink(0xffb000).fade(0.39) } else { gfx.ink(0).fade(0.25) })
+        k.c.frame(r,gfx.ink(0xffb000),0.0)
+        a.cs_art.label(mut k,v,0,"A AUTO-BUY",286.2,159.9,146.0,0xffb000)
+        // The first rifle of each side in the game's own autobuy.txt.
+        if k.pressed(r) || k.take_key(0) {
+            let gun: u8 = if a.skins[1]%2 == 0 { 4 } else { 3 }
+            a.cs_art.requested = gun
+            a.cs_art.requested_at = tick
+            a.conns[at].weapon_request = gun
+            menu_sound(mut a,"fx1_buttonclick")
+            k.wake(k.now+1)
+        }
+    }
+    let keys: [u16;10] = [18,19,20,21,23,22,26,28,25,29]
+    let chosen: u8 = 254
+    for i in 0..n {
+        let row = a.cs_art.choices[rows[i]]
+        let r = boxes[i]
+        let on = sel == i
+        if main {
+            let space = MenuSpace { x: r.x,y: r.y,sx: v.sx,sy: v.sy }
+            if on { k.c.across(r,gfx.ink(0x141c26).fade(0.64),gfx.ink(0x141c26).fade(0.0)) }
+            a.cs_art.label(mut k,space,2,row.text,1.0,17.0,236.0,0)
+            a.cs_art.label(mut k,space,2,row.text,0.0,16.0,236.0,if on { 0xffba00 } else { 0xeeae00 })
+        } else {
+            let equipped = if page >= 8 { wire.cs_owned(owned,row.action) }
+                else { (page == 6 || page == 7) && a.skins[1] == row.action }
+            k.c.fill(r,if on { gfx.ink(0xffb000).fade(0.39) } else { gfx.ink(0).fade(0.25) })
+            k.c.frame(r,gfx.ink(0xffb000).fade(if on { 1.0 } else { 0.86 }),0.0)
+            let y = cs_row(i,n)
+            if equipped { k.c.fill(v.rect(86.0,y,4.0,21.0),gfx.ink(0xffb000)) }
+            a.cs_art.label(mut k,v,0,row.text,98.7,y+10.5,146.0,0xffb000)
+            if on && row.pic != "-" {
+                a.cs_art.image(mut k,row.pic,v.rect(279.0,142.0,320.0,320.0))
+                let note = if equipped { if page >= 8 { "EQUIPPED" } else { "SELECTED" } } else if page == 13 { "AVAILABLE NEXT SPAWN" } else { "" }
+                if page >= 8 { a.cs_art.label(mut k,v,0,note,279.0,392.0,250.0,0xffffff) }
+                else { a.cs_art.label(mut k,v,0,note,279.0,129.5,250.0,0xffffff) }
+            }
+            let digit = if page == ROSTER && i == 2 { 4 } else { i }
+            if digit < 10 && k.take_key(keys[digit]) { chosen = row.action }
+        }
+        if k.pressed(r) || (on && k.take_key(kit.RETURN)) { chosen = row.action }
+    }
+    if !main {
+        let cy = cs_row(if page == ARMORY { 8 } else { std.num.max(n,7) },n)
+        let cancel = v.rect(93.1,cy,157.0,21.0)
+        k.c.fill(cancel,if k.over(cancel) { gfx.ink(0xffb000).fade(0.39) } else { gfx.ink(0).fade(0.25) })
+        k.c.frame(cancel,gfx.ink(0xffb000),0.0)
+        a.cs_art.label(mut k,v,0,if n == 10 { "CANCEL" } else { "0 CANCEL" },98.7,cy+10.5,146.0,0xffb000)
+        if k.pressed(cancel) || (n < 10 && k.take_key(29)) {
+            menu_sound(mut a,"fx1_buttonclick")
+            if page >= 8 { a.conns[at].game_menu = ARMORY }
+            else if page >= 6 { a.conns[at].game_menu = ROSTER }
+            else { menu_back(mut a.conns[at]) }
+            k.wake(k.now+1)
+            return
+        }
+    }
+    if chosen == 254 { return }
+    menu_sound(mut a,"fx1_buttonclick")
+    if chosen == 255 {
+        if live { a.up(.Play { map: wire.NO_MAP }) } else { menu_back(mut a.conns[at]) }
+    } else if chosen == 0 { menu_back(mut a.conns[at]) }
+    else if page >= 8 {
+        if page == 13 && !wire.cs_owned(owned,chosen) { return }
+        if wire.cs_owned(owned,chosen) {
+            a.conns[at].cs_said = if page == 13 { "You cannot carry anymore!" } else { "You already own that weapon." }
+            menu_back(mut a.conns[at])
+            k.wake(k.now+1)
+            return
+        }
+        a.cs_art.requested = chosen
+        a.cs_art.requested_at = a.conns[at].snapshot.tick
+        a.conns[at].weapon_request = chosen
+        a.conns[at].game_menu = ARMORY
+    } else if page == 6 || page == 7 || (page == ROSTER && chosen == 8) {
+        a.skins[1] = if page == ROSTER { (k.now%8+1).to_u8() } else { chosen }
+        menu_back(mut a.conns[at])
+    } else if page == ARMORY && chosen >= 29 { a.conns[at].weapon_request = chosen }
+    else { a.conns[at].game_menu = chosen }
+    k.wake(k.now+1)
+}

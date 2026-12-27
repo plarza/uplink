@@ -1,0 +1,316 @@
+/// Decode only missing images. The render thread owns all Blood collections,
+/// mip generation and publication to the shared device cache.
+namespace gamerender
+
+priv const LANES: u64 = 16
+
+pub fn bank_tables(bank: mac.Obj) -> Option<utx.Tables> needs { mac.Sys, Metal } {
+    let n = utx.bank_start()
+    if mac.Sys.length(bank) < n { return .None }
+    let head = Vec.filled(n,0u8)
+    let _ = mac.Sys.copy_out(mut head,Metal.bytes(bank),mac.size(n))
+    utx.tables(head)
+}
+
+/// Work is [prepared tables, rows]. A row is [device, image data, optional
+/// result] and belongs to one lane, so the arrays are read-only throughout.
+@c_fn("uplink_texture_decode")
+pub fn texture_decode(work: mac.Obj, lane: u64) {
+    provide { mac.Sys, Metal } {
+        let made = mac.Sys.at(work,0)
+        let size = mac.Sys.length(made)
+        let frozen = Vec.filled(size,0u8)
+        if size > 0 { let _ = mac.Sys.copy_out(mut frozen,Metal.bytes(made),mac.size(size)) }
+        let tables = utx.thaw(frozen)
+        let jobs = mac.Sys.at(work,1)
+        let i = lane
+        while i < mac.Sys.count(jobs) {
+            let row = mac.Sys.at(jobs,i)
+            let done = if tables is .Some(t) { utx_decode(t,row) } else { false }
+            if !done { image_decode(row) }
+            i += LANES
+        }
+    }
+}
+
+priv fn utx_decode(t: utx.Tables, row: mac.Obj) -> bool needs { mac.Sys, Metal } {
+    let pool = mac.Sys.pool_push()
+    defer mac.Sys.pool_pop(pool)
+    let file = mac.Sys.at(row,1)
+    let size = mac.Sys.length(file)
+    if size < 12 { return false }
+    let src = Vec.filled(size,0u8)
+    let _ = mac.Sys.copy_out(mut src,Metal.bytes(file),mac.size(size))
+    // Loose AVIF files still open through ImageIO.
+    if std.bytes.load_u32_be(src,4) == 0x66747970 { return false }
+    let skip: u64 = if utx.tagged(src) { 4 } else { 0 }
+    let .Some(img) = utx.decode(t,src[skip..]) else { return false }
+    let desc = mac.Sys.describe_texture(mac.Sys.c_texture(),70,img.w,img.h,true)
+    mac.Sys.set_usage(desc,1)
+    mac.Sys.set_storage(desc,0)
+    let .Some(out) = mac.Sys.texture(mac.Sys.at(row,0),desc) else { return false }
+    mac.Sys.fill(out,mac.Region { x: 0, y: 0, z: 0, w: img.w, h: img.h, d: 1 },0,img.pixels,img.w*4)
+    mac.Sys.push(row,out)
+    mac.Sys.release(out)
+    true
+}
+
+priv fn image_decode(row: mac.Obj) needs { mac.Sys, Metal } {
+        let pool = mac.Sys.pool_push()
+        defer mac.Sys.pool_pop(pool)
+        let .Some(src) = Metal.source(mac.Sys.at(row, 1), 0) else { return }
+        defer Metal.release(src)
+        let .Some(img) = Metal.image(src, 0, 0) else { return }
+        defer Metal.release(img)
+        let (w, h) = (Metal.wide(img).to_u64(), Metal.tall(img).to_u64())
+        let space = mac.Sys.space_named(mac.text("kCGColorSpaceSRGB"))
+        defer Metal.release(space)
+        let .Some(c) = mac.Sys.bitmap(.None, mac.size(w), mac.size(h), mac.size(8), mac.size(w * 4), .Some(space), 1) else { return }
+        defer Metal.release(c)
+        Metal.paint(c, mac.Rect { x: 0.0, y: 0.0, w: w.to_f64(), h: h.to_f64() }, img)
+        let desc = mac.Sys.describe_texture(mac.Sys.c_texture(), 70, w, h, true)
+        mac.Sys.set_usage(desc, 1)
+        mac.Sys.set_storage(desc, 0)
+        let .Some(t) = mac.Sys.texture(mac.Sys.at(row, 0), desc) else { return }
+        Metal.upload(t, mac.Region { x: 0, y: 0, z: 0, w, h, d: 1 }, 0, mac.Sys.pixels(c), w * 4)
+        mac.Sys.push(row, t)
+        mac.Sys.release(t)
+}
+
+pub fn material_textures(mut r: Renderer, dir: str, table: str) -> Map<str, mac.Obj> needs { mac.Sys, Metal } fails { wire.Bad } {
+    let inputs = [(dir.clone(),table.clone())]
+    prepare_textures(mut r,inputs)?
+}
+
+fn prepare_textures(mut r: Renderer, inputs: [(str,str)]) -> Map<str, mac.Obj> needs { mac.Sys, Metal } fails { wire.Bad } {
+    let pool = mac.Sys.pool_push()
+    defer mac.Sys.pool_pop(pool)
+    let jobs = mac.Sys.new(mac.Sys.c_array())
+    defer mac.Sys.release(jobs)
+    let aliases: Vec<(str, str)> = []
+    let queued: Map<str, bool> = Map.new()
+    let paths: Vec<str> = []
+    for input in inputs {
+      let (dir,table) = input
+      let stems: Map<str,bool> = Map.new()
+      for line in table.lines() {
+        if line.is_empty() { continue }
+        let pair: Vec<str> = line.split("\t")
+        if pair.len() != 2 { fail wire.Bad { why: "bad material in $dir" } }
+        for stem in pair {
+            if stems.lookup(stem) is .Some(_) { continue }
+            let key = if stem.starts_with("@") { mac.text("${r.bank_key}/$stem") }
+                else { Metal.standard(mac.text("$dir/$stem.avif")) }
+            let path = mac.read_text(key)
+            stems.insert(stem.clone(), true)
+            if inputs.len() == 1 { aliases.push((stem.clone(), path.clone())) }
+            if r.loaded.lookup(path) is .Some(_) || queued.lookup(path) is .Some(_) { continue }
+            if mac.Sys.get(r.cache, key) is .Some(t) {
+                r.textures.push(mac.Sys.retain(t))
+                r.loaded.insert(path.clone(), t)
+                continue
+            }
+            let image = if stem.starts_with("@") {
+                let .Some(bank) = r.bank else { fail wire.Bad { why: "missing texture bank" } }
+                let pair: Vec<str> = stem[1..stem.len()].clone().split(":")
+                if pair.len() != 2 { fail wire.Bad { why: "bad texture reference" } }
+                let at = std.num.parse_u64(pair[0]) ?? std.u64.MAX
+                let len = std.num.parse_u64(pair[1]) ?? 0
+                let size = mac.Sys.length(bank)
+                if at >= size || len == 0 || len > size-at { fail wire.Bad { why: "invalid texture bounds" } }
+                Metal.slice_bytes(bank,mac.Span { at, len })
+            } else {
+                let .Some(file) = Metal.data(Metal.data_class(),key) else { fail wire.Bad { why: "missing $path" } }
+                file
+            }
+            let row = mac.Sys.new(mac.Sys.c_array())
+            mac.Sys.push(row, r.device)
+            mac.Sys.push(row, image)
+            mac.Sys.push(jobs, row)
+            mac.Sys.release(row)
+            queued.insert(path.clone(), true)
+            paths.push(path.clone())
+        }
+      }
+    }
+    // Short batches under one lock. A map being opened shares whatever is
+    // already being decoded ahead of time instead of decoding it twice.
+    let turn = texture_lock(r.device)
+    let start = 0u64
+    while start < paths.len() {
+        let end = std.num.min(start+BATCH,paths.len())
+        if r.warming && !wanted(r.device,r.dir) { fail wire.Bad { why: "another map is wanted" } }
+        Metal.hold(turn)
+        let why = decode_batch(mut r,jobs,paths,start,end)
+        Metal.let_go(turn)
+        if !why.is_empty() { fail wire.Bad { why } }
+        start = end
+    }
+    let cache: Map<str, mac.Obj> = Map.new()
+    for entry in aliases {
+        let .Some(t) = r.loaded.lookup(entry.1) else { fail wire.Bad { why: "missing texture ${entry.1}" } }
+        cache.insert(entry.0.clone(), t)
+    }
+    move cache
+}
+
+priv const BATCH: u64 = 1024
+priv const TURN: std.ffi.CStr = c"uplink.game.textureLock"
+priv const WANTED: std.ffi.CStr = c"uplink.game.wantedMap"
+priv const LINE: std.ffi.CStr = c"uplink.game.warmLine"
+
+priv fn texture_lock(device: mac.Obj) -> mac.Obj needs { mac.Sys, Metal } {
+    let old = mac.Sys.kept(device,TURN)
+    if old != 0 { return mac.from_id(old) }
+    let made = mac.Sys.new(Metal.lock_class())
+    mac.Sys.keep(device,TURN,made.id(),0x301)
+    mac.Sys.release(made)
+    mac.from_id(mac.Sys.kept(device,TURN))
+}
+
+priv fn decode_batch(mut r: Renderer, jobs: mac.Obj, paths: [str], start: u64, end: u64) -> str needs { mac.Sys, Metal } {
+    let missing = mac.Sys.new(mac.Sys.c_array())
+    defer mac.Sys.release(missing)
+    let names: Vec<str> = []
+    for i in start..end {
+        if mac.Sys.get(r.cache,mac.text(paths[i])) is .Some(t) {
+            r.textures.push(mac.Sys.retain(t))
+            r.loaded.insert(paths[i].clone(),t)
+        } else {
+            mac.Sys.push(missing,mac.Sys.at(jobs,i))
+            names.push(paths[i].clone())
+        }
+    }
+    if names.is_empty() { return "" }
+    let frozen: Vec<u8> = []
+    if r.bank is .Some(bank) { if bank_tables(bank) is .Some(t) { frozen = utx.freeze(t) } }
+    if !frozen.is_empty() { draw_textures(mut r,missing,frozen) }
+    // Pictures with alpha, odd sizes and older formats.
+    let rest = mac.Sys.new(mac.Sys.c_array())
+    defer mac.Sys.release(rest)
+    let drawn: Vec<bool> = []
+    for i in 0..names.len() {
+        let row = mac.Sys.at(missing,i)
+        drawn.push(mac.Sys.count(row) == 11)
+        if mac.Sys.count(row) != 11 { mac.Sys.push(rest,row) }
+    }
+    if mac.Sys.count(rest) > 0 {
+        let work = mac.Sys.new(mac.Sys.c_array())
+        defer mac.Sys.release(work)
+        mac.Sys.push(work,Metal.data_of(Metal.data_class(),frozen,frozen.len()))
+        mac.Sys.push(work,rest)
+        // DISPATCH_APPLY_AUTO inherits the host thread's quality of service.
+        Metal.decode_all(std.num.min(LANES,mac.Sys.count(rest)),0,work,Metal.decode_worker())
+    }
+    for i in 0..names.len() {
+        let row = mac.Sys.at(missing,i)
+        let n = mac.Sys.count(row)
+        if n != 3 && n != 11 { return "cannot load texture ${names[i]}" }
+        let t = mac.Sys.retain(mac.Sys.at(row,n-1))
+        r.textures.push(t)
+        r.loaded.insert(names[i].clone(),t)
+        if drawn[i] { r.drawn.push((names[i].clone(),t)) }
+        else { r.pending.push((names[i].clone(),t)) }
+    }
+    let why = ""
+    upload(mut r) catch { wire.Bad { why: w } => { why = w } }
+    why
+}
+
+priv fn wanted(device: mac.Obj, dir: str) -> bool needs { mac.Sys, Metal } {
+    let now = mac.Sys.kept(device,WANTED)
+    now != 0 && Metal.same(mac.from_id(now),mac.text(dir))
+}
+
+/// Decodes a map's images ahead of its being opened, on a thread of its own.
+/// Only the latest map asked for is worked on. Call it from one thread.
+pub fn warm(device: mac.Obj, dir: str) needs { mac.Sys } {
+    let old = mac.Sys.kept(device,WANTED)
+    if old != 0 && mac.read_text(mac.from_id(old)) == dir { return }
+    let name = mac.text(dir)
+    mac.Sys.keep(device,WANTED,name.id(),0x303)
+    let job = mac.Sys.new(mac.Sys.c_array())
+    mac.Sys.push(job,device)
+    mac.Sys.push(job,name)
+    mac.Sys.aside(warm_line(device),job,mac.Sys.warm_worker())
+}
+
+priv fn warm_line(device: mac.Obj) -> mac.Obj needs { mac.Sys } {
+    if mac.Sys.kept(device,LINE) == 0 {
+        let made = mac.Sys.turns(c"network.aza.uplink.maps",0)
+        mac.Sys.keep(device,LINE,made.id(),0x301)
+        mac.Sys.release(made)
+    }
+    mac.from_id(mac.Sys.kept(device,LINE))
+}
+
+fn fetch_skin(device: mac.Obj, dir: str, skin: u64) needs { mac.Sys } {
+    let job = mac.Sys.new(mac.Sys.c_array())
+    mac.Sys.push(job,device)
+    mac.Sys.push(job,mac.text(dir))
+    mac.Sys.push(job,mac.text("$skin"))
+    mac.Sys.aside(warm_line(device),job,mac.Sys.warm_worker())
+}
+
+@c_fn("uplink_game_warm")
+pub fn warm_run(job: mac.Obj) {
+    provide { mac.Sys, Metal } {
+        let pool = mac.Sys.pool_push()
+        defer mac.Sys.pool_pop(pool)
+        defer mac.Sys.release(job)
+        let device = mac.Sys.at(job,0)
+        if mac.Sys.count(job) == 1 {
+            // Only if no map has been asked for since.
+            if mac.Sys.kept(device,WANTED) == 0 { if take_spare(device,.None) is .Some(old) { close(move old) } }
+            return
+        }
+        let dir = mac.read_text(mac.Sys.at(job,1))
+        if mac.Sys.count(job) == 3 { arena_fetch(device,dir,std.num.parse_u64(mac.read_text(mac.Sys.at(job,2))) ?? 0); return }
+        if !wanted(device,dir) { return }
+        if take_spare(device,.None) is .Some(old) { close(move old) }
+        mac.Sys.keep(device,BUSY,mac.text(dir).id(),0x303)
+        defer mac.Sys.keep(device,BUSY,0,0x303)
+        let r = open_map(device,dir,true) catch { _ => return }
+        r.warming = false
+        if !wanted(device,dir) { close(move r); return }
+        let .Ok(box) = std.hot.try_box_new_shared<Renderer>(move r) else { return }
+        let turn = texture_lock(device)
+        Metal.hold(turn)
+        mac.Sys.keep(device,SPARE,box,0)
+        Metal.let_go(turn)
+    }
+}
+
+priv const BUSY: std.ffi.CStr = c"uplink.game.warmingMap"
+fn warming_now(device: mac.Obj, dir: str) -> bool needs { mac.Sys, Metal } {
+    let now = mac.Sys.kept(device,BUSY)
+    now != 0 && Metal.same(mac.from_id(now),mac.text(dir)) && wanted(device,dir)
+}
+priv const SPARE: std.ffi.CStr = c"uplink.game.spareMap"
+
+/// The map made ready ahead of time, if it is this one. Whoever takes it owns it.
+fn take_spare(device: mac.Obj, dir: Option<str>) -> Option<Renderer> needs { mac.Sys, Metal } {
+    let turn = texture_lock(device)
+    Metal.hold(turn)
+    let box = mac.Sys.kept(device,SPARE)
+    let fits = box != 0 && (dir is .None || wanted(device,dir ?? ""))
+    if fits { mac.Sys.keep(device,SPARE,0,0) }
+    Metal.let_go(turn)
+    if !fits { return .None }
+    let r = std.hot.try_box_take<Renderer>(box)
+    if move r is .Some(q) {
+        let made = move q
+        made.epoch = Metal.sky_time()
+        return .Some(move made)
+    }
+    .None
+}
+
+/// Nobody is choosing a map any more. Lets go of the one made ready.
+pub fn cool(device: mac.Obj) needs { mac.Sys } {
+    if mac.Sys.kept(device,WANTED) == 0 { return }
+    mac.Sys.keep(device,WANTED,0,0x303)
+    let job = mac.Sys.new(mac.Sys.c_array())
+    mac.Sys.push(job,device)
+    if mac.Sys.kept(device,LINE) != 0 { mac.Sys.aside(mac.from_id(mac.Sys.kept(device,LINE)),job,mac.Sys.warm_worker()) } else { mac.Sys.release(job) }
+}

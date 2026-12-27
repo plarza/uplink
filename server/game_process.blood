@@ -1,0 +1,483 @@
+/// One private, ordered packet socket per populated map. The voice loop owns
+/// one end. Only the launcher thread spawns and reaps, only children open maps.
+namespace uplinkd
+
+pub fn valid_map(map: u16) -> bool {
+    // games/maps.tsv, indexed within each title.
+    match map / 256 {
+        0 | 1 => map % 256 < 31
+        2 => map % 256 < 6
+        3 => map % 256 < 15
+        _ => false
+    }
+}
+
+@repr(C) struct Actions { words: [u64; 16] }
+@repr(C) struct ChildId { value: i32 }
+shareable extern service MatchOS {
+    fn pair(domain: i32, kind: i32, protocol: i32, @ptr mut fds: [i32]) -> i32 = "socketpair";
+    fn close(fd: i32) -> i32 = "close";
+    fn send(fd: i32, @ptr b: [u8], size: u64, flags: i32) -> i64 = "send";
+    fn recv(fd: i32, @ptr mut b: [u8], size: u64, flags: i32) -> i64 fails { std.os.Errno } = "recv";
+    fn init(mut actions: Actions) -> i32 = "posix_spawn_file_actions_init";
+    fn dup(mut actions: Actions, fd: i32, to: i32) -> i32 = "posix_spawn_file_actions_adddup2";
+    fn destroy(mut actions: Actions) -> i32 = "posix_spawn_file_actions_destroy";
+    fn spawn(mut pid: ChildId, path: std.ffi.CStr, actions: Actions, attr: u64, @ptr args: [u64], @ptr env: [u64]) -> i32 = "posix_spawn";
+    fn wait(pid: i32, mut status: ChildId, flags: i32) -> i32 fails { std.os.Errno } = "waitpid";
+    fn priority(which: i32, who: u32, value: i32) -> i32 = "setpriority";
+    fn allowed(pid: i32, size: u64, @ptr mut mask: [u8]) -> i32 = "sched_getaffinity";
+    fn pin(pid: i32, size: u64, @ptr mask: [u8]) -> i32 = "sched_setaffinity";
+}
+
+struct Launch { map: u16, fd: i32 }
+
+priv fn spawn_match(job: Launch, dir: str, trace: bool) -> i32 needs { MatchOS, std.sys.Stdio } {
+    defer { let _ = MatchOS.close(job.fd) }
+    let actions = Actions { words: [0; 16] }
+    if MatchOS.init(mut actions) != 0 { return 0 }
+    defer { let _ = MatchOS.destroy(mut actions) }
+    if MatchOS.dup(mut actions, job.fd, 0) != 0 { return 0 }
+    provide { std.mem.Arena } {
+        let path = c"/proc/self/exe"
+        let root = std.ffi.CStr.from_str(dir) catch { _ => return 0 }
+        let map = std.ffi.CStr.from_str("${job.map}") catch { _ => return 0 }
+        let args: Vec<u64> = [path.as_ptr(), c"--match".as_ptr(), map.as_ptr(), c"--dir".as_ptr(), root.as_ptr(), if trace { c"--trace-matches".as_ptr() } else { 0 }, 0]
+        let pid = ChildId { value: 0 }
+        let err = MatchOS.spawn(mut pid, path, actions, 0, args, [0])
+        if err != 0 { std.sys.Stdio.eprintln("uplinkd: match ${job.map} could not start ($err)"); return 0 }
+        pid.value
+    }
+}
+
+priv struct Worker { map: u16, pid: i32 }
+
+// Only the launcher owns child PIDs. Never signal a PID after reaping it.
+priv fn reap(mut workers: Vec<Worker>, stop: Option<u16>) needs { MatchOS, std.sys.Process } {
+    let shutdown = stop == .Some(wire.NO_MAP)
+    // Signal every child before waiting for any one of them on shutdown.
+    if shutdown {
+        for w in workers { let _ = try std.sys.Process.kill(w.pid.to_u64(), 9) }
+    }
+    let i: u64 = 0
+    while i < workers.len() {
+        let pid = workers[i].pid
+        if !shutdown && stop.is_some() {
+            if stop != .Some(workers[i].map) { i += 1; continue }
+            let _ = try std.sys.Process.kill(pid.to_u64(), 9)
+        }
+        let status = ChildId { value: 0 }
+        let result = MatchOS.wait(pid, mut status, if shutdown { 0 } else { 1 }) catch { e => {
+            if e.code == std.os.EINTR { continue }
+            -1
+        } }
+        if result == 0 { i += 1 } else { let _ = try workers.swap_remove(i) }
+    }
+}
+
+fn launcher(jobs: std.sync.Channel<Launch>, dir: str, cpu: Vec<u8>, trace: bool) needs { MatchOS, std.sys.Stdio, std.sys.Process } {
+    // Children inherit this thread's affinity before executing their first instruction.
+    let pinned = std.os.linux() && !cpu.is_empty() && MatchOS.pin(0, cpu.len(), cpu) == 0 && MatchOS.priority(0, 0, 16) == 0
+    let pending: Vec<Launch> = []
+    let workers: Vec<Worker> = []
+    loop {
+        if jobs.is_closed() && jobs.len() == 0 { break }
+        let job = if workers.is_empty() { jobs.recv() catch { _ => break } } else {
+            match jobs.recv_timeout(SEC / 8) {
+                .Ok(j) => j
+                .Err(_) => { reap(mut workers, .None); continue }
+            }
+        }
+        // Collapse queued replacements before loading any map. Only the last
+        // command per map owns a live endpoint. Bound each drain under churn.
+        pending.push(job)
+        for _ in 1..256u64 {
+            let next = match jobs.try_recv() { .Ok(j) => j, .Err(_) => break }
+            let replaced = false
+            for old in mut pending {
+                if old.map != next.map { continue }
+                if old.fd >= 0 { let _ = MatchOS.close(old.fd) }
+                old.fd = next.fd
+                replaced = true
+                break
+            }
+            if !replaced { pending.push(next) }
+        }
+        for request in pending {
+            // Do not block other launches on a child stuck in filesystem I/O.
+            reap(mut workers, .Some(request.map))
+            if request.fd < 0 { continue }
+            if !pinned || jobs.is_closed() { let _ = MatchOS.close(request.fd); continue }
+            let pid = spawn_match(request, dir, trace)
+            if trace { std.sys.Stdio.eprintln("match-step ${request.map} started $pid") }
+            if pid > 0 { workers.push(Worker { map: request.map, pid }) }
+        }
+        pending.clear()
+        reap(mut workers, .None)
+    }
+    reap(mut workers, .Some(wire.NO_MAP))
+}
+
+priv const ENTER: u8 = 1
+priv const LEAVE: u8 = 2
+priv const INPUT: u8 = 3
+priv const CREDIT: u8 = 4
+priv const STEP: u64 = SEC / 128
+
+// Split the inherited cpuset, including sparse CPU numbers. A single-CPU
+// service can only separate workloads by priority.
+fn match_cpu(mut voice: [u8]) -> Vec<u8> {
+    let only = Vec.filled(voice.len(), 0u8)
+    for offset in 0..voice.len() {
+        let i = voice.len() - 1 - offset
+        if voice[i] == 0 { continue }
+        let bit: u8 = 128
+        while voice[i] & bit == 0 { bit >>= 1 }
+        only[i] = bit
+        voice[i] ^= bit
+        for byte in voice { if byte != 0 { return only } }
+        voice[i] = bit
+        return only
+    }
+    []
+}
+
+fn reserve_cpu() -> Vec<u8> needs { MatchOS } {
+    if !std.os.linux() { return [] }
+    let voice = Vec.filled(1024, 0u8)
+    if MatchOS.allowed(0, voice.len(), mut voice) != 0 { return [] }
+    let cpu = match_cpu(mut voice)
+    if MatchOS.pin(0, voice.len(), voice) != 0 { return [] }
+    cpu
+}
+
+priv fn isolate() -> bool needs { MatchOS } {
+    if !std.os.linux() || MatchOS.priority(0, 0, 16) != 0 { return false }
+    let mask = Vec.filled(1024, 0u8)
+    if MatchOS.allowed(0, mask.len(), mut mask) != 0 { return false }
+    let cpu = match_cpu(mut mask)
+    !cpu.is_empty() && MatchOS.pin(0, cpu.len(), cpu) == 0
+}
+
+priv fn map_dir(dir: str, map: u16) -> str needs { std.sys.Fs, std.sys.Process } {
+    "${library_root(library_roots(dir), map) ?? "$dir/Games"}/$map"
+}
+
+// Linux MSG_NOSIGNAL. The kernel preserves the whole record or drops it.
+priv fn offer(fd: i32, data: [u8]) -> bool needs { MatchOS } {
+    MatchOS.send(fd, data, data.len(), 0x4000) == data.len().to_i64()
+}
+
+priv fn read_match(fd: i32, mut b: [u8]) -> i64 needs { MatchOS } {
+    MatchOS.recv(fd, mut b, b.len(), 0) catch { e => if e.code == std.os.EAGAIN || e.code == std.os.EINTR { -1 } else { 0 } }
+}
+
+// Keep the original period through small wakeup errors. After a long
+// deschedule resume on the next boundary instead of running a burst of ticks.
+priv fn deadline(previous: u64, now: u64) -> u64 {
+    let next = previous + STEP
+    if now >= next + STEP { return next + ((now - next) / STEP + 1) * STEP }
+    next
+}
+
+fn play_match(map: u16, dir: str, trace: bool) -> Option<str> needs { std.sys.Stdio, MatchOS, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if !valid_map(map) || !isolate() { return .Some("cannot isolate match $map") }
+    let sim = Sim.new(map, map_dir(dir, map)) catch { wire.Bad { why } => return .Some("map $map: $why") }
+    if trace { std.sys.Stdio.eprintln("match-step $map loaded") }
+    let packet = Vec.filled(2048, 0u8)
+    let next = std.sys.Clock.now()
+    let phase: u8 = 0
+    let credit = true
+    loop {
+        for _ in 0..256u64 {
+            let n = read_match(0, mut packet)
+            if n < 0 { break }
+            if n == 0 { return .None }
+            if packet[0] == CREDIT { credit = true; continue }
+            if n < 3 { continue }
+            let id = packet[1].to_u16() | (packet[2].to_u16() << 8)
+            match packet[0] {
+                ENTER => if n > 4 { sim.enter_as(id, std.bytes.to_str(packet[4..n.to_u64()]) catch { _ => continue },packet[3]) }
+                LEAVE => sim.leave(id)
+                INPUT => sim.commands(id, packet[3..n.to_u64()])
+                _ => {}
+            }
+        }
+        sim.tick()
+        // 128 Hz physics, 32 Hz snapshots. Never queue behind an unread frame.
+        if phase == 0 && credit {
+            let frame = sim.snapshot()
+            sim.beat = sim.now%4
+            if frame.is_empty() || frame.len() > wire.GAME_LIMIT { return .Some("invalid snapshot size for map $map") }
+            if trace {
+                // Observe the simulation before encoding, independently of both client decoders.
+                let line = "match-frame $map ${sim.now} ${frame.len()}"
+                for f in sim.people {
+                    let score = sim.scores[f.score]
+                    line.push(" ${f.p.id}:${f.cmd.seq}:${score.kills}:${f.p.skin}:${score.deaths}:${f.p.health}:${f.p.weapon}")
+                }
+                std.sys.Stdio.eprintln(line)
+                if wire.decode_frame(frame) is .Some(f) { std.sys.Stdio.eprintln("match-state $map ${wire.digest(f)}") }
+            }
+            credit = !offer(0, frame)
+        }
+        phase = (phase + 1) % 4
+        let now = std.sys.Clock.now()
+        let due = deadline(next, now)
+        // Ticks left out were time for the players too.
+        if due > next+STEP { for l in mut sim.lines { l.late((due-next)/STEP-1) } }
+        next = due
+        if next > now { std.sys.Clock.sleep(std.time.nanos(next - now)) }
+    }
+}
+
+@derive(Copy)
+struct Seat { id: u16, cid: u32, index: u64 }
+
+struct Match {
+    map: u16
+    fd: i32
+    players: Vec<Seat>
+    seats: Vec<u64> = []
+    accepting: bool = false
+    audience: Vec<Seat> = []
+    part: u64 = 0
+    started: bool = false
+    frame: Vec<u8>
+    size: u64 = 0
+    /// How much of `frame` the last snapshot fills, sent or not.
+    last: u64 = 0
+    cursor: u64 = 0
+    ready: bool = false
+    credit: bool = false
+    heard: u64
+}
+
+priv fn start_match(map: u16, jobs: std.sync.Channel<Launch>, mut poll: std.sys.Poller) -> Option<Match> needs { MatchOS, std.sys.Poll, std.sys.Clock } {
+    // Leave space for a stop request from every live map, even under churn.
+    if !std.os.linux() || jobs.len() >= 128 { return .None }
+    let pair = [0i32; 2]
+    // AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC.
+    if MatchOS.pair(1, 5 | std.os.SOCK_NONBLOCK | std.os.O_CLOEXEC, 0, mut pair) != 0 { return .None }
+    // Register first so a failed registration never leaves an untracked child.
+    std.sys.Poll.register(mut poll, pair[0], std.sys.Token { raw: 1024 + map.to_u64() }, std.sys.Interest.of(.Readable)) catch { _ => {
+        let _ = MatchOS.close(pair[0]); let _ = MatchOS.close(pair[1])
+        return .None
+    } }
+    if jobs.try_send(Launch { map, fd: pair[1] }) is .Err(_) {
+        let _ = try std.sys.Poll.deregister(mut poll, pair[0])
+        let _ = MatchOS.close(pair[0]); let _ = MatchOS.close(pair[1])
+        return .None
+    }
+    .Some(Match { map, fd: pair[0], players: [], heard: std.sys.Clock.now(), frame: Vec.filled(wire.GAME_LIMIT, 0u8) })
+}
+
+fn Match.stop(m: Match, mut poll: std.sys.Poller) needs { MatchOS, std.sys.Poll } {
+    let _ = try std.sys.Poll.deregister(mut poll, m.fd)
+    let _ = MatchOS.close(m.fd)
+}
+
+priv fn command(mut b: std.bytes.Bytes, tag: u8, id: u16) {
+    b.clear()
+    b.push_byte(tag)
+    b.push_u16_le(id)
+}
+
+// The peer vector compacts after disconnects. Cache the common case but
+// validate connection identity even if the short player ID has been reused.
+priv fn Seat.locate(seat: Seat, core: Core, map: u16) -> Option<u64> {
+    let i = seat.index
+    if i >= core.peers.len() || core.peers[i].client.id != seat.id {
+        i = core.at(seat.id) ?? return .None
+    }
+    if core.peers[i].cid != seat.cid || core.peers[i].playing != map { return .None }
+    .Some(i)
+}
+
+// Roster transitions must get through. On backpressure retry before sending
+// any more input. Maintain peer order so an unchanged roster takes one scan.
+priv fn Match.sync(mut m: Match, core: Core, mut b: std.bytes.Bytes) -> bool needs { MatchOS } {
+    let i: u64 = 0
+    while i < m.players.len() {
+        if m.players[i].locate(core, m.map) is .Some(j) {
+            m.players[i].index = j
+            i += 1
+            continue
+        }
+        command(mut b, LEAVE, m.players[i].id)
+        if !offer(m.fd, b) { return false }
+        let _ = try m.players.swap_remove(i)
+    }
+    i = 0
+    for j in m.seats {
+        let k = i
+        while k < m.players.len() && m.players[k].index != j { k += 1 }
+        if k == m.players.len() {
+            let id = core.peers[j].client.id
+            command(mut b, ENTER, id)
+            b.push_byte(core.peers[j].skin)
+            b.push_str(core.peers[j].client.uid)
+            if !offer(m.fd, b) { return false }
+            m.players.push(Seat { id, cid: core.peers[j].cid, index: j })
+        }
+        if i != k { m.players.swap(i, k) }
+        i += 1
+    }
+    if m.credit {
+        if !offer(m.fd, [CREDIT]) { return false }
+        m.credit = false
+    }
+    true
+}
+
+// Snapshot recipients are immutable while sending. A leave cannot shift
+// another player behind the cursor or leak a partial frame to a replacement.
+fn Match.begin_frame(mut m: Match, size: u64, now: u64) {
+    m.heard = now
+    m.started = true
+    m.credit = true
+    m.size = size
+    m.last = size
+    m.cursor = 0
+    m.part = 0
+    m.audience.clear()
+    for seat in m.players { m.audience.push(seat) }
+}
+
+/// Passes on what was typed in this match. Its last snapshot says who is dead,
+/// and is read once however many lines there are. Nobody is before the first.
+fn Match.speak(m: Match, mut core: Core) {
+    if !core.says.view_of().any({ s => s.map == m.map }) { return }
+    let dead: Vec<u16> = []
+    if m.last != 0 { if wire.decode_frame(m.frame[0..m.last]) is .Some(f) { for p in f.players { if p.health == 0 { dead.push(p.id) } } } }
+    let game = (m.map/256).to_u8()
+    for k in 0..core.says.len() {
+        if core.says[k].map != m.map { continue }
+        let (from,side,text) = (core.says[k].id,core.says[k].side,core.says[k].text.clone())
+        // They may have gone, or to another map, since.
+        let .Some(i) = core.at(from) else { continue }
+        if core.peers[i].playing != m.map { continue }
+        let gone = dead.contains(from)
+        for j in 0..core.peers.len() {
+            if core.peers[j].gone || core.peers[j].playing != m.map { continue }
+            if j != i && !wire.say_heard(game,gone,dead.contains(core.peers[j].client.id)) { continue }
+            core.tell(j,.GameSaid { from, map: m.map, text: text.clone(), side, dead: gone })
+        }
+    }
+}
+
+// Spend the budget in datagrams, including when a single frame is larger
+// than a whole turn. Preserve one frame number across all of its fragments.
+fn Match.distribute(mut m: Match, mut core: Core, mut budget: u64) -> bool {
+    if m.size == 0 { return true }
+    let count = (m.size + wire.GAME_CHUNK - 1) / wire.GAME_CHUNK
+    while m.cursor < m.audience.len() {
+        if m.audience[m.cursor].locate(core, m.map) is .Some(j) {
+            if budget == 0 { return false }
+            if m.part == 0 { core.peers[j].frame = core.peers[j].frame.wrapping_add(1) }
+            let frame = core.peers[j].frame
+            while m.part < count {
+                if budget == 0 { return false }
+                wire.snapshot_part(mut core.scratch, m.map, frame, m.part, m.frame[0..m.size])
+                core.deliver(j)
+                m.part += 1
+                budget -= 1
+            }
+        }
+        m.part = 0
+        m.cursor += 1
+    }
+    m.size = 0
+    true
+}
+
+priv fn remaining(started: bool, heard: u64, now: u64) -> u64 {
+    let limit = if started { SEC * 2 } else { SEC * 8 }
+    let age = wire.since(now, heard)
+    limit - std.num.min(limit, age)
+}
+
+priv fn match_failed(mut core: Core, map: u16) {
+    for i in 0..core.peers.len() {
+        if core.peers[i].playing == map {
+            core.tell(i, .GameDenied { map, why: "This match is unavailable" })
+        }
+    }
+    core.end_game(map)
+}
+
+fn matches(mut games: Vec<Match>, jobs: std.sync.Channel<Launch>, mut core: Core, mut poll: std.sys.Poller, mut b: std.bytes.Bytes, mut wait: u64) needs { MatchOS, std.sys.Poll, std.sys.Clock } {
+    if games.is_empty() && core.peers.is_empty() { core.inputs.clear(); core.says.clear(); return }
+    // Map IDs are sparse but bounded and there are fewer than 128 maps.
+    // Use one-based slots so zero represents an absent match. Build the
+    // desired rosters once, even when everyone is on a different map.
+    let slots = [0u8; 1024]
+    for j in 0..games.len() {
+        slots[games[j].map.to_u64()] = (j + 1).to_u8()
+        games[j].seats.clear()
+    }
+    for j in 0..core.peers.len() {
+        let map = core.peers[j].playing
+        if map == wire.NO_MAP { continue }
+        let key = map.to_u64()
+        if key >= slots.len() { match_failed(mut core, map); wait = 0; continue }
+        if slots[key] == 0 {
+            if start_match(map, jobs, mut poll) is .Some(m) {
+                games.push(move m)
+                slots[key] = games.len().to_u8()
+            } else { match_failed(mut core, map); wait = 0; continue }
+        }
+        games[slots[key].to_u64() - 1].seats.push(j)
+    }
+    let i: u64 = 0
+    let now = std.sys.Clock.now()
+    let budget: u64 = 16
+    let deferred = false
+    while i < games.len() {
+        let map = games[i].map
+        let live = !games[i].seats.is_empty()
+        if live && games[i].ready && games[i].size == 0 {
+            games[i].ready = false
+            let fd = games[i].fd
+            let n = read_match(fd, mut games[i].frame)
+            if n == 0 { match_failed(mut core, map); live = false; wait = 0 }
+            if n > 0 { games[i].begin_frame(n.to_u64(), now) }
+        }
+        if live {
+            let left = remaining(games[i].started, games[i].heard, now)
+            if left == 0 { match_failed(mut core, map); live = false; wait = 0 }
+            else { wait = std.num.min(wait, left) }
+        }
+        if !live {
+            let _ = jobs.try_send(Launch { map, fd: -1 })
+            games[i].stop(mut poll)
+            let _ = try games.swap_remove(i)
+            slots[map.to_u64()] = 0
+            if i < games.len() { slots[games[i].map.to_u64()] = (i + 1).to_u8() }
+            continue
+        }
+        let accepting = games[i].sync(core, mut b)
+        games[i].accepting = accepting
+        if !accepting { wait = std.num.min(wait, STEP) }
+        if !games[i].distribute(mut core, mut budget) { deferred = true; wait = 0 }
+        else if games[i].ready { wait = 0 }
+        i += 1
+    }
+    // Route each input once, after all control packets. Stop attempting a
+    // congested socket for the rest of this batch without delaying other maps.
+    for input in core.inputs {
+        let key = input.map.to_u64()
+        if key >= slots.len() || slots[key] == 0 { continue }
+        let j = slots[key].to_u64() - 1
+        if !games[j].accepting { continue }
+        command(mut b, INPUT, input.id)
+        b.push_bytes(input.data)
+        if !offer(games[j].fd, b) { games[j].accepting = false }
+    }
+    if !core.says.is_empty() {
+        for m in games { m.speak(mut core) }
+        core.says.clear()
+    }
+    // Rotate under sustained load so every map gets a turn.
+    if deferred { for j in 1..games.len() { games.swap(j - 1, j) } }
+    core.inputs.clear()
+}

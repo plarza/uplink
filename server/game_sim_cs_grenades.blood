@@ -1,0 +1,44 @@
+namespace uplinkd
+
+// CGrenade::Explode3 and ::RadiusDamage: the charge first lifts itself off the
+// floor, then hurts by distance to the middle of the body. Walls do not
+// shield anyone, and nobody is pushed.
+fn Sim.cs_explode(mut s: Sim, m: Missile) {
+    let a = m.shot
+    if s.terrain.cs_charge(a,45.6) is .Some(floor) { a.x = floor.x; a.y = floor.y; a.z = floor.z }
+    let at = wire.Body { x: a.x, y: a.y, z: a.z }
+    let wet = s.terrain.cs_wet(at,0.0)
+    for i in 0..s.people.len() {
+        if s.people[i].p.health == 0 { continue }
+        let b = s.people[i].b
+        let middle: f32 = if b.duck { 18.0 } else { 36.0 }
+        if wet != s.terrain.cs_wet(b,if wet { 1.0 } else { b.eye(1)-b.z }) { continue }
+        let (x,y,z) = (b.x-a.x,b.y-a.y,b.z+middle-a.z-1.0)
+        let harm = m.damage.to_f32()-std.f32.sqrt(x*x+y*y+z*z)/3.5
+        if harm < 1.0 { continue }
+        s.people[i].cs.part = 9
+        s.people[i].cs.blast = wire.GameShot { vx: x, vy: y, vz: z+1.0 }
+        s.apply_damage(i,m.owner,harm.to_u16(),9,false)
+    }
+}
+
+// CGrenade::SG_Detonate: the cloud stays where it began, while the canister
+// jumps away and goes on venting for another twenty one seconds.
+fn Sim.cs_smoke(mut s: Sim, m: Missile) {
+    let a = m.shot
+    s.serial += 1
+    s.smoke.push(Smoke { center: wire.Body { x: a.x, y: a.y, z: a.z }, vent: wire.Body { x: a.x, y: a.y, z: a.z }, canister: s.serial, expires: s.now+3738 })
+    let k = m.owner*7919+s.now*104729+s.serial*31
+    let can = m
+    can.canister = s.serial; can.resting = false; can.floor = false; can.expires = s.now+2701
+    can.shot.vx = (k%351).to_f32()-175.0
+    can.shot.vy = (k/351%351).to_f32()-175.0
+    can.shot.vz = 250.0+(k/123201%101).to_f32()
+    s.pending.push(can)
+}
+
+fn Sim.cs_vent(mut s: Sim, m: Missile) {
+    for cloud in mut s.smoke {
+        if cloud.canister == m.canister { cloud.vent = wire.Body { x: m.shot.x, y: m.shot.y, z: m.shot.z }; break }
+    }
+}

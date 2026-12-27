@@ -1,0 +1,29 @@
+namespace uplinkd
+
+test "a spray needs a wall in reach, waits thirty seconds and is sent for one" {
+    for game in [1u8,3u8] {
+        let s = Sim { game, terrain: cs_test_floor()? }
+        s.people.push(Fighter { p: wire.GamePlayer { id: 7, role: 1, health: 100 }, b: wire.Body { x: 0.0, y: 0.0, z: 0.0, ground: true }, cmd: wire.GameInput {}, score: 0 })
+        s.scores.push(Score { uid: "a" })
+        s.now = 4
+        s.spray(0,29)
+        assert s.sprays.is_empty() && s.people[0].painted == 0
+        s.people[0].cmd.pitch = -89.0
+        s.spray(0,29)
+        let .Some(frame) = wire.decode_frame(s.snapshot()) else { fail wire.Bad { why: "snapshot" } }
+        let seen = 0u64
+        for a in frame.shots { if a.weapon == wire.GOLD_SPRAY { seen += 1; assert a.id == 7 && a.vz == 30.0 && a.z < 1.0 } }
+        assert seen == 1
+        s.now = 3843
+        s.spray(0,29)
+        assert s.sprays.len() == 1 && s.sprays[0].0 == 4
+        let .Some(late) = wire.decode_frame(s.snapshot()) else { fail wire.Bad { why: "snapshot" } }
+        assert !late.shots.view_of().any({ a => a.weapon == wire.GOLD_SPRAY })
+        s.now = 3844
+        s.spray(0,29)
+        assert s.sprays.len() == 1 && s.sprays[0].0 == 3844
+        s.now = 9000; s.people[0].p.health = 0
+        s.spray(0,29)
+        assert s.sprays[0].0 == 3844
+    }
+}

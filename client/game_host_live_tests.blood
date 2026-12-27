@@ -1,0 +1,44 @@
+namespace game_host
+
+test "game host consumes one switch per swipe and ignores inertia" {
+    let c = Controls { held: Input { captured: true }, pressed: Input {} }
+    c.scroll(0.0, 1, 0)
+    c.scroll(2.0, 4, 0)
+    assert c.sample().wheel == 2.0
+    c.scroll(8.0, 4, 0)
+    c.scroll(1.0, 8, 0)
+    c.scroll(4.0, 0, 4)
+    assert c.sample().wheel == 0.0
+    c.scroll(-1.0, 1, 0)
+    assert c.sample().wheel == -1.0
+    c.scroll(1.0, 0, 0)
+    c.scroll(1.0, 0, 0)
+    assert c.sample().wheel == 2.0
+}
+
+test "game host focus reset prevents late input from crossing recapture" {
+    let c = Controls { held: Input { captured: true, dx: 4.0 }, pressed: Input { buttons: 1 } }
+    c.local.key(60, true)
+    c.scroll(1.0, 1, 0)
+    let sample = c.sample()
+    c.reset()
+    assert !c.held.captured && !c.local.down(60) && !c.scrolled
+    c.held.captured = true
+    c.retry(sample, 0)
+    let i = c.sample()
+    assert i.buttons == 0 && i.dx == 0.0 && i.wheel == 0.0
+}
+
+test "game host drawable edges tile at Retina and fractional scales" {
+    assert extent(0.0, 512.0, 2.0) == 1024.0
+    assert extent(0.0, 2.5, 1.5) + extent(2.5, 5.5, 1.5) == 12.0
+    assert extent(1.0, 0.125, 1.0) == 1.0
+}
+
+test "game host renderer retries back off and saturate" {
+    let r = Reopen {}
+    r.failed(1)
+    assert r.at == 128000001
+    for _ in 0..16 { r.failed(0) }
+    assert r.at == 8192000000 && r.delay == 8192
+}

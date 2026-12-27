@@ -1,0 +1,168 @@
+namespace gamerender
+
+// The camera already contains the projected right and up axes. Invert their
+// scales to reconstruct a world ray without ever adding the camera position.
+priv const SKY_SOURCE: str = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct Camera { float4 eye, right, up, forward; };
+struct SkyVertex {
+    float4 position [[position]];
+    float3 ray;
+    float4 meta [[flat]];
+    float4 rect0 [[flat]], uv0 [[flat]], mode0 [[flat]];
+    float4 rect1 [[flat]], uv1 [[flat]], mode1 [[flat]];
+    float4 rect2 [[flat]], uv2 [[flat]], mode2 [[flat]];
+    float curve [[flat]];
+    float3 eye [[flat]];
+    float fogged [[flat]];
+};
+vertex SkyVertex horizon(uint id [[vertex_id]], constant Camera &c [[buffer(1)]],
+                         constant float4 *p [[buffer(3)]], constant float4 &when [[buffer(4)]]) {
+    float time = when.x;
+    float2 xy = float2((id<<1)&2, id&2)*2-1;
+    float3 r = c.right.xyz, u = c.up.xyz;
+    SkyVertex o;
+    o.position = float4(xy,0,1);
+    o.ray = c.forward.xyz + r*(xy.x/dot(r,r)) + u*(xy.y/dot(u,u));
+    o.meta = p[0];
+    o.curve = when.y;
+    o.eye = c.eye.xyz;
+    o.fogged = when.z;
+    o.rect0=p[1]; o.uv0=p[2]; o.mode0=p[3];
+    o.rect1=p[4]; o.uv1=p[5]; o.mode1=p[6];
+    o.rect2=p[7]; o.uv2=p[8]; o.mode2=p[9];
+    o.uv0.zw = fract(o.uv0.zw*time) + o.mode0.xy;
+    o.uv1.zw = fract(o.uv1.zw*time) + o.mode1.xy;
+    o.uv2.zw = fract(o.uv2.zw*time) + o.mode2.xy;
+    return o;
+}
+constexpr sampler linearSky(address::clamp_to_edge, filter::linear);
+float3 environment(texture2d<float> atlas, float2 pixel, float3 d, float side) {
+    float3 a = abs(d);
+    float2 st, tile;
+    if (a.x >= max(a.y,a.z)) {
+        st = float2(d.x > 0 ? -d.y : d.y, -d.z)/a.x;
+        tile = float2(d.x > 0 ? 0 : 1,0);
+    } else if (a.y >= a.z) {
+        st = float2(d.y > 0 ? d.x : -d.x, -d.z)/a.y;
+        tile = d.y > 0 ? float2(2,0) : float2(0,1);
+    } else {
+        st = float2(-d.y,d.z > 0 ? d.x : -d.x)/a.z;
+        tile = float2(d.z > 0 ? 1 : 2,1);
+    }
+    float2 uv = clamp(st*.5f+.5f,.5f/side,1-.5f/side);
+    return atlas.sample(linearSky,(tile+uv)*side*pixel).rgb;
+}
+float3 cloud(texture2d<float> atlas, float2 pixel, float3 base, float2 tc,
+             float4 rect, float4 uv, float4 mode) {
+    float2 coord = tc*uv.xy + uv.zw;
+    float2 pos = mode.w > 0 ? clamp(coord*rect.zw,float2(.5f),rect.zw-.5f) : fract(coord)*rect.zw;
+    float4 layer = atlas.sample(linearSky,(rect.xy+pos)*pixel);
+    if (mode.z == 1) return saturate(base + layer.rgb);
+    if (mode.z == 2) return mix(base,layer.rgb,layer.a);
+    return layer.rgb;
+}
+fragment float4 firmament(SkyVertex o [[stage_in]], device const float4 *data [[buffer(2)]], texture2d<float> atlas [[texture(0)]]) {
+    float2 pixel = 1.0f/float2(atlas.get_width(),atlas.get_height());
+    float3 rgb = 0;
+    if (o.meta.x > 0) rgb = environment(atlas,pixel,o.ray,o.meta.x);
+    if (o.meta.z > 0) {
+        // Intersect the id Tech cloud shell, then use its angular texture coordinates.
+        float3 d = normalize(o.ray);
+        float radius = 4096, outer = radius + o.meta.y;
+        float z = radius*d.z;
+        float distance = sqrt(z*z + outer*outer - radius*radius) - z;
+        float2 tc = acos(clamp(d.xy*(distance/outer),-1.0f,1.0f));
+        rgb = cloud(atlas,pixel,rgb,tc,o.rect0,o.uv0,o.mode0);
+        if (o.meta.z > 1) rgb = cloud(atlas,pixel,rgb,tc,o.rect1,o.uv1,o.mode1);
+        if (o.meta.z > 2) rgb = cloud(atlas,pixel,rgb,tc,o.rect2,o.uv2,o.mode2);
+    }
+    if (o.fogged > 0) {
+        // Quake III fogs the sky behind a fog volume too. Ray lengths are depths here.
+        for (uint i=0;i<as_type<uint>(data[1].w);++i) {
+            float3 inv=1/select(o.ray,float3(1.e-6f),abs(o.ray)<1.e-6f);
+            float3 a=(data[3+3*i].xyz-o.eye)*inv, b=(data[4+3*i].xyz-o.eye)*inv, lo=min(a,b), hi=max(a,b);
+            float from=max(0.f,max(lo.x,max(lo.y,lo.z))), to=min(hi.x,min(hi.y,hi.z));
+            rgb=mix(rgb,data[5+3*i].xyz,sqrt(saturate((to-from)/data[5+3*i].w)));
+        }
+    }
+    return float4(o.curve == 1 ? rgb : pow(saturate(rgb),o.curve),1);
+}
+"#
+
+@derive(Copy) struct Sky { pipeline: mac.Obj, atlas: mac.Obj, params: mac.Obj, start: f64, curve: f32 = 1.0 }
+
+fn close_sky(s: Sky) needs { mac.Sys } {
+    mac.Sys.release(s.params)
+    mac.Sys.release(s.atlas)
+    mac.Sys.release(s.pipeline)
+}
+
+// Compatibility with existing maps. Only the synthetic six-vertex cube
+// faces have every component of every corner exactly +/-16384.
+fn legacy_sky(bytes: [u8], start: u64, end: u64) -> bool {
+    if end - start != 192 { return false }
+    for v in 0..6 {
+        for axis in 0..3 {
+            let bits = std.bytes.load_u32_le(bytes, start + v * 32 + axis * 4)
+            if (bits & 0x7fffffff) != 0x46800000 { return false }
+        }
+    }
+    true
+}
+
+fn open_sky(device: mac.Obj, dir: str) -> Option<Sky> needs { mac.Sys, Metal } {
+    let id = mac.read_text(Metal.leaf(mac.text(dir)))
+    let root = "$dir/../sky"
+    let .Some(file) = Metal.text(mac.Sys.c_string(), mac.text("$root/$id.sky"), 4, 0) else { return .None }
+    let words: Vec<str> = mac.read_text(file).split(" ")
+    if words.len() != 3 { return .None }
+    let w = std.num.parse_u64(words[0]) ?? 0
+    let h = std.num.parse_u64(words[1]) ?? 0
+    if w == 0 || h == 0 || w > 16384 || h > 16384 { return .None }
+    let key = words[2]
+    let .Some(data) = uplink.atlas_bytes("$root/$key.rgba", w * h * 4) else { return .None }
+    let .Some(info) = Metal.data(Metal.data_class(), mac.text("$root/$id.params")) else { return .None }
+    if mac.Sys.length(info) != 160 { return .None }
+    let bytes = Vec.filled(160, 0u8)
+    let _ = mac.Sys.copy_out(mut bytes, Metal.bytes(info), mac.size(160))
+    let err = mac.Out { raw: 0 }
+    let .Some(lib) = game_library(device,SKY_SOURCE,mut err) else { return .None }
+    defer mac.Sys.release(lib)
+    let d = mac.Sys.new(mac.Sys.c_pipeline())
+    defer mac.Sys.release(d)
+    let .Some(v) = mac.Sys.function(lib, mac.text("horizon")) else { return .None }
+    defer mac.Sys.release(v)
+    let .Some(f) = mac.Sys.function(lib, mac.text("firmament")) else { return .None }
+    defer mac.Sys.release(f)
+    mac.Sys.set_vertex(d, v)
+    mac.Sys.set_fragment(d, f)
+    mac.Sys.set_format(mac.Sys.slot(mac.Sys.attachments(d), 0), 80)
+    Metal.depth_format(d, 252)
+    let .Some(pipe) = mac.Sys.pipeline(device, d, mut err) else { return .None }
+    let desc = mac.Sys.describe_texture(mac.Sys.c_texture(), 70, w, h, false)
+    mac.Sys.set_usage(desc, 1)
+    mac.Sys.set_storage(desc, 0)
+    let .Some(atlas) = mac.Sys.texture(device, desc) else { mac.Sys.release(pipe); return .None }
+    let .Some(params) = mac.Sys.buffer(device, bytes, 160, 0) else {
+        mac.Sys.release(atlas); mac.Sys.release(pipe); return .None
+    }
+    mac.Sys.fill(atlas, mac.Region { x: 0, y: 0, z: 0, w, h, d: 1 }, 0, data, w * 4)
+    .Some(Sky { pipeline: pipe, atlas, params, start: Metal.sky_time(),
+        // Enemy Territory's display ramp, as on the walls below.
+        curve: if id_game(dir) == 2 { 0.769231 } else { 1.0 } })
+}
+
+fn draw_sky(s: Sky, e: mac.Obj, mut scratch: std.bytes.Bytes, fogged: bool) needs { mac.Sys, Metal } {
+    scratch.clear()
+    scratch.push_u32_le((Metal.sky_time() - s.start).to_f32().to_bits())
+    scratch.push_u32_le(s.curve.to_bits())
+    scratch.push_u32_le((if fogged { 1.0f32 } else { 0.0 }).to_bits())
+    scratch.push_u32_le(0)
+    mac.Sys.use_pipeline(e, s.pipeline)
+    mac.Sys.vertex_buffer(e, s.params, 0, 3)
+    mac.vertex_bytes(e, scratch, 16, 4)
+    mac.Sys.use_texture(e, .Some(s.atlas), 0)
+    mac.Sys.draw(e, 3, 0, 3, 1, 0)
+}

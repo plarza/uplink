@@ -1,0 +1,237 @@
+namespace gamerender
+
+// cg_flamethrower.c. The nozzle drops a puff of burning fuel every eight units
+// at 1200 a second. Friction stops it within half a second, it swells to a
+// ball, bounces off what it meets and burns out after 2.125 seconds.
+priv const LIFE: f32 = 2125.0
+priv const BLUE: f32 = 108.0
+priv const GAP: f64 = 0.006666667
+
+@derive(Copy)
+struct EtFuel {
+    owner: u16, x: f32, y: f32, z: f32, dx: f32, dy: f32, dz: f32
+    speed: f32 = 1200.0, size: f32 = 1.0, most: f32 = 140.0, turn: f32 = 0.0, born: f64, drag: f64
+}
+@derive(Copy)
+struct EtNozzle { owner: u16, x: f32, y: f32, z: f32, dx: f32, dy: f32, dz: f32, last: f64, seen: bool = true }
+struct EtFlames { fuel: Vec<EtFuel> = [], nozzles: Vec<EtNozzle> = [], time: f64 = 0.0 }
+
+// Spawn what the last frame missed, along the path the nozzle took since.
+fn EtFlames.spray(mut f: EtFlames, n: EtNozzle, now: f64, luck: f32, turn: f32) {
+    let old = n
+    old.last = now-GAP
+    for i in 0..f.nozzles.len() { if f.nozzles[i].owner == n.owner { old = f.nozzles[i]; f.nozzles[i] = n; f.nozzles[i].last = old.last } }
+    if now-old.last > 0.25 { old = n; old.last = now-GAP }
+    let span = std.f64.max(0.000001,now-old.last)
+    let at = old.last+GAP
+    let k = 0u64
+    while at <= now && k < 50 && f.fuel.len() < 1024 {
+        let t = ((at-old.last)/span).to_f32()
+        let (dx,dy,dz) = (old.dx+(n.dx-old.dx)*t,old.dy+(n.dy-old.dy)*t,old.dz+(n.dz-old.dz)*t)
+        let l = std.f32.max(0.001,std.f32.sqrt(dx*dx+dy*dy+dz*dz))
+        let odd = luck*(k.to_f32()+1.0)*7.31
+        f.fuel.push(EtFuel { owner: n.owner, x: old.x+(n.x-old.x)*t, y: old.y+(n.y-old.y)*t, z: old.z+(n.z-old.z)*t,
+            dx: dx/l, dy: dy/l, dz: dz/l, most: 140.0+60.0*(odd-odd.to_u64().to_f32()), turn: turn+k.to_f32()*2.4, born: at, drag: at })
+        k += 1
+        at += GAP
+    }
+    let known = false
+    for i in 0..f.nozzles.len() { if f.nozzles[i].owner == n.owner { f.nozzles[i].last = at-GAP; known = true } }
+    if !known { let fresh = n; fresh.last = at-GAP; f.nozzles.push(fresh) }
+}
+
+fn EtFlames.burn(mut f: EtFlames, world: Option<wire.Terrain>, now: f64) {
+    let dt = std.f64.clamp(now-f.time,0.0,0.25).to_f32()
+    f.time = now
+    f.fuel.retain { c => now-c.born < 2.125 }
+    for c in mut f.fuel {
+        let lived = ((now-c.born)*1000.0).to_f32()
+        let step = std.f32.min(dt,std.f32.max(0.0,lived*0.001))
+        if now-c.drag > 0.05 { c.speed = std.f32.max(60.0,c.speed-2400.0*(now-c.drag).to_f32()); c.drag = now }
+        c.size = std.f32.min(c.most,c.size+step*1000.0*(if lived < BLUE { 140.0/LIFE } else { c.most/LIFE/0.3 }))
+        let left = c.speed*step
+        let ray = wire.GameShot { x: c.x, y: c.y, z: c.z, vx: c.dx*left, vy: c.dy*left, vz: c.dz*left }
+        if world is .Some(t) {
+            if t.cs_surface(ray) is .Some(hit) {
+                let dot = c.dx*hit.vx+c.dy*hit.vy+c.dz*hit.vz
+                c.x = hit.x; c.y = hit.y; c.z = hit.z
+                c.dx -= 2.0*dot*hit.vx; c.dy -= 2.0*dot*hit.vy; c.dz -= 2.0*dot*hit.vz
+                c.speed *= 0.5*(0.25+0.375*(dot+1.0))
+                continue
+            }
+        }
+        c.x += ray.vx; c.y += ray.vy; c.z += ray.vz
+    }
+    // Neighbours of one stream that have run together burn as one.
+    let kept = 0u64
+    for i in 0..f.fuel.len() {
+        let c = f.fuel[i]
+        if kept > 0 && now-c.born > 0.0216 {
+            let o = f.fuel[kept-1]
+            let (x,y,z) = (c.x-o.x,c.y-o.y,c.z-o.z)
+            let near = (0.1+0.9*((now-c.born)*1000.0).to_f32()/LIFE)*c.size*0.35
+            if o.owner == c.owner && x*x+y*y+z*z < near*near && std.f32.abs(c.size-o.size) < 40.0 &&
+               std.f64.abs(c.born-o.born) < 0.1 && c.dx*o.dx+c.dy*o.dy+c.dz*o.dz > 0.99 { continue }
+        }
+        f.fuel[kept] = c
+        kept += 1
+    }
+    f.fuel.truncate(kept)
+}
+
+// One light for each stream, at the weight of its fire.
+fn EtFlames.light(f: EtFlames, mut out: Vec<[f32;7]>) {
+    for n in f.nozzles {
+        let (x,y,z,w): (f32,f32,f32,f32) = (0.0,0.0,0.0,0.0)
+        for c in f.fuel { if c.owner == n.owner { x += c.x*c.size; y += c.y*c.size; z += c.z*c.size; w += c.size } }
+        if w == 0.0 || out.len() >= 48 { continue }
+        let t = f.time*20.0
+        let k = std.f32.min(2.0,std.f32.clamp(w,80.0,500.0)*(1.0+0.2*(std.f64.sin(t)*std.f64.cos(t*1.163)).to_f32())*0.005)
+        out.push([x/w,y/w,z/w,320.0,k,0.603922*k,0.207843*k])
+    }
+}
+
+fn EtEffects.torch(mut f: EtEffects, players: [wire.GamePlayer], local: u16, eye: Pose, world: Option<wire.Terrain>) needs { Metal } {
+    let now = Metal.sky_time()
+    for n in mut f.flames.nozzles { n.seen = false }
+    for p in players {
+        if p.health == 0 || p.weapon != 7 || p.flags&4 == 0 { continue }
+        let mine = p.id == local
+        let (yaw,pitch) = if mine { (eye.yaw,eye.pitch) } else { (p.yaw,p.pitch) }
+        let (cy,sy) = (Metal.cos(yaw*DEG),Metal.sin(yaw*DEG))
+        let (cp,sp) = (Metal.cos(pitch*DEG),Metal.sin(pitch*DEG))
+        let (x,y,z,at): (f32,f32,f32,(f32,f32,f32)) = if mine { (eye.x,eye.y,eye.z,if f.ports.len() > 7 { f.ports[7] } else { (30.0,-10.0,-8.0) }) }
+            else { (p.x,p.y,p.z+(if p.armor&1 != 0 { 12.0 } else if p.flags&2 != 0 { 30.0 } else { 46.0 }),(36.0,-6.0,0.0)) }
+        let o = et_place(cy,sy,cp,sp,at)
+        let (luck,turn) = (f.roll(),f.roll()*6.283)
+        f.flames.spray(EtNozzle { owner: p.id, x: x+o.0, y: y+o.1, z: z+o.2, dx: cy*cp, dy: sy*cp, dz: sp, last: now },now,luck,turn)
+        for n in mut f.flames.nozzles { if n.owner == p.id { n.seen = true } }
+    }
+    f.flames.burn(world,now)
+    f.flames.nozzles.retain { n => n.seen || now-n.last < 2.125 }
+}
+
+fn EtFlames.draw(f: EtFlames, mut b: std.bytes.Bytes, e: mac.Obj, now: f64) needs { mac.Sys } {
+    // Oldest first, so the blue jet ends up over its own fire.
+    for c in f.fuel {
+        let lived = ((now-c.born)*1000.0).to_f32()
+        if lived <= 21.6 { continue }
+        let frame = std.f32.clamp((lived-21.6)/(LIFE-21.6)*45.0,0.0,44.0).to_u64()+23
+        vector(mut b,c.x,c.y,c.z,std.f32.max(6.0,c.size*0.5)/1.481)
+        vector(mut b,1.481,0.0,0.0,0.0)
+        vector(mut b,(frame%16).to_f32()*64.0,(frame/16).to_f32()*64.0,c.turn,3.0)
+        vector(mut b,1.0,1.0,1.0,1.0)
+        if b.len() == 4096 { flush_fx(mut b,e) }
+    }
+    for n in f.nozzles {
+        if !n.seen { continue }
+        let (px,py,pz) = (n.x,n.y,n.z)
+        let tip = false
+        let i = f.fuel.len()
+        while i > 0 {
+            i -= 1
+            let c = f.fuel[i]
+            if c.owner != n.owner { continue }
+            let lived = ((now-c.born)*1000.0).to_f32()
+            if lived > 150.0 { break }
+            // The pilot flame reaches as far as fuel 36 ms old.
+            if !tip && lived >= 33.0 {
+                tip = true
+                let noz = ((now*20.0).to_u64()+(now*20.0).to_u64()/2)%8+10
+                vector(mut b,n.x,n.y,n.z,1.25)
+                vector(mut b,c.x,c.y,c.z,1.0)
+                vector(mut b,(noz%8).to_f32()*128.0,320.0+(noz/8).to_f32()*128.0,0.0,-3.0)
+                vector(mut b,1.0,1.0,1.0,1.0)
+                if b.len() == 4096 { flush_fx(mut b,e) }
+            }
+            let (x,y,z) = (c.x-px,c.y-py,c.z-pz)
+            if x*x+y*y+z*z < 256.0 { continue }
+            let q = lived/1.3
+            let alpha = std.f32.clamp(if q < 21.6 { q/21.6 } else if q < 102.6 { 1.0 } else { 1.0-(q-102.6)/5.4 },0.0,1.0)
+            if alpha > 0.0 {
+                vector(mut b,px,py,pz,std.f32.max(0.5,std.f32.min(c.size*0.25,c.most*0.125)))
+                vector(mut b,c.x,c.y,c.z,1.0)
+                vector(mut b,256.0,576.0,0.0,-9.0)
+                vector(mut b,alpha,alpha,alpha,alpha)
+                if b.len() == 4096 { flush_fx(mut b,e) }
+            }
+            px = c.x; py = c.y; pz = c.z
+        }
+    }
+    flush_fx(mut b,e)
+}
+
+// CG_RenderSmokeGrenadeSmoke. Ten puffs a second drift out of the canister at
+// 78 units a second, swell as they go and are gone after 320.
+@derive(Copy)
+struct EtHaze { x: f32, y: f32, z: f32, dx: f32, dy: f32, dz: f32, far: f32 = 0.0 }
+struct EtSmokes { puffs: Vec<EtHaze> = [], due: f32 = 0.0, time: f64 = 0.0 }
+
+fn EtEffects.haze(mut f: EtEffects, shots: [wire.GameShot], world: Option<wire.Terrain>, now: f64) {
+    let dt = std.f64.clamp(now-f.smokes.time,0.0,0.25).to_f32()
+    f.smokes.time = now
+    let step = 78.0*dt
+    f.smokes.due += dt*10.0
+    let fresh = f.smokes.due.to_u64()
+    f.smokes.due -= fresh.to_f32()
+    for a in shots {
+        if a.weapon != 28 || a.id != 0 { continue }
+        let rise: f32 = 32.0
+        if world is .Some(t) { rise *= t.ray(a.x,a.y,a.z+1.0,0.0,0.0,32.0) }
+        for _ in 0..fresh {
+            let turn = f.roll().to_f64()*6.283185307179586
+            let up = f.spread()
+            let flat = std.f32.sqrt(1.0-up*up)
+            if f.smokes.puffs.len() < 512 {
+                f.smokes.puffs.push(EtHaze { x: a.x, y: a.y, z: a.z+rise, dx: std.f64.cos(turn).to_f32()*flat, dy: std.f64.sin(turn).to_f32()*flat, dz: up*0.5 })
+            }
+        }
+    }
+    for p in mut f.smokes.puffs {
+        p.far += step
+        if world is .Some(t) {
+            // It stops against a wall, and one that starts against it never forms.
+            if t.ray(p.x,p.y,p.z,p.dx*step,p.dy*step,p.dz*step) < 1.0 { if p.far < 24.0 { p.far = 1024.0 }; continue }
+        }
+        p.x += p.dx*step; p.y += p.dy*step; p.z += p.dz*step
+    }
+    f.smokes.puffs.retain { p => p.far <= 320.0 }
+}
+
+fn EtSmokes.draw(s: EtSmokes, mut b: std.bytes.Bytes, e: mac.Obj) needs { mac.Sys } {
+    for p in s.puffs {
+        vector(mut b,p.x,p.y,p.z,8.0+0.625*p.far)
+        vector(mut b,1.0,0.0,0.0,0.0)
+        vector(mut b,0.0,320.0,0.0,-1.0)
+        vector(mut b,0.35,0.35,0.35,0.8*std.f32.min(1.0,(320.0-p.far)/64.0))
+        if b.len() == 4096 { flush_fx(mut b,e) }
+    }
+    flush_fx(mut b,e)
+}
+
+test "ET smoke fills out in four seconds and thins when the canister is spent" {
+    let f = EtEffects {}
+    let can = [wire.GameShot { weapon: 28 }]
+    let now: f64 = 1.0
+    f.smokes.time = now
+    for _ in 0..512u64 { now += 0.015625; f.haze(can,.None,now) }
+    let n = f.smokes.puffs.len()
+    assert n >= 40 && n <= 42
+    for _ in 0..272u64 { now += 0.015625; f.haze([],.None,now) }
+    assert f.smokes.puffs.is_empty()
+}
+
+test "ET flame flies out, stops short, swells and burns away" {
+    let f = EtFlames {}
+    let n = EtNozzle { owner: 1, x: 0.0, y: 0.0, z: 0.0, dx: 1.0, dy: 0.0, dz: 0.0, last: 0.0 }
+    let now: f64 = 1.0
+    for _ in 0..64u64 { now += 0.015625; f.spray(n,now,0.5,0.0); f.burn(.None,now) }
+    assert f.fuel.len() > 8 && f.fuel.len() < 128
+    let c = f.fuel[0]
+    assert c.x > 250.0 && c.x < 480.0 && c.size > 50.0 && c.speed == 60.0
+    let lights: Vec<[f32;7]> = []
+    f.light(mut lights)
+    assert lights.len() == 1 && lights[0][4] > 1.0
+    for _ in 0..160u64 { now += 0.015625; f.burn(.None,now) }
+    assert f.fuel.is_empty()
+}

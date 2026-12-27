@@ -2,7 +2,7 @@
 namespace wire
 
 /// This release of the app and the server.
-pub const RELEASE: str = "0.3.3"
+pub const RELEASE: str = "0.4.0"
 /// The protocol they speak.
 pub const VERSION: u32 = 2
 pub const PORT: u16 = 9987
@@ -152,6 +152,12 @@ pub enum Up {
     DropFile { channel: u32, path: str }
     MakeFolder { channel: u32, path: str }
     Health { client: u16 }
+    Play { map: u16 }
+    PlayAs { map: u16, skin: u8 }
+    /// Before the first game: which game data this app has.
+    Pack { id: u64 }
+    /// Typed inside a match, `side` with the key for one's own side.
+    GameSay { text: str, side: bool }
 }
 
 @derive(bind.Pack, Copy, Eq)
@@ -189,6 +195,31 @@ pub enum Down {
     Stored { job: u32 }
     JobFailed { job: u32, why: str }
     Health { client: u16, health: Health }
+    /// After Welcome the server sends one entry per player, then only changes.
+    Playing { id: u16, map: u16 }
+    GameDenied { map: u16, why: str }
+    /// After Welcome: whether there are maps, and the pack they belong to, or 0 when that is not known.
+    Games { ready: bool, pack: u64 }
+    /// Typed by someone in this match, `dead` when they were.
+    GameSaid { from: u16, map: u16, text: str, side: bool, dead: bool }
+}
+
+/// The first eight bytes of a pack's digest, from its hexadecimal text. 0 is no pack.
+pub fn pack_id(digest: [u8]) -> u64 {
+    if digest.len() < 16 { return 0 }
+    let id: u64 = 0
+    for i in 0..16u64 {
+        let b = digest[i]
+        let v: u64 = if b >= 48 && b <= 57 { b.to_u64() - 48 } else if b >= 97 && b <= 102 { b.to_u64() - 87 } else { return 0 }
+        id = (id << 4) | v
+    }
+    id
+}
+pub fn pack_name(id: u64) -> str {
+    if id == 0 { return "(none)" }
+    let out = ""
+    for i in 0..16u64 { let v = (id >> ((15 - i) * 4)) & 15; out.push("0123456789abcdef"[v..v + 1]) }
+    out
 }
 
 pub fn pack<T: bind.Pack>(x: T) -> Vec<u8> {

@@ -1,0 +1,66 @@
+namespace uplinkd
+
+fn timing_player(game: u8, w: u8) -> Fighter {
+    let f = Fighter { p: wire.GamePlayer { id: 1 }, b: wire.Body { x: 0.0, y: 0.0, z: 0.0 }, cmd: wire.GameInput {}, score: 0 }
+    f.equip(game,[w])
+    move f
+}
+
+test "weapon timing lightning carries fractional ticks and cannot bank idle time" {
+    let f = timing_player(0,6)
+    for _ in 0..80 {
+        let now = f.ready
+        assert f.discharge(0,now,64,gun(0,6))
+    }
+    assert f.ready == 512 && f.rounds[6] == 20
+    assert f.discharge(0,1024,64,gun(0,6))
+    assert f.ready == 1030
+}
+
+test "weapon timing pistol needs release and rejects mode switches during reload" {
+    let f = timing_player(1,2)
+    f.cmd.buttons = 64
+    f.actions(1,1)
+    assert f.discharge(1,1,64,gun(1,2))
+    f.actions(1,32)
+    assert !f.discharge(1,32,64,gun(1,2))
+    f.cmd.buttons = 0
+    f.actions(1,33)
+    assert f.discharge(1,34,64,gun(1,2))
+    f.start_reload(1,64)
+    f.pressed = 128
+    f.actions(1,65)
+    assert !f.alternate() && f.reload == 410
+    assert !f.reloading(1,410,0) && f.rounds[2] == 12
+}
+
+test "weapon timing ET launch commits on tap and Sten cools while holstered" {
+    let f = timing_player(2,5)
+    f.actions(2,1)
+    assert !f.et_attack(1,64,gun(2,5))
+    assert !f.et_attack(96,0,gun(2,5))
+    assert f.et_attack(97,0,gun(2,5)) && f.rounds[5] == 3
+    f.equip(2,[12])
+    for n in 512..1024u64 {
+        f.actions(2,n)
+        if n >= f.ready {
+            assert f.discharge(2,n,64,gun(2,12))
+            if f.ready == n+256 { break }
+        }
+    }
+    assert f.timing.sten_heat >= 1200*128
+    f.equip(2,[1])
+    for n in 1024..1536u64 { f.actions(2,n) }
+    assert f.timing.sten_heat == 0
+    assert firing_gun(2,11,128).damage == 30 && gun(2,11).damage == 15
+}
+
+test "weapon timing TFC double shells load and discharge together" {
+    let f = timing_player(3,3)
+    f.rounds[3] = 0
+    f.start_reload(3,1)
+    assert f.reloading(3,61,64)
+    assert !f.reloading(3,62,64) && f.rounds[3] == 2
+    assert f.discharge(3,65,64,gun(3,3)) && f.rounds[3] == 0
+    assert !f.discharge(3,256,64,gun(3,3))
+}

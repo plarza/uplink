@@ -1,0 +1,771 @@
+namespace gamerender
+
+// Enemy Territory's own sprites, sized and timed as in cg_weapons.c,
+// cg_particles.c and cg_localents.c. The server is the only source of events.
+const ET_FX: str = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct View { float4 eye, right, up, forward; };
+// at.xyz half size, end.xyz (streak end or surface normal) and shape, uv origin span turn blend, tint
+struct Instance { float4 at, end, cell, tint; };
+struct Varying { float4 clip [[position]]; float2 uv; float4 tint; float blend [[flat]]; float nearPlane [[clip_distance]]; };
+vertex Varying et_sprite(uint v [[vertex_id]], uint i [[instance_id]], constant Instance *instances [[buffer(0)]],
+                         constant View &c [[buffer(1)]]) {
+    Instance b = instances[i];
+    float2 q = float2(v&1,(v>>1)&1)*2-1;
+    float3 right = normalize(c.right.xyz), up = normalize(c.up.xyz), p = b.at.xyz;
+    float2 uv = q*float2(.5f,-.5f)+.5f;
+    if (b.end.w == 0) {
+        float s = sin(b.cell.z), k = cos(b.cell.z);
+        q.x *= b.end.x;
+        p += b.at.w*(right*(q.x*k-q.y*s)+up*(q.x*s+q.y*k));
+    } else if (b.end.w == 4) {
+        // RB_RenderFlare: 40/640 of a 4:3 screen, and more up close. Over the
+        // world whatever its depth, and under the gun.
+        float3 to = p-c.eye.xyz;
+        float z = dot(to,c.forward.xyz), half_ = 2*(.0625f*b.at.w+8/max(z,1.f))*4/3;
+        Varying o = {};
+        o.nearPlane = z-1;
+        o.clip = float4(dot(to,c.right.xyz)+q.x*half_*c.eye.w*z,dot(to,c.up.xyz)+q.y*half_*z,.6f*z,z);
+        o.uv = (b.cell.xy+.5f+uv*127)/1024;
+        o.tint = b.tint;
+        o.blend = 8;
+        return o;
+    } else if (b.end.w == 1) {
+        // CG_DrawTracer: a quad along the line, square to the eye.
+        float3 line = b.end.xyz-p;
+        float3 side = cross(line,p-c.eye.xyz);
+        side *= b.at.w/max(length(side),.001f);
+        p += line*(q.x*.5f+.5f)+side*q.y;
+        uv = float2(q.x*.5f+.5f,q.y*.5f+.5f);
+        if (b.cell.w == -3) uv.x = 1-uv.x;  // the nozzle's hot end is on the right
+    } else {
+        float3 n = b.end.xyz, a = normalize(cross(n,abs(n.z)<.9f ? float3(0,0,1) : float3(1,0,0))), d = cross(n,a);
+        float s = sin(b.cell.z), k = cos(b.cell.z);
+        p += b.at.w*(a*(q.x*k-q.y*s)+d*(q.x*s+q.y*k));
+    }
+    float3 delta = p-c.eye.xyz;
+    float z = dot(delta,c.forward.xyz);
+    Varying o;
+    o.nearPlane = z-1;
+    // polygonOffset: a mark lies on what is drawn, which is not quite what was hit.
+    o.clip = float4(dot(delta,c.right.xyz),dot(delta,c.up.xyz),b.end.w == 2 ? .51f : .5f,z);
+    float span = b.cell.w < 0 ? 128 : 64;
+    o.uv = (b.cell.xy+.5f+uv*(span-1))/1024;
+    o.tint = b.tint;
+    o.blend = abs(b.cell.w);
+    return o;
+}
+// at.xyz and first vertex, pitch yaw roll, light.
+struct Case { float4 at, turn, light; };
+vertex Varying et_case(uint v [[vertex_id]], uint i [[instance_id]], constant Case *cases [[buffer(0)]],
+                       constant View &c [[buffer(1)]], constant packed_float3 *shells [[buffer(2)]]) {
+    Case b = cases[i];
+    constant float *m = reinterpret_cast<constant float *>(shells)+5*(v+uint(b.at.w));
+    float big = b.turn.w > 0 ? b.turn.w : 1;
+    float3 s = sin(b.turn.xyz), k = cos(b.turn.xyz);
+    float3 a0 = float3(k.x*k.y,k.x*s.y,-s.x);
+    float3 a1 = float3(s.z*s.x*k.y-k.z*s.y,s.z*s.x*s.y+k.z*k.y,s.z*k.x);
+    float3 a2 = float3(k.z*s.x*k.y+s.z*s.y,k.z*s.x*s.y-s.z*k.y,k.z*k.x);
+    float3 delta = b.at.xyz+(m[0]*a0+m[1]*a1+m[2]*a2)*big-c.eye.xyz;
+    float z = dot(delta,c.forward.xyz);
+    Varying o;
+    o.nearPlane = z-1;
+    o.clip = float4(dot(delta,c.right.xyz),dot(delta,c.up.xyz),.5f,z);
+    uint cell = b.light.w > 0 ? uint(b.light.w) : 6;
+    o.uv = (float2(cell%8*128,320+cell/8*128)+.5f+fract(float2(m[3],m[4]))*127)/1024;
+    o.tint = float4(b.light.rgb/max(1.f,max3(b.light.r,b.light.g,b.light.b)),1);
+    o.blend = 1;
+    return o;
+}
+// CG_RainParticleRender and CG_SnowParticleRender. The drop is written once,
+// when it forms, and falls here on its own until it lands.
+struct Drop { float4 at, drift, rest; };
+vertex Varying et_fall(uint v [[vertex_id]], uint i [[instance_id]], device const Drop *drops [[buffer(0)]],
+                       constant View &c [[buffer(1)]], constant float4 &sky [[buffer(2)]]) {
+    Drop b = drops[i];
+    float t = sky.x-b.at.w, tall = b.drift.w, weight = b.rest.y, ground = b.rest.x;
+    bool snow = sky.y == 2;
+    float3 dir = normalize(b.drift.xyz), p = b.at.xyz+b.drift.xyz*t, from = p;
+    if (snow) {
+        from.x += 24*(1-dir.z)*sin(p.z*.015625f*weight);
+        from.y += 24*(1-dir.z)*cos((p.z+p.y)*.015625f*weight);
+    }
+    float len = tall;
+    if (from.z <= ground) { len = tall-ground+from.z; from += dir*(len-tall); }
+    Varying o = {};
+    o.blend = 1;
+    float3 up = normalize(c.up.xyz), left = -normalize(c.right.xyz);
+    float3 side = left*dot(dir,up)-up*dot(dir,left);
+    side *= rsqrt(max(dot(side,side),1.e-6f));
+    float far2 = distance_squared(p,c.eye.xyz), alpha = 1;
+    float2 st;
+    float3 at;
+    if (snow) {
+        float scale = far2 > 250000 ? 1+(far2-250000)*2.5e-6f : 1;
+        at = v == 0 ? from-dir*len*scale-side*weight*scale : v == 1 ? from-side*weight*scale : from+side*weight*scale;
+        st = float2(v == 2,v != 0);
+    } else {
+        alpha = (v == 0 ? 100.f : 200.f)/255*(far2 < 16384 ? .25f+.75f*far2/16384 : 1);
+        at = v == 0 ? from-dir*len : v == 1 ? from-side*weight : from+side*weight;
+        st = float2(v == 0 ? .5f : v == 2,v != 0);
+    }
+    float3 delta = at-c.eye.xyz;
+    float z = dot(delta,c.forward.xyz);
+    o.nearPlane = t < 0 || sky.x > b.rest.z || len <= 0 ? -1 : z-1;
+    o.clip = float4(dot(delta,c.right.xyz),dot(delta,c.up.xyz),.5f,z);
+    o.uv = ((snow ? float2(0,448) : float2(896,320))+.5f+st*127)/1024;
+    o.tint = float4(1,1,1,alpha);
+    return o;
+}
+fragment half4 et_brass(Varying in [[stage_in]], texture2d<half> art [[texture(0)]]) {
+    constexpr sampler s(filter::linear);
+    return half4(pow(saturate(art.sample(s,in.uv).rgb*half3(in.tint.rgb)),.769231h),1);
+}
+// The original blends first and brightens the finished picture after. Undo the
+// display ramp under the sprite, blend as its shader script says, put it back.
+fragment half4 et_paint(Varying in [[stage_in]], half4 under [[color(0)]], texture2d<half> art [[texture(0)]]) {
+    constexpr sampler s(filter::linear);
+    half4 t = art.sample(s,in.uv)*half4(in.tint);
+    int blend = int(in.blend+.5f);
+    // Most of a fireball's square is empty. What it does not touch costs nothing.
+    if ((blend == 2 || blend == 3 || blend == 5 || blend == 9 ? max3(t.r,t.g,t.b) : t.a) < .002h) discard_fragment();
+    half3 d = pow(under.rgb,1.3h);
+    switch (blend) {
+        case 1: d = mix(d,t.rgb,t.a); break;
+        case 2: d += t.rgb*half(in.tint.a); break;
+        case 3: d = d*(1-saturate(t.rgb))+t.rgb; break;
+        case 4: d *= 1-t.a; break;
+        case 5: d *= 1-saturate(t.rgb*half(in.tint.a)); break;
+        case 6: d *= (1-t.a)*(1+t.rgb); break;
+        case 7: d = d*(1-t.a)+t.rgb*t.a; break;
+        case 8: d += t.rgb*t.a; break;
+        case 9: d = d*(1-saturate(t.rgb))+t.rgb*t.a; break;
+    }
+    return half4(pow(saturate(d),.769231h),1);
+}
+"#
+
+priv const ET_ALPHA: f32 = 1.0
+priv const ET_ADD: f32 = 2.0
+priv const ET_SCREEN: f32 = 3.0
+priv const ET_SOOT: f32 = 4.0
+priv const ET_BURN: f32 = 5.0
+priv const ET_MARK: f32 = 6.0
+priv const ET_DENT: f32 = 7.0
+
+@derive(Copy)
+struct EtPuff {
+    x: f32, y: f32, z: f32, vx: f32 = 0.0, vy: f32 = 0.0, vz: f32 = 0.0, fall: f32 = 0.0
+    // Shape: 0 facing sprite, 1 tracer, 2 flat mark, 3 burning streak.
+    shape: u8 = 0, cell: u8 = 0, frames: u8 = 1, blend: f32 = 1.0
+    size: f32 = 1.0, end: f32 = 1.0, turn: f32 = 0.0
+    r: f32 = 1.0, g: f32 = 1.0, b: f32 = 1.0, alpha: f32 = 1.0
+    // The share of the life after which alpha falls to nothing.
+    hold: f32 = 1.0, born: u64, life: u64
+    // Width over height. The narrow ones also darken as they fade.
+    wide: f32 = 1.0
+    // Smoke that is not drawn over whoever stands in it.
+    veil: bool = false
+}
+
+/// A piece of the ranging shell on its way down, which only its smoke shows.
+struct EtEmber { x: f32, y: f32, z: f32, vx: f32, vy: f32, vz: f32, born: u64, life: u64, red: bool }
+
+struct EtEffects { art: Option<mac.Obj> = .None, pipeline: Option<mac.Obj> = .None, puffs: Vec<EtPuff> = [], seed: u32 = 1,
+    ground: Option<wire.EtGround> = .None, heard: Vec<(u8,f32,f32,f32)> = [], hint: u8 = 0, hinted: u64 = 0, spied: u64 = 0, ear: [f32;3] = [0.0,0.0,0.0]
+    metal: Option<mac.Obj> = .None, shells: Vec<u8> = [], ports: Vec<(f32,f32,f32)> = [], eject: u8 = 0, tossed: u64 = 0, seen: u64 = 0
+    shields: Vec<[f32;3]> = [], embers: Vec<EtEmber> = [], reds: Vec<u16> = [], woken: Vec<(f32,f32,u64)> = [], fumed: u64 = 0, wind: f32 = 0.0, shards: Vec<u8> = [], prints: Vec<EtPrint> = [], smokes: EtSmokes = EtSmokes {}, flames: EtFlames = EtFlames {}, lamps: Vec<EtLamp> = [], sky: EtSky = EtSky {}, cases: Vec<EtCase> = [], glows: Vec<EtGlow> = [], shade: [f32;3] = [1.0,1.0,1.0] }
+
+fn EtEffects.open(mut f: EtEffects, device: mac.Obj, dir: str) needs { mac.Sys, Metal } {
+    let .Some(data) = uplink.atlas_bytes("$dir/../et/fx.rgba",4194304) else { return }
+    let err = mac.Out { raw: 0 }
+    let .Some(lib) = game_library(device,ET_FX,mut err) else { return }
+    defer mac.Sys.release(lib)
+    let .Some(v) = mac.Sys.function(lib,mac.text("et_sprite")) else { return }
+    defer mac.Sys.release(v)
+    let .Some(p) = mac.Sys.function(lib,mac.text("et_paint")) else { return }
+    defer mac.Sys.release(p)
+    let d = mac.Sys.new(mac.Sys.c_pipeline())
+    defer mac.Sys.release(d)
+    mac.Sys.set_vertex(d,v)
+    mac.Sys.set_fragment(d,p)
+    let a = mac.Sys.slot(mac.Sys.attachments(d),0)
+    mac.Sys.set_format(a,80)
+    Metal.depth_format(d,252)
+    let .Some(pipe) = mac.Sys.pipeline(device,d,mut err) else { return }
+    let desc = mac.Sys.describe_texture(mac.Sys.c_texture(),70,1024,1024,false)
+    let .Some(t) = mac.Sys.texture(device,desc) else { mac.Sys.release(pipe); return }
+    mac.Sys.fill(t,mac.Region { x: 0,y: 0,z: 0,w: 1024,h: 1024,d: 1 },0,data,4096)
+    f.art = .Some(t); f.pipeline = .Some(pipe)
+    f.sky.open(device,lib,d,dir)
+    f.lamps = et_lamps(dir)
+    mac.Sys.set_fragment(d,p)
+    // Cartridge cases: where each gun throws them, then two models of 48 corners.
+    let .Some(cases) = uplink.atlas_bytes("$dir/../et/cases.bin",2220) else { return }
+    let .Some(cv) = mac.Sys.function(lib,mac.text("et_case")) else { return }
+    defer mac.Sys.release(cv)
+    let .Some(cp) = mac.Sys.function(lib,mac.text("et_brass")) else { return }
+    defer mac.Sys.release(cp)
+    mac.Sys.set_vertex(d,cv)
+    mac.Sys.set_fragment(d,cp)
+    let .Some(solid) = mac.Sys.pipeline(device,d,mut err) else { return }
+    f.metal = .Some(solid)
+    for i in 0..25u64 { f.ports.push((brush_float(cases,i*12),brush_float(cases,i*12+4),brush_float(cases,i*12+8))) }
+    for i in 300..2220u64 { f.shells.push(cases[i]) }
+    if uplink.atlas_bytes("$dir/../et/shards.bin",16800) is .Some(pieces) { f.shards = move pieces }
+}
+
+fn EtEffects.close(f: EtEffects) needs { mac.Sys } {
+    if f.art is .Some(t) { mac.Sys.release(t) }
+    if f.pipeline is .Some(p) { mac.Sys.release(p) }
+    if f.metal is .Some(p) { mac.Sys.release(p) }
+    if f.sky.pipeline is .Some(p) { mac.Sys.release(p) }
+    if f.sky.drops is .Some(p) { mac.Sys.release(p) }
+}
+
+fn EtEffects.ready(f: EtEffects) -> bool { f.pipeline.is_some() }
+
+fn EtEffects.roll(mut f: EtEffects) -> f32 {
+    f.seed = ((f.seed.to_u64()*1664525+1013904223)%4294967296).to_u32()
+    (f.seed>>8).to_f32()/16777216.0
+}
+fn EtEffects.spread(mut f: EtEffects) -> f32 { f.roll()*2.0-1.0 }
+priv fn EtEffects.push(mut f: EtEffects, p: EtPuff) { if f.puffs.len() < 4096 { f.puffs.push(p) } }
+
+fn ms(n: f32) -> u64 { (std.f32.max(1.0,n)*1000000.0).to_u64() }
+
+// CG_ParticleExplosion with "explode1": 23 frames, half size from start to end.
+priv fn EtEffects.blast(mut f: EtEffects, x: f32, y: f32, z: f32, v: (f32,f32,f32), life: f32, start: f32, end: f32, soot: bool, now: u64) {
+    let turn = f.spread()*3.124
+    f.push(EtPuff { x, y, z, vx: v.0, vy: v.1, vz: v.2, cell: 0, frames: 23, blend: if soot { ET_SOOT } else { ET_SCREEN },
+        alpha: if soot { 0.2 } else { 1.0 }, size: start, end, turn, born: now, life: ms(life) })
+}
+
+// CG_AddDebris: burning pieces on low gravity, each dragging a flame.
+priv fn EtEffects.debris(mut f: EtEffects, x: f32, y: f32, z: f32, n: (f32,f32,f32), speed: f32, life: f32, count: u64, now: u64) {
+    for _ in 0..count {
+        let s = speed*(1.0+0.5*f.spread())
+        let (dx,dy) = (n.0+f.spread()*0.9,n.1+f.spread()*0.9)
+        let dz = if std.f32.abs(n.2) > 0.5 { n.2*(0.2+0.8*f.roll()) } else { f.roll()*0.6 }
+        let size = 5.0+f.roll()*5.0
+        let rest = life*(1.0+0.8*f.spread())
+        f.push(EtPuff { x, y, z, vx: dx*s, vy: dy*s, vz: dz*s, fall: 320.0, shape: 3, cell: 23, frames: 45, blend: ET_ADD, size: size*0.5, end: 0.5, alpha: 0.75, hold: 0.0, born: now, life: ms(rest) })
+    }
+}
+
+// CG_AddDirtBulletParticles: a plume straight up, the rest thrown about it.
+priv fn EtEffects.plume(mut f: EtEffects, x: f32, y: f32, z: f32, n: (f32,f32,f32), speed: f32, life: f32, count: u64, loose: f32, tall: f32, wide: f32, alpha: f32, cell: u8, now: u64) {
+    for i in 0..count+1 {
+        let v = if i == 0 { (0.0f32,0.0f32,speed) } else { (n.0*f.spread()*speed*loose,n.1*f.spread()*speed*loose,n.2*f.roll()*speed) }
+        let rest = if i == 0 { life } else { life*(1.0+0.5*f.roll()) }
+        f.push(EtPuff { x, y, z, vx: v.0, vy: v.1, vz: v.2, fall: 660.0, cell, blend: ET_ALPHA, size: tall, end: tall, wide: wide/tall, alpha, hold: 0.5, born: now, life: ms(rest) })
+    }
+}
+
+/// CG_PyroSmokeTrail: a puff every 30 ms, blue for the Allies and red for the
+/// Axis, that grows for five to seven seconds and drifts with the wind.
+fn EtEffects.fume(mut f: EtEffects, x: f32, y: f32, z: f32, red: bool, now: u64) {
+    if f.wind == 0.0 { f.wind = f.spread()+0.001 }
+    let (dx,dz) = (f.roll()*0.25,f.roll())
+    let k = 65.0/std.f32.sqrt(dx*dx+f.wind*f.wind+dz*dz)
+    let r = f.roll()
+    let pale = r*0.5+0.5
+    let far = 25.0+r*110.0
+    f.push(EtPuff { x: x+f.spread()*5.0, y: y+f.spread()*5.0, z, vx: dx*k, vy: f.wind*k, vz: dz*k, cell: 128, blend: ET_ALPHA, size: 8.0, end: far+8.0, veil: true,
+        r: if red { 1.0 } else { pale }, g: pale, b: if red { pale } else { 1.0 }, alpha: 0.5, hold: 0.0, born: now, life: ms(4800.0+f.roll()*2800.0) })
+}
+
+/// Everything that trails such smoke: a marker until it goes off, a mine for the
+/// second after somebody trod on it, and the pieces of a ranging shell.
+fn EtEffects.fumes(mut f: EtEffects, shots: [wire.GameShot], players: [wire.GamePlayer], now: u64) {
+    f.reds.clear()
+    for p in players { if p.skin&15 > 5 { f.reds.push(p.id) } }
+    let steps = if f.fumed == 0 || now < f.fumed { 0 } else { std.num.min(8,(now-f.fumed)/30000000) }
+    if f.fumed == 0 || now < f.fumed || now-f.fumed > 240000000 { f.fumed = now } else { f.fumed += steps*30000000 }
+    f.woken.retain { w => now-std.num.min(now,w.2) < 60000000000 }
+    for a in shots {
+        let red = f.reds.view_of().any({ id => id == a.id })
+        if a.weapon == 18 && a.vy == wire.ET_ARMED {
+            let since = now
+            if f.woken.view_of().find_index({ w => w.0 == a.x && w.1 == a.y }) is .Some(i) { since = f.woken[i].2 } else { f.woken.push((a.x,a.y,now)) }
+            if now-since > 1000000000 { continue }
+        } else if a.weapon != 23 { continue }
+        for _ in 0..steps { f.fume(a.x,a.y,a.z,red,now) }
+    }
+    f.embers.retain { p => now-std.num.min(now,p.born) < p.life }
+    let list: Vec<(f32,f32,f32,bool)> = []
+    for p in f.embers {
+        for k in 0..steps {
+            let t = std.f32.max(0.0,(now-p.born).to_f32()*0.000000001-k.to_f32()*0.03)
+            list.push((p.x+p.vx*t,p.y+p.vy*t,p.z+p.vz*t-400.0*t*t,p.red))
+        }
+    }
+    for q in list { f.fume(q.0,q.1,q.2,q.3,now) }
+}
+
+// CG_WaterRipple: a flat ring that opens in a second, and closes in the next.
+priv fn EtEffects.ripple(mut f: EtEffects, x: f32, y: f32, z: f32, size: f32, life: f32, now: u64) {
+    f.push(EtPuff { x, y, z: z+0.125, vz: 1.0, fall: 1.0, shape: 2, cell: 149, blend: ET_ALPHA, size, end: size, hold: 0.0, born: now, life: ms(life) })
+}
+
+// P_DLIGHT_ANIM: one fireball of each blast lights 320 units about itself.
+priv fn EtEffects.shine(mut f: EtEffects, x: f32, y: f32, z: f32, v: (f32,f32,f32), life: f32, now: u64) {
+    if f.glows.len() < 32 { f.glows.push(EtGlow { x, y, z, vx: v.0, vy: v.1, vz: v.2, born: now, life: ms(life) }) }
+}
+
+priv fn EtEffects.mark(mut f: EtEffects, hit: wire.GameShot, cell: u8, size: f32, blend: f32, life: f32, now: u64) {
+    let turn = f.roll()*6.283
+    f.push(EtPuff { x: hit.x, y: hit.y, z: hit.z, vx: hit.vx, vy: hit.vy, vz: hit.vz, shape: 2, cell, blend, size, end: size, turn, hold: 1.0-1000.0/life, born: now, life: ms(life) })
+}
+
+// CG_MissileHitWall, by the weapon that went off. World effects only.
+fn EtEffects.explode(mut f: EtEffects, a: wire.GameShot, world: Option<wire.Terrain>, now: u64) {
+    let w = a.weapon
+    if w == 20 || w == 21 || w == 22 || w >= 28 || !wire.et_burst(a) { return }
+    if w == wire.ET_SHELL && a.vx == wire.ET_ARMED {
+        // artillerySpotterThink: seven pieces, up and out.
+        let red = f.reds.view_of().any({ id => id == a.id })
+        for _ in 0..7u64 {
+            let (dx,dy) = (f.spread(),f.spread())
+            let k = 1.0/std.f32.sqrt(dx*dx+dy*dy+1.0)
+            let speed = 500.0+f.roll()*500.0
+            f.embers.push(EtEmber { x: a.x, y: a.y, z: a.z, vx: dx*k*speed, vy: dy*k*speed, vz: speed, born: now, life: ms(1000.0+f.roll()*300.0), red })
+        }
+    }
+    // Bombs, shells and the marker itself all go up as a rocket does.
+    if w == 23 || w == wire.ET_BOMB || w == wire.ET_SHELL { w = 5 }
+    let (x,y,z) = (a.x,a.y,a.z)
+    if world is .Some(t) { if t.et_wet(x,y,z) {
+        // Under water nothing burns. The surface jumps instead.
+        let top = t.et_brim(x,y,z)
+        let up = (0.0f32,0.0f32,1.0f32)
+        if w == 17 || w == 5 {
+            f.ripple(x,y,top,300.0,2000.0,now)
+            let (one,two) = (400.0+f.roll()*200.0,400.0+f.roll()*600.0)
+            f.plume(x,y,top,up,one,900.0,15,0.5,512.0,128.0,0.125,133,now)
+            f.plume(x,y,top,up,two,1400.0,15,0.5,128.0,512.0,0.125,133,now)
+        } else {
+            f.ripple(x,y,top,150.0,1000.0,now)
+            if w == 8 { f.plume(x,y,top,up,900.0,1800.0,15,0.5,350.0,128.0,0.125,133,now) }
+            else { f.plume(x,y,top,up,400.0,900.0,15,0.5,256.0,128.0,0.125,133,now) }
+        }
+        return
+    } }
+    // Away from what was hit, and whether a floor within 20 units throws the fire up.
+    let (nx,ny,nz): (f32,f32,f32) = (0.0,0.0,1.0)
+    let up: f32 = 1.0
+    let scorch: f32 = if w == 17 || w == 5 { 128.0 } else if w == 8 { 96.0 } else { 64.0 }
+    if world is .Some(t) {
+        let down = wire.GameShot { x, y, z: z+20.0, vz: -40.0 }
+        if t.cs_surface(down) is .Some(hit) { up = 1.0; nx = hit.vx; ny = hit.vy; nz = hit.vz; f.mark(hit,131,scorch,ET_BURN,60000.0,now) }
+        else {
+            // Off a wall or a ceiling. Without a floor the fireballs only scatter.
+            up = 0.0
+            for v in [(24.0f32,0.0f32,0.0f32),(-24.0,0.0,0.0),(0.0,24.0,0.0),(0.0,-24.0,0.0),(0.0,0.0,24.0)] {
+                let out = wire.GameShot { x: x-v.0*0.25, y: y-v.1*0.25, z: z-v.2*0.25, vx: v.0, vy: v.1, vz: v.2 }
+                if t.cs_surface(out) is .Some(hit) { nx = hit.vx; ny = hit.vy; nz = hit.vz; f.mark(hit,131,scorch,ET_BURN,60000.0,now); break }
+            }
+        }
+    }
+    // Grass and gravel go up with it.
+    if world is .Some(t) { let kind = f.under(t,wire.GameShot { x, y, z: z+20.0, vz: -40.0 }); if kind == 3 || kind == 4 {
+        let speed = 400.0+f.roll()*200.0
+        if w == 17 || w == 5 { f.plume(x,y,z,(nx,ny,nz),speed,3000.0,10,0.5,400.0,256.0,0.25,132,now) }
+        else if w == 8 { f.plume(x,y,z,(nx,ny,nz),600.0,2000.0,10,0.5,275.0,125.0,0.25,132,now) }
+        else { f.plume(x,y,z,(nx,ny,nz),400.0,2000.0,10,0.5,200.0,75.0,0.25,132,now) }
+    } }
+    if w == 17 {
+        for _ in 0..3u64 {
+            let o = (f.spread()*150.0,f.spread()*150.0,f.spread()*150.0)
+            let v = (f.spread()*45.5,f.spread()*45.5,130.0*up+f.spread()*45.5)
+            let life = 6000.0+f.roll()*2000.0
+            let end = 400.0+f.roll()*200.0
+            f.blast(x+o.0,y+o.1,z+o.2,v,life,40.0,end,true,now)
+        }
+        for i in 0..4u64 {
+            let o = (f.spread()*100.0,f.spread()*100.0,f.spread()*100.0)
+            let s = 300.0+f.roll()*100.0
+            let v = (f.spread()*0.65*s,f.spread()*0.65*s,(up+f.spread()*0.65)*s)
+            let life = 1000.0+f.roll()*1450.0
+            let end = 400.0+f.roll()*200.0
+            f.blast(x+o.0,y+o.1,z+o.2,v,life,40.0,end,false,now)
+            if i == 0 { f.shine(x+o.0,y+o.1,z+o.2,v,life,now) }
+        }
+        let speed = 400.0+f.roll()*200.0
+        let count = 12+(f.roll()*12.0).to_u64()
+        f.debris(x,y,z,(nx,ny,nz),speed,1400.0+f.roll()*2000.0,count,now)
+    } else if w == 5 {
+        let end = 200.0+f.roll()*400.0
+        f.blast(x+nx*24.0,y+ny*24.0,z+nz*24.0,(nx*64.0,ny*64.0,nz*64.0),1600.0,20.0,end,false,now)
+        f.shine(x+nx*24.0,y+ny*24.0,z+nz*24.0,(nx*64.0,ny*64.0,nz*64.0),1600.0,now)
+        for _ in 0..4u64 {
+            let o = (f.spread()*50.0,f.spread()*50.0,f.spread()*50.0)
+            let v = (f.spread()*105.0,f.spread()*105.0,300.0*up+f.spread()*105.0)
+            let to = 260.0+f.roll()*120.0
+            f.blast(x+o.0,y+o.1,z+o.2,v,1600.0,40.0,to,false,now)
+        }
+        let speed = 400.0+f.roll()*200.0
+        f.debris(x,y,z,(nx,ny,nz),speed,1000.0+f.roll()*2000.0,5+(f.roll()*5.0).to_u64(),now)
+    } else if w == 8 {
+        let rise: f32 = 16.0
+        for _ in 0..5u64 {
+            rise += f.roll()*50.0
+            let life = 3500.0+f.roll()*250.0
+            let o = (f.spread()*24.0,f.spread()*24.0,64.0+f.spread()*24.0)
+            let end = 250.0+f.roll()*60.0
+            f.blast(x+o.0,y+o.1,z+o.2,(0.0,0.0,rise),life,10.0,end,true,now)
+        }
+        f.blast(x+nx*24.0,y+ny*24.0,z+nz*24.0,(nx*64.0,ny*64.0,nz*64.0),1000.0,20.0,300.0,false,now)
+        f.shine(x+nx*24.0,y+ny*24.0,z+nz*24.0,(nx*64.0,ny*64.0,nz*64.0),1000.0,now)
+    } else {
+        f.blast(x+nx*16.0,y+ny*16.0,z+nz*16.0,(nx*100.0,ny*100.0,nz*100.0),700.0,60.0,240.0,false,now)
+        f.shine(x+nx*16.0,y+ny*16.0,z+nz*16.0,(nx*100.0,ny*100.0,nz*100.0),700.0,now)
+        f.debris(x,y,z,(nx,ny,nz),280.0,1400.0,7+(f.roll()*2.0).to_u64(),now)
+    }
+}
+
+// CG_RocketTrail drops soot and flame every ten milliseconds of flight.
+fn EtEffects.trail(mut f: EtEffects, a: wire.GameShot, b: wire.GameShot, now: u64) {
+    let (dx,dy,dz) = (b.x-a.x,b.y-a.y,b.z-a.z)
+    let steps = std.num.min(16u64,std.num.max(1u64,(std.f32.sqrt(dx*dx+dy*dy+dz*dz)/25.0).to_u64()))
+    for i in 0..steps {
+        let t = i.to_f32()/steps.to_f32()
+        let r = f.roll()
+        if f.roll() > 0.5 { f.push(EtPuff { x: a.x+dx*t, y: a.y+dy*t, z: a.z+dz*t, cell: 23, frames: 45, blend: ET_ADD, size: 5.0, end: 7.0+r*10.0, turn: r*6.283, born: now, life: ms(100.0+r*400.0) }) }
+        f.blast(a.x+dx*t,a.y+dy*t,a.z+dz*t,(0.0,0.0,0.0),800.0+r*1500.0,5.0,12.0+r*30.0,true,now)
+    }
+}
+
+// 29 is solid, 30 is flesh, 31 is maximum range. The snapshot carries the
+// muzzle in velocity fields so spread and lag compensation agree.
+fn EtEffects.bullet(mut f: EtEffects, a: wire.GameShot, eye: (f32,f32,f32), world: Option<wire.Terrain>, now: u64) {
+    let (dx,dy,dz) = (a.x-a.vx,a.y-a.vy,a.z-a.vz)
+    let length = std.f32.sqrt(dx*dx+dy*dy+dz*dz)
+    if length < 1.0 { return }
+    let (nx,ny,nz) = (dx/length,dy/length,dz/length)
+    if a.weapon == 30 {
+        if f.roll() < 0.4 && length >= 100.0 {
+            let begin = 50.0+f.roll()*(length-60.0)
+            let end = std.f32.min(length,begin+160.0)
+            f.push(EtPuff { x: a.vx+nx*begin, y: a.vy+ny*begin, z: a.vz+nz*begin, vx: a.vx+nx*end, vy: a.vy+ny*end, vz: a.vz+nz*end, shape: 1, cell: 74, blend: ET_ADD, size: 0.8, born: now, life: 16000000 })
+        }
+        // Dust off the uniform, then blood falling away from the wound.
+        for _ in 0..10u64 {
+            let r = f.roll()
+            let s = -35.0+f.roll()*25.0
+            let shade = r*0.3+0.5
+            let v = (nx*s+f.spread()*25.0,ny*s+f.spread()*25.0,nz*s+f.spread()*25.0)
+            let turn = f.roll()*6.283
+            let life = 500.0+f.roll()*300.0
+            f.push(EtPuff { x: a.x, y: a.y, z: a.z, vx: v.0, vy: v.1, vz: v.2, cell: 128, blend: ET_ALPHA, size: 8.0, end: 13.0+r*10.0, turn, r: shade, g: shade, b: shade, alpha: 0.125, hold: 0.0, born: now, life: ms(life) })
+        }
+        for _ in 0..4u64 {
+            let s = 40.0+f.roll()*60.0
+            let v = (nx*s+f.spread()*40.0,ny*s+f.spread()*40.0,nz*s+f.roll()*60.0)
+            let turn = f.roll()*6.283
+            f.push(EtPuff { x: a.x, y: a.y, z: a.z, vx: v.0, vy: v.1, vz: v.2, fall: 400.0, cell: 130, blend: ET_ALPHA, size: 1.5, end: 3.0, turn, r: 0.6, g: 0.0, b: 0.0, alpha: 0.75, hold: 0.25, born: now, life: 512000000 })
+        }
+        return
+    }
+    // CG_SpawnTracer: 160 units of light at 4500 units a second.
+    if length >= 320.0 {
+        f.push(EtPuff { x: a.vx, y: a.vy, z: a.vz, vx: nx*4500.0, vy: ny*4500.0, vz: nz*4500.0, shape: 1, frames: 2, cell: 74, blend: ET_ADD, size: 0.8, born: now, life: ms((length-160.0)/4.5) })
+    }
+    if !wire.et_solid(a.weapon) { return }
+    let made = wire.et_material(a.weapon)
+    if made == 9 {
+        f.ripple(a.x,a.y,a.z,32.0,1000.0,now)
+        f.plume(a.x,a.y,a.z,(0.0,0.0,1.0),190.0,900.0,5,0.5,80.0,16.0,0.125,133,now)
+        return
+    }
+    let hit = wire.GameShot { x: a.x-nx*0.125, y: a.y-ny*0.125, z: a.z-nz*0.125, vx: 0.0-nx, vy: 0.0-ny, vz: 0.0-nz }
+    if world is .Some(t) {
+        let ray = wire.GameShot { x: a.x-nx*8.0, y: a.y-ny*8.0, z: a.z-nz*8.0, vx: nx*24.0, vy: ny*24.0, vz: nz*24.0 }
+        if t.cs_surface(ray) is .Some(face) { hit = face }
+    }
+    if made == 3 || made == 4 || made == 6 {
+        let n = (hit.vx,hit.vy,hit.vz)
+        if made == 6 { f.plume(hit.x,hit.y,hit.z,n,190.0,900.0,5,0.25,80.0,32.0,0.5,133,now) }
+        else { f.plume(hit.x,hit.y,hit.z,n,190.0,900.0,5,0.5,80.0,16.0,0.5,132,now) }
+    } else {
+        let grow = 1.0+f.roll()*0.5
+        let turn = f.spread()*0.52
+        f.push(EtPuff { x: hit.x+hit.vx*12.0, y: hit.y+hit.vy*12.0, z: hit.z+hit.vz*12.0, vz: 20.0, fall: -20.0, cell: 73, blend: ET_ALPHA, size: 8.0*grow, end: 16.0*grow, turn, alpha: 0.25, hold: 0.2, born: now, life: 500000000 })
+        let chips = 3+(f.roll()*6.0).to_u64()
+        for _ in 0..chips {
+            let v = ((hit.vx+f.spread())*20.0,(hit.vy+f.spread())*20.0,(hit.vz+f.spread())*20.0-20.0)
+            let life = 300.0+f.roll()*300.0
+            f.push(EtPuff { x: hit.x+hit.vx*4.0, y: hit.y+hit.vy*4.0, z: hit.z+hit.vz*4.0, vx: v.0, vy: v.1, vz: v.2, fall: 60.0, cell: 74, blend: ET_ADD, size: 0.5, end: 0.5, hold: 0.5, born: now, life: ms(life) })
+        }
+    }
+    let (ex,ey,ez) = (hit.x-eye.0,hit.y-eye.1,hit.z-eye.2)
+    if ex*ex+ey*ey+ez*ez < 147456.0 { let size = if f.roll() < 0.5 { 1.0f32 } else { 1.5 }
+        if a.weapon >= wire.ET_HIT_CLEAN { return }
+        let hole: u8 = match made { 1 | 5 => 69, 2 => 70, 8 => 71, _ => 68 }
+        f.mark(hit,hole,if made == 2 { size+0.4 } else { size },if hole == 69 { ET_DENT } else if hole == 71 { ET_ALPHA } else { ET_MARK },20000.0,now) }
+}
+
+fn History.et_bullet(mut h: History, frame: wire.GameFrame, p: wire.GamePlayer, now: u64) {
+    let eye = (p.x,p.y,p.z)
+    for q in frame.players { if q.id == h.local { eye = (q.x,q.y,q.z) } }
+    for a in frame.shots { if a.id == p.id && a.weapon >= 29 && a.weapon < wire.ET_STEP { h.et.bullet(a,eye,h.cs_world,now); return } }
+}
+
+fn draw_et_effects(mut f: EtEffects, mut b: std.bytes.Bytes, e: mac.Obj, now: u64, eye: Pose, world: Option<wire.Terrain>) needs { mac.Sys, Metal } {
+    let .Some(pipe) = f.pipeline else { return }
+    let .Some(art) = f.art else { return }
+    if f.shields.is_empty() && f.puffs.is_empty() && f.lamps.is_empty() && f.flames.fuel.is_empty() && f.prints.is_empty() && f.smokes.puffs.is_empty() && f.hint == 0 { return }
+    mac.Sys.use_pipeline(e,pipe)
+    mac.Sys.use_texture(e,.Some(art),0)
+    b.clear()
+    if world is .Some(t) {
+        for p in f.prints {
+            let .Some(hit) = t.cs_surface(wire.GameShot { x: p.x, y: p.y, z: p.z+5.0, vz: -69.0 }) else { continue }
+            let cell: f32 = if p.size == 10.0 { 384.0 } else { 512.0 }
+            vector(mut b,hit.x+hit.vx*0.125,hit.y+hit.vy*0.125,hit.z+hit.vz*0.125,p.size)
+            vector(mut b,hit.vx,hit.vy,hit.vz,2.0)
+            vector(mut b,cell,576.0,p.yaw*DEG,-5.0)
+            vector(mut b,1.0,1.0,1.0,p.fade)
+            if b.len() == 4096 { flush_fx(mut b,e) }
+        }
+    }
+    let kept: u64 = 0
+    for i in 0..f.puffs.len() {
+        let p = f.puffs[i]
+        if now < p.born || now-p.born >= p.life { continue }
+        f.puffs[kept] = p
+        kept += 1
+        let t = (now-p.born).to_f32()*0.000000001
+        let age = (now-p.born).to_f32()/p.life.to_f32()
+        let fade = if p.hold >= 1.0 || age <= p.hold { 1.0 } else { (1.0-age)/(1.0-p.hold) }
+        let size = p.size+(p.end-p.size)*age
+        // Nobody sees the fireball they are standing in.
+        if p.veil {
+            let (dx,dy,dz) = (p.x+p.vx*t-eye.x,p.y+p.vy*t-eye.y,p.z+p.vz*t-eye.z)
+            if dx*dx+dy*dy+dz*dz < p.end*p.end { continue }
+        }
+        if p.frames == 23 {
+            let (dx,dy,dz) = (p.x+p.vx*t-eye.x,p.y+p.vy*t-eye.y,p.z+p.vz*t-eye.z)
+            if dx*dx+dy*dy+dz*dz < size*size/2.25 { continue }
+        }
+        let cell = p.cell.to_u64()
+        if p.frames > 2 { cell += (age*p.frames.to_f32()).to_u64() }
+        let big = p.cell >= 128
+        if big { cell -= 128 }
+        let u = if big { (cell%8).to_f32()*128.0 } else { (cell%16).to_f32()*64.0 }
+        let v = if big { 320.0+(cell/8).to_f32()*128.0 } else { (cell/16).to_f32()*64.0 }
+        let (x,y,z) = (p.x,p.y,p.z)
+        let end = (p.vx,p.vy,p.vz)
+        if p.shape == 0 { x += p.vx*t; y += p.vy*t; z += p.vz*t-0.5*p.fall*t*t; end.0 = p.wide }
+        if p.shape == 2 && p.fall == 1.0 { size *= std.f64.sin(t.to_f64()*1.5707963267948966).to_f32() }
+        let dim = if p.wide != 1.0 { fade*fade } else { 1.0 }
+        if p.shape == 1 && p.frames == 2 {
+            x += p.vx*t; y += p.vy*t; z += p.vz*t
+            end = (x+p.vx*0.0355556,y+p.vy*0.0355556,z+p.vz*0.0355556)
+        }
+        if p.shape == 3 {
+            let s = std.f32.max(0.0,t-0.0625)
+            end = (x+p.vx*s,y+p.vy*s,z+p.vz*s-0.5*p.fall*s*s)
+            x += p.vx*t; y += p.vy*t; z += p.vz*t-0.5*p.fall*t*t
+        }
+        vector(mut b,x,y,z,size)
+        vector(mut b,end.0,end.1,end.2,if p.shape == 3 { 1.0 } else { p.shape.to_f32() })
+        vector(mut b,u,v,p.turn,if big { 0.0-p.blend } else { p.blend })
+        vector(mut b,p.r*dim,p.g*dim,p.b*dim,p.alpha*fade)
+        if b.len() == 4096 { flush_fx(mut b,e) }
+    }
+    f.puffs.truncate(kept)
+    flush_fx(mut b,e)
+    let dt = std.f32.min(0.25,(now-std.num.min(now,f.seen)).to_f32()*0.000000001)
+    f.seen = now
+    f.smokes.draw(mut b,e)
+    f.flames.draw(mut b,e,f.flames.time)
+    f.glow(world,eye,dt,mut b,e)
+    // CG_PlayerFloatSprite: 6.66 to each side, over the head.
+    for q in f.shields {
+        vector(mut b,q[0],q[1],q[2],6.66)
+        vector(mut b,1.0,0.0,0.0,0.0)
+        vector(mut b,640.0,704.0,0.0,0.0-ET_ALPHA)
+        vector(mut b,1.0,1.0,1.0,1.0)
+    }
+    f.shields.clear()
+    if f.hint != 0 {
+        // CG_DrawCursorhint: 48 of 480 across, breathing, below the crosshair.
+        let gone = (now-std.num.min(now,f.hinted)).to_f32()*0.000000002
+        if gone >= 1.0 { f.hint = 0 } else {
+            let (cy,sy) = (Metal.cos(eye.yaw*DEG),Metal.sin(eye.yaw*DEG))
+            let (cp,sp) = (Metal.cos(eye.pitch*DEG),Metal.sin(eye.pitch*DEG))
+            let k = 1.125/(eye.projection*240.0)
+            let low = 44.0*k
+            let size = (24.0+2.5+2.5*std.f64.sin((now%942477796).to_f64()*0.0000000066666667).to_f32())*k
+            vector(mut b,eye.x+1.5*cy*cp+low*sp*cy,eye.y+1.5*sy*cp+low*sp*sy,eye.z+1.5*sp-low*cp,size)
+            vector(mut b,1.0,0.0,0.0,0.0)
+            let cell = f.hint.to_u64()
+            vector(mut b,(cell%8).to_f32()*128.0,320.0+(cell/8).to_f32()*128.0,0.0,0.0-ET_ALPHA)
+            vector(mut b,1.0,1.0,1.0,1.0-gone)
+        }
+    }
+    f.glows.retain { l => now-std.num.min(now,l.born) < l.life }
+    flush_fx(mut b,e)
+}
+
+test "ET bullets leave a tracer, dust and a hole, and never a missile" {
+    provide { Metal } {
+        let h = History {}
+        let p = wire.GamePlayer { id: 1, health: 100, weapon: 3, ammo: 30 }
+        let f = wire.GameFrame { tick: 4, players: [p] }
+        h.sample(2,1,f,0)
+        f.tick = 8; f.players[0].flags = 4; f.players[0].ammo = 29
+        let a = wire.GameShot { id: 1, weapon: 29, x: 360.0, z: 64.0, vz: 64.0 }
+        f.shots.push(a)
+        h.sample(2,1,f,1)
+        assert h.shots.is_empty()
+        assert h.et.puffs[0].shape == 1 && h.et.puffs[0].vx == 4500.0
+        assert h.et.puffs[h.et.puffs.len()-1].shape == 2
+        let n = h.et.puffs.len()
+        f.tick = 12; f.shots.clear()
+        h.sample(2,1,f,2)
+        assert h.et.puffs.len() == n
+    }
+}
+
+// The first ground a thing met on its way here, for the sound of it.
+fn EtEffects.drop(mut f: EtEffects, a: wire.GameShot, b: wire.GameShot, dt: f32, world: Option<wire.Terrain>, tick: u32) {
+    if a.vx*b.vx+a.vy*b.vy >= 0.0 && !(a.vz < -64.0 && b.vz > 0.0) { return }
+    let code: u8 = match a.weapon { 9 | 20 | 23 | 24 | 28 => 32, 19 => 64, 17 => 65, 18 => 66, _ => return }
+    if code == 32 {
+        if world is .Some(t) {
+            let step = wire.GameShot { x: a.x, y: a.y, z: a.z+2.0, vx: a.vx*dt*1.5, vy: a.vy*dt*1.5, vz: a.vz*dt*1.5-8.0 }
+            match f.under(t,step) { 1 | 5 => code = 40, 2 => code = 48, 3 | 6 | 7 => code = 56, _ => {} }
+        }
+        code += (tick/4%2).to_u8()
+    }
+    f.noise(code,b.x,b.y,b.z,1408.0)
+}
+// G_CheckForCursorHints: a hand at a gun to take, rungs, and a knife at a back.
+fn EtEffects.hints(mut f: EtEffects, world: Option<wire.Terrain>, eye: Pose, players: [wire.GamePlayer], shots: [wire.GameShot], local: u16, now: u64) needs { Metal } {
+    let .Some(t) = world else { return }
+    let .Some(i) = players.find_index({ p => p.id == local }) else { return }
+    let p = players[i]
+    if p.health == 0 { f.hint = 0; return }
+    let (cp,sp) = (Metal.cos(eye.pitch*DEG),Metal.sin(eye.pitch*DEG))
+    let (dx,dy) = (Metal.cos(eye.yaw*DEG)*cp,Metal.sin(eye.yaw*DEG)*cp)
+    let found: u8 = 0
+    if p.role == 4 {
+        // CG_ScanForCrosshairEntity: somebody posing, before any wall.
+        for q in players {
+            if q.owned&wire.ET_POSING == 0 || q.health == 0 { continue }
+            let (x,y,z) = (q.x-eye.x,q.y-eye.y,q.z+36.0-eye.z)
+            let along = x*dx+y*dy+z*sp
+            let (ox,oy,oz) = (eye.x+dx*along-q.x,eye.y+dy*along-q.y,eye.z+sp*along-q.z-36.0)
+            if along > 0.0 && ox*ox+oy*oy < 400.0 && std.f32.abs(oz) < 36.0 && t.ray(eye.x,eye.y,eye.z,dx*along,dy*along,sp*along) >= 1.0 { f.spied = now }
+        }
+    }
+    if p.weapon != wire.ET_MOUNTED {
+        let body = uplink.authoritative(p)
+        wire.et_restore(mut body,p.armor)
+        if t.et_grip(body,eye.yaw,eye.pitch) is .Some(k) {
+            found = 22
+            for q in players { if q.health > 0 && q.weapon == wire.ET_MOUNTED && t.et_manned(uplink.authoritative(q)) is .Some(j) { if j == k { found = 0 } } }
+        } else if t.switch_at(wire.GameShot { x: eye.x, y: eye.y, z: eye.z, vx: dx*96.0, vy: dy*96.0, vz: sp*96.0 }).is_some() { found = 22
+        } else if t.et_doorway(wire.GameShot { x: eye.x, y: eye.y, z: eye.z, vx: dx*96.0, vy: dy*96.0, vz: sp*96.0 }) { found = 25
+        } else if p.flags&1 != 0 && t.et_climbable(wire.GameShot { x: eye.x, y: eye.y, z: eye.z, vx: dx*100.0, vy: dy*100.0, vz: sp*100.0 }) { found = 23 }
+        if p.role == 3 {
+            for a in shots {
+                if a.weapon < 17 || a.weapon > 19 || a.vz != 0.0 || !(a.vx == 0.0 || a.vx == wire.ET_ARMED) { continue }
+                let (x,y,z) = (a.x-eye.x,a.y-eye.y,a.z+8.0-eye.z)
+                let along = x*dx+y*dy+z*sp
+                if along > 0.0 && along < 72.0 && x*x+y*y+z*z-along*along < 196.0 { found = 26 }
+            }
+        }
+        if p.weapon == 1 {
+            for q in players {
+                let (x,y,z) = (q.x-eye.x,q.y-eye.y,eye.z-q.z)
+                let along = x*dx+y*dy
+                if q.id == local || q.health == 0 || along <= 0.0 || x*x+y*y > 4356.0 || z < 0.0 || z > 90.0 { continue }
+                let side = x*dy-y*dx
+                if std.f32.abs(side) < 18.0 && Metal.cos((q.yaw-eye.yaw)*DEG)*cp > 0.6 { found = 24 }
+            }
+        }
+    }
+    if found != 0 { f.hint = found; f.hinted = now }
+}
+
+// What the first face along a line is made of.
+fn EtEffects.under(f: EtEffects, t: wire.Terrain, a: wire.GameShot) -> u8 {
+    if f.ground is .Some(g) { (g.met(t,a) ?? 0)&15 } else { 0 }
+}
+fn EtEffects.noise(mut f: EtEffects, code: u8, x: f32, y: f32, z: f32, reach: f32) {
+    let (dx,dy,dz) = (x-f.ear[0],y-f.ear[1],z-f.ear[2])
+    if f.heard.len() < 16 && dx*dx+dy*dy+dz*dz < reach*reach { f.heard.push((code,x,y,z)) }
+}
+
+/// Sounds that depend on the ground, for the app to play. See uplink.et_drop.
+pub fn et_noises(mut r: Renderer) -> Vec<(u8,f32,f32,f32)> {
+    let out: Vec<(u8,f32,f32,f32)> = []
+    if std.mem.replace(mut r.fx,.None) is .Some(fx) {
+        out = std.mem.replace(mut fx.history.et.heard,[])
+        r.fx = .Some(move fx)
+    }
+    move out
+}
+
+/// The map as the effects need it: solid, water, and what its faces are made of.
+fn et_fx_world(mut f: EtEffects, dir: str) -> Option<wire.Terrain> needs { mac.Sys, Metal } {
+    let data = ahead_take("$dir/collision.bin.lzma") ?? []
+    if data.is_empty() {
+        let .Some(file) = Metal.data(Metal.data_class(),mac.text("$dir/collision.bin.lzma")) else { return .None }
+        data = uplink.decode_asset(file) catch { _ => return .None }
+    }
+    let t = wire.Terrain.new(data) catch { _ => return .None }
+    if uplink.et_file("$dir/surfaces.bin") is .Some(kinds) { f.ground = (try t.et_ground(data,kinds)).ok() }
+    if uplink.et_file("$dir/et-places.bin") is .Some(places) { let _ = try t.et_places(places) }
+    if uplink.et_file("$dir/movers.bin") is .Some(doors) { let _ = try t.load_movers(doors) }
+    .Some(move t)
+}
+
+test "ET blasts throw up earth on grass and only water under water" {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(6)
+    let planes: [(f32,f32,f32,f32);6] = [(1.0,0.0,0.0,512.0),(-1.0,0.0,0.0,512.0),(0.0,1.0,0.0,512.0),(0.0,-1.0,0.0,512.0),(0.0,0.0,1.0,0.0),(0.0,0.0,-1.0,64.0)]
+    for p in planes { for v in [p.0,p.1,p.2,p.3] { b.push_u32_le(v.to_bits()) } }
+    let t = wire.Terrain.new(b.view_of())?
+    let f = EtEffects { ground: .Some(t.et_ground(b.view_of(),[3u8,3,3,3,3,3])?) }
+    let l = std.bytes.Bytes.new()
+    l.push_u32_le(32); l.push_u32_le(6)
+    for p in [(1.0f32,0.0f32,0.0f32,512.0f32),(-1.0,0.0,0.0,-256.0),(0.0,1.0,0.0,512.0),(0.0,-1.0,0.0,512.0),(0.0,0.0,1.0,128.0),(0.0,0.0,-1.0,0.0)] { for v in [p.0,p.1,p.2,p.3] { l.push_u32_le(v.to_bits()) } }
+    t.et_places(l.view_of())?
+    let world: Option<wire.Terrain> = .Some(move t)
+    f.explode(wire.GameShot { weapon: 9, z: 2.0 },world,1)
+    assert f.puffs.view_of().any({ p => p.cell == 132 && p.size == 200.0 }) && f.puffs.view_of().any({ p => p.frames == 23 })
+    f.puffs.clear()
+    f.explode(wire.GameShot { weapon: 9, x: 384.0, z: 32.0 },world,1)
+    assert f.puffs.len() == 17 && f.puffs[0].cell == 149 && f.puffs[0].z == 128.125 && f.puffs[1].cell == 133
+    f.drop(wire.GameShot { weapon: 9, z: 4.0, vz: -256.0 },wire.GameShot { weapon: 9, z: 4.0, vz: 100.0 },0.03125,world,4)
+    assert f.heard.len() == 1 && f.heard[0].0 == 57
+}
+
+test "ET packs land quietly and grenades do not" {
+    let f = EtEffects {}
+    f.explode(wire.GameShot { weapon: 21 },.None,1)
+    assert f.puffs.is_empty()
+    f.explode(wire.GameShot { weapon: 9 },.None,1)
+    assert f.puffs.len() >= 8 && f.puffs[0].size == 60.0 && f.puffs[0].end == 240.0
+}
+
+test "ET marker smokes in its side's colour and a woken mine only for a second" {
+    let f = EtEffects {}
+    let players = [wire.GamePlayer { id: 1, skin: 9, health: 100 },wire.GamePlayer { id: 2, skin: 4, health: 100 }]
+    let shots = [wire.GameShot { id: 1, weapon: 23 },wire.GameShot { id: 2, weapon: 18, x: 512.0, vx: wire.ET_ARMED, vy: wire.ET_ARMED }]
+    f.fumes(shots,players,1000000000)
+    assert f.puffs.is_empty()
+    f.fumes(shots,players,1090000000)
+    assert f.puffs.len() == 6 && f.puffs[0].r == 1.0 && f.puffs[0].b < 1.0 && f.puffs[3].b == 1.0 && f.puffs[3].r < 1.0
+    f.puffs.clear()
+    f.fumes(shots,players,2100000000); f.fumes(shots,players,2160000000)
+    assert f.puffs.len() == 10
+    f.puffs.clear()
+    f.explode(wire.GameShot { id: 1, weapon: wire.ET_SHELL, vx: wire.ET_ARMED },.None,2160000000)
+    assert f.embers.len() == 7 && f.embers[0].red
+}

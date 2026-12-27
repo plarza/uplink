@@ -1,0 +1,244 @@
+namespace uplink
+
+// The cache key includes the digest, so a partial or older install cannot
+// replace a working version while the display thread holds its textures.
+pub fn pack_root(home: str) -> str { "$home/Fun/${PACK.2}" }
+
+priv fn pack_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) catch { _ => return false }
+    st.kind is .Dir
+}
+
+priv fn pack_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) catch { _ => return false }
+    st.kind is .File && st.len > 0
+}
+
+fn installed(home: str) -> bool needs { std.sys.Fs } {
+    let root = pack_root(home)
+    if !pack_dir("$home/Fun") || !pack_dir(root) || !pack_dir("$root/Games") { return false }
+    let marker = std.sys.Fs.lstat("$root/ready") catch { _ => return false }
+    if !(marker.kind is .File) || marker.len != PACK.2.len() { return false }
+    let digest = std.sys.Fs.read_text("$root/ready") catch { _ => return false }
+    digest == PACK.2 && pack_file("$root/Games/textures.bin") && pack_file("$root/Games/effects.z")
+}
+
+// Startup may prepare a verified local install, never initiate a download.
+priv const WARM_PACK: u64 = 2
+priv const STOP_PACK: str = "cancelled"
+priv const QUIT_PACK: str = "quitting"
+
+priv fn interrupt_pack(jobs: std.sync.Receiver<u64>) -> str {
+    let .Ok(job) = jobs.try_recv() else { return "" }
+    if job == 4 { QUIT_PACK } else { STOP_PACK }
+}
+
+priv fn transfer(jobs: std.sync.Receiver<u64>, proc: std.sys.Command) -> u8 needs { std.sys.Process } {
+    let child = std.sys.spawn_io(proc,std.sys.SpawnOptions.piped()) catch { _ => return 1 }
+    loop {
+        let why = interrupt_pack(jobs)
+        if !why.is_empty() {
+            std.sys.IoChild.abort(move child)
+            return if why == QUIT_PACK { 255 } else { 254 }
+        }
+        let done = child.wait_within(128000000) catch { _ => {
+            std.sys.IoChild.abort(move child)
+            return 1
+        } }
+        if done is .Some(status) {
+            let _ = try std.sys.IoChild.close_exit(move child)
+            if status is .Code { code } { return code }
+            return 1
+        }
+    }
+}
+
+priv fn download_pack(jobs: std.sync.Receiver<u64>, file: str, from: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let (name, length, _) = PACK
+    let url = if from.is_empty() { "https://github.com/plarza/uplink/releases/download/$PACK_TAG/$name" } else { "$from/$name" }
+    let allowed = if from.is_empty() { "=https" } else { "=http" }
+    // curl's own --retry reports success after a refused connection on macOS 27, so count here.
+    // Any new bytes earn three more tries.
+    let most: u64 = 0
+    let tries: u64 = 0
+    loop {
+        let resume = 0u64
+        if (try std.sys.Fs.lstat(file)).ok() is .Some(st) {
+            if !(st.kind is .File) || st.nlink > 1 { return "Unsafe download file." }
+            if st.len == length { return "" }
+            if st.len > length {
+                std.sys.Fs.remove(file) catch { _ => return "Could not reset the download." }
+            } else { resume = st.len }
+        }
+        let proc = std.sys.command("/usr/bin/curl")
+        proc.args = ["-q","-fsSL","--proto",allowed.clone(),"--proto-redir",allowed.clone(),"--connect-timeout","16","--max-time","1024","--speed-time","32","--speed-limit","1024","--max-filesize","$length","-o",file.clone()]
+        if resume > 0 { proc.args.push("-C"); proc.args.push("-") }
+        proc.args.push(url.clone())
+        let code = transfer(jobs,proc)
+        if code == 255 { return QUIT_PACK }
+        if code == 254 { return STOP_PACK }
+        // A server without range support gets one clean request. Keep partial
+        // bytes on transient failures, including a second interruption.
+        if code == 33 && resume > 0 {
+            std.sys.Fs.remove(file) catch { _ => return "Could not reset the download." }
+            continue
+        }
+        if code == 23 { return "Could not save the download. Check free disk space." }
+        if code == 63 { let _ = try std.sys.Fs.remove(file); return "Download exceeds the expected size." }
+        if code == 22 { return "The game files are not available right now. Try again later." }
+        let have: u64 = 0
+        if (try std.sys.Fs.lstat(file)).ok() is .Some(st) { have = st.len }
+        if code == 0 && have >= length { return "" }
+        tries = if have > most { 0 } else { tries+1 }
+        most = std.num.max(most,have)
+        if tries >= 3 { return "Download interrupted. Check your connection and retry." }
+        // A short, cancellable pause.
+        let pause = std.sys.command("/bin/sleep")
+        pause.args = ["1"]
+        let rest = transfer(jobs,pause)
+        if rest == 255 { return QUIT_PACK }
+        if rest == 254 { return STOP_PACK }
+    }
+}
+
+fn ensure_pack(home: str, from: str, jobs: std.sync.Receiver<u64>) -> str needs { std.sys.Fs, std.sys.Process, voice.Opus } {
+    if installed(home) { return "" }
+    let root = pack_root(home)
+    let work = "$root.incoming"
+    let file = "$root.upa"
+    let _ = try std.sys.Fs.create_dir_mode("$home/Fun",448)
+    if !pack_dir("$home/Fun") { return "Could not create the Fun folder." }
+    if (try std.sys.Fs.lstat("$root.lock")).ok() is .Some(st) {
+        if !(st.kind is .File) || st.nlink > 1 { return "Unsafe install lock." }
+    }
+    let lock = std.sys.Fs.open("$root.lock",.Append) catch { _ => return "Could not lock the Fun folder." }
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock,.ExclusiveNonBlocking) catch { _ => return "Another Uplink is installing Fun. Retry shortly." }
+    if installed(home) { return "" }
+    let why = download_pack(jobs,file,from)
+    if !why.is_empty() { return why }
+    let bytes = std.sys.Fs.read(file) catch { _ => return "Could not read the download." }
+    // A short response can finish successfully at the transport layer.
+    // Keep its prefix for Range retry. Only discard a complete bad copy.
+    if bytes.len() < PACK.1 { return "Download interrupted. Check your connection and free disk space, then retry." }
+    if bytes.len() != PACK.1 || wire.hex(std.crypto.sha256(bytes)) != PACK.2 {
+        let _ = try std.sys.Fs.remove(file)
+        return "Download failed verification. Retry for a fresh copy."
+    }
+    let stop = interrupt_pack(jobs)
+    if !stop.is_empty() { return stop }
+    if pack_dir(work) { let _ = try std.sys.Fs.remove_tree(work) }
+    std.sys.Fs.create_dir_mode(work,448) catch { _ => return "Could not stage the game files." }
+    defer { let _ = try std.sys.Fs.remove_tree(work) }
+    // Decode the exact bytes that passed SHA-256, without reopening a path.
+    let decoded = archive_decode(bytes)
+    bytes = []
+    let .Some(data) = move decoded else { return "Invalid game archive." }
+    if !archive_files(data,"$work/Games") { return "Could not unpack Fun. Check free disk space." }
+    if !pack_file("$work/Games/textures.bin") || !pack_file("$work/Games/effects.z") { return "Incomplete game files." }
+    expand_sounds("$work/Games")
+    std.sys.Fs.write("$work/ready",std.bytes.of_str(PACK.2)) catch { _ => return "Could not save the game." }
+    let cancelled = interrupt_pack(jobs)
+    if !cancelled.is_empty() { return cancelled }
+    if pack_dir(root) { let _ = try std.sys.Fs.remove_tree(root) }
+    std.sys.Fs.rename(work,root) catch { _ => return "Could not finish installing Fun." }
+    let _ = try std.sys.Fs.remove(file)
+    ""
+}
+
+fn pack_worker(jobs: std.sync.Receiver<u64>, home: str, from: str, audio_out: std.sync.Sink<audio.Order>, bell: mac.Obj) needs { std.sys.Fs, std.sys.Process, mac.Sys, mac.Low, voice.Opus } {
+    loop {
+        let g = jobs.recv() catch { _ => break }
+        if g == 4 { break }
+        // Arena voices load one character at a time, from the 1024th job up.
+        if g == TFC_BANK || g == ET_BANK || g == CS_BANK {
+            let data = std.sys.Fs.read("${pack_root(home)}/Games/voices/${if g == ET_BANK { "et" } else if g == CS_BANK { "cs" } else { "tfc" }}.z") catch { _ => [] }
+            let _ = audio_out.try_send(.Q3Clips { clips: voice.spot_clips(data) })
+            let _ = mac.Low.signal(bell)
+            continue
+        }
+        if g >= 1024 {
+            let data = std.sys.Fs.read("${pack_root(home)}/Games/arena/s${g-1024}.z") catch { _ => [] }
+            let _ = audio_out.try_send(.Q3Clips { clips: voice.spot_clips(data) })
+            let _ = mac.Low.signal(bell)
+            continue
+        }
+        if g != 0 && g != WARM_PACK { continue }
+        let why = if g == WARM_PACK {
+            if installed(home) { "" } else { "Game files changed. Retry to repair." }
+        } else { ensure_pack(home,from,jobs) }
+        if why == QUIT_PACK { break }
+        let fine = why.is_empty()
+        // Whoever clicked goes in now. Sounds take seconds on a busy Mac and nobody waits for them.
+        stage.tell(.Pack { why: move why })
+        if !fine { continue }
+        let root = pack_root(home)
+        let data = std.sys.Fs.read("$root/Games/effects.z") catch { _ => [] }
+        let _ = audio_out.try_send(.GameBank { clips: voice.game_clips(data) })
+        let _ = mac.Low.signal(bell)
+        expand_sounds("$root/Games")
+    }
+}
+
+fn request_pack(mut a: App, game: u64, map: u16) {
+    if game >= 4 || !a.live() || refuse_games(mut a) { return }
+    let at = a.at
+    a.conns[at].choosing = true
+    a.conns[at].title_index = game
+    a.conns[at].game_list = false
+    a.conns[at].join_after = map
+    if a.prepared || a.on_disk { return }
+    if !a.downloading {
+        a.pack_error = ""
+        a.downloading = true
+        a.pack_queue.push(0)
+    }
+}
+
+fn pack_wanted(a: App) -> bool {
+    a.live() && a.conns[a.at].choosing && !a.conns[a.at].game_list
+}
+
+fn cancel_unused_pack(mut a: App) {
+    if a.downloading && !a.pack_cancelling && !pack_wanted(a) {
+        a.pack_cancelling = true
+        a.pack_queue.push(1)
+    }
+}
+
+fn finish_pack(mut a: App, gpu: gfx.Gpu, why: str, hidden: bool) needs { mac.Sys, mac.Kit, photo.Img, std.sys.Fs, std.sys.Stdio } {
+    a.downloading = false
+    a.pack_cancelling = false
+    a.progress = 0
+    if why == STOP_PACK {
+        if pack_wanted(a) {
+            let at = a.at
+            let game = a.conns[at].title_index
+            let id = a.conns[at].join_after
+            request_pack(mut a,game,id)
+        }
+        return
+    }
+    a.pack_error = why.clone()
+    if !why.is_empty() {
+        a.on_disk = false
+        if hidden { std.sys.Stdio.eprintln("game download failed: $why") }
+        return
+    }
+    if hidden { std.sys.Stdio.eprintln("step pack ready") }
+    a.prepared = true
+    a.on_disk = true
+    a.map_device = .Some(gpu.device)
+    if !hidden {
+        let root = pack_root(a.dir)
+        for g in 0..4u64 { load_title(mut a,gpu,root,g) }
+    }
+    if a.live() {
+        let at = a.at
+        let id = a.conns[at].join_after
+        if a.conns[at].choosing && !a.conns[at].game_list && id != wire.NO_MAP && (id/256).to_u64() == a.conns[at].title_index {
+            a.conns[at].join_after = wire.NO_MAP
+            enter_lobby(mut a,id)
+        }
+    }
+}

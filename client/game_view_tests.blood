@@ -1,0 +1,118 @@
+namespace uplink
+
+test "Fun groups a map and its players without treating a player as a join" {
+    let a = scene()
+    a.conns[0].playing = [(7,275),(2,13),(3,275),(99,wire.NO_MAP)]
+    let rows = fun_rows(a.conns[0])
+    assert rows.len() == 6
+    assert rows[1] is .Lobby { map: 13,count: 1 }
+    assert rows[2] is .Player { id: 2 }
+    assert rows[3] is .Lobby { map: 275,count: 2 }
+    assert rows[4] is .Player { id: 3 }
+    assert rows[5] is .Player { id: 7 }
+}
+
+test "Ranking follows the local player at the final slot and across a live resort" {
+    let a = scene()
+    for id in 1..65u16 { a.conns[0].snapshot.players.push(wire.GamePlayer { id,kills: id.to_u32() }) }
+    assert menu_rank(a.conns[0]) == 63
+    a.conns[0].snapshot.players[0].kills = 64
+    assert menu_rank(a.conns[0]) == 0
+    a.conns[0].snapshot.players[0].deaths = 1
+    assert menu_rank(a.conns[0]) == 1
+}
+
+test "Proportional coordinate space inverts pointer positions on wide and tall windows" {
+    for b in [gfx.box(0.0,0.0,610.0,640.0),gfx.box(8.0,16.0,2048.0,1152.0)] {
+        let v = menu_space(b,640.0,480.0,true)
+        let r = v.rect(128.0,64.0,32.0,32.0)
+        let p = v.point(r.x,r.y)
+        assert std.f32.abs(p.0-128.0) < 0.001 && std.f32.abs(p.1-64.0) < 0.001 && r.w == r.h
+    }
+}
+
+test "Menu keys reach incomplete final rows without wrapping past the pack" {
+    assert menu_step(0,0,4,true) == 0
+    assert menu_step(0,23,4,false) == 0
+    assert menu_step(19,23,4,true) == 22
+    assert menu_step(22,23,4,false) == 18
+}
+
+test "Back clears pending joins and resumes the current match from any page" {
+    let a = scene()
+    request_pack(mut a,1,275)
+    menu_back(mut a.conns[0])
+    assert a.conns[0].game_list && a.conns[0].join_after == wire.NO_MAP
+    menu_back(mut a.conns[0])
+    assert !a.conns[0].choosing
+    a.conns[0].membership(1,275)
+    for page in [PAUSE,SCORES,ROSTER,MAPS,ARMORY] {
+        a.conns[0].game_menu = page
+        menu_back(mut a.conns[0])
+        assert a.conns[0].game_menu == 0 && a.conns[0].arena == 275
+    }
+}
+
+test "Fun layout joins once and returns to the active lobby locally" {
+    provide { mac.Sys } {
+        let a = scene()
+        a.prepared = true
+        a.conns[0].membership(2,13)
+        enter_lobby(mut a,13)
+        assert a.orders.len() == 1
+        assert a.orders[0] is .Say { up: .PlayAs { map: 13, skin: 70 }, .. }
+        a.conns[0].membership(1,13)
+        a.conns[0].choosing = true
+        enter_lobby(mut a,13)
+        assert !a.conns[0].choosing && a.orders.len() == 1 && a.sounds.is_empty()
+    }
+}
+
+test "Fun cold join deduplicates downloads and uses the last requested map and character" {
+    provide { mac.Sys } {
+        let a = scene()
+        enter_lobby(mut a,13)
+        enter_lobby(mut a,0)
+        assert a.orders.is_empty() && a.pack_queue.len() == 1 && a.conns[0].join_after == 0
+        request_pack(mut a,0,wire.NO_MAP)
+        assert a.conns[0].join_after == wire.NO_MAP
+        a.prepared = true
+        a.skins[0] = 23
+        enter_lobby(mut a,13)
+        assert a.orders[0] is .Say { up: .PlayAs { map: 13, skin: 23 }, .. }
+    }
+}
+
+test "Deferred tree join never flashes the title menu before membership arrives" {
+    provide { mac.Sys } {
+        let a = scene()
+        enter_lobby(mut a,13)
+        assert a.conns[0].choosing && a.conns[0].join_after == 13
+        a.prepared = true
+        a.downloading = false
+        enter_lobby(mut a,13)
+        assert !a.conns[0].choosing && a.conns[0].arena == wire.NO_MAP
+        assert a.orders.len() == 1 && a.conns[0].here() == 1 && a.sounds.is_empty()
+    }
+}
+
+test "A lobby that fills during installation cannot queue a join or displace voice" {
+    provide { mac.Sys } {
+        let a = scene()
+        for id in 2..65u16 { a.conns[0].membership(id,275) }
+        enter_lobby(mut a,275)
+        assert a.conns[0].join_after == 275
+        a.conns[0].membership(65,275)
+        let rows = fun_rows(a.conns[0])
+        assert rows.len() == 67 && rows[2] is .Lobby { map: 275, count: 64 }
+        assert rows[66] is .Player { id: 65 }
+        a.prepared = true
+        a.conns[0].join_after = wire.NO_MAP
+        enter_lobby(mut a,275)
+        assert a.orders.is_empty() && a.conns[0].game_list && a.conns[0].here() == 1
+        assert a.conns[0].denied.contains("full")
+        a.conns[0].membership(65,wire.NO_MAP)
+        enter_lobby(mut a,275)
+        assert a.orders.len() == 1
+    }
+}

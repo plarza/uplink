@@ -1,0 +1,75 @@
+namespace wire
+
+priv fn codec_lobby() -> GameFrame {
+    let f = GameFrame { tick: 1048576 }
+    for i in 0..64u64 {
+        let n = i.to_f32()
+        f.players.push(GamePlayer { id: (i+1).to_u16(), seq: 16384+i.to_u32(),
+            x: n*17.391-512.0, y: n*23.549, z: 64.0, vx: n*3.123, vy: -193.456,
+            vz: if i%4 == 0 { 153.987 } else { 0.0 }, yaw: n*5.789, pitch: n*0.913-32.0,
+            health: 100, armor: 50, kills: i.to_u32(), weapon: 5, role: 1, ammo: 32, flags: 1, owned: 38 })
+        f.items.push(GameItem { kind: 4, x: n*32.0, y: n*64.0-2048.0, z: 128.0 })
+        if i%4 == 0 { f.shots.push(GameShot { id: i.to_u16(), weapon: 5, x: n*12.765, y: -123.456, z: 64.0, vx: 821.578, vy: -321.54, vz: 77.32 }) }
+    }
+    move f
+}
+
+priv fn check_codec(f: GameFrame) {
+    let encoded = encode_frame(f)
+    let .Some(copy) = decode_frame(encoded) else { assert false; return }
+    assert std.bytes.eq(pack(f),pack(copy))
+}
+
+test "frame codec fits a full lobby with shots and pickups in three chunks" {
+    let f = codec_lobby()
+    check_codec(f)
+    let size = encode_frame(f).len()
+    assert size <= GAME_CHUNK * 3
+    assert size * 4 <= pack(f).len() * 3
+    // Different inventories, scores and motion on every player.
+    for i in 0..64u64 {
+        let p = f.players[i]
+        p.id = (9000+i*17).to_u16()
+        p.weapon = (i%28+1).to_u8()
+        p.role = (i%10+1).to_u8()
+        p.owned = 1u64 << (i%28+1)
+        p.health = (i+64).to_u16()
+        p.armor = (i*3).to_u16()
+        p.ammo = (i*5).to_u16()
+        p.flags = (i*193).to_u16()
+        p.seq += 131072
+        p.vy = i.to_f32()*3.145
+        f.players[i] = p
+    }
+    check_codec(f)
+    assert encode_frame(f).len() < pack(f).len()
+}
+
+test "frame codec preserves full width integers, signed zero and exact float payloads" {
+    check_codec(GameFrame {})
+    let p = GamePlayer { id: 65535, seq: std.u32.MAX, x: std.f32.from_bits(0x80000000),
+        y: std.f32.from_bits(1), z: std.f32.from_bits(0x7fc12345), vx: -1234.5678,
+        vy: 16.0, vz: -2048.0, yaw: 359.999, pitch: -89.99, health: 0x1234,
+        armor: 0xabcd, kills: std.u32.MAX, deaths: 90001, skin: 23, weapon: 255, role: 254, ammo: 65535,
+        flags: 65535, owned: std.u64.MAX }
+    let f = GameFrame { tick: std.u32.MAX, players: [p,p,GamePlayer {}],
+        shots: [GameShot { id: 65535, weapon: 255, x: p.y, y: p.x, z: p.z, vx: p.vx, vy: p.vy, vz: p.vz },GameShot {}],
+        items: [GameItem { kind: 255, x: p.z, y: p.x, z: p.y },GameItem {}] }
+    check_codec(f)
+    let b = encode_frame(f)
+    for n in 0..b.len() { assert decode_frame(b[0..n]).is_none() }
+    b.push(0)
+    assert decode_frame(b).is_none()
+}
+
+test "frame codec rejects unknown versions, oversized counts and reserved mask bits" {
+    let b = encode_frame(GameFrame { items: [GameItem {}] })
+    b[0] = 3
+    assert decode_frame(b).is_none()
+    b[0] = 2
+    b[6] = 255
+    assert decode_frame(b).is_none()
+    b[6] = 0
+    b[13] = 64
+    assert decode_frame(b).is_none()
+}

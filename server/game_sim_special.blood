@@ -1,0 +1,189 @@
+namespace uplinkd
+
+/// Engineer builds with secondary fire on the spanner. The server places the
+/// gun on a floor in reach, never on the far side of an intervening brush.
+struct Sentry { dispenser: bool = false, pos: wire.Body, owner: u64, id: u16, hp: u16 = 150, next: u64,
+    level: u8 = 1, shells: u16 = 25, rockets: u16 = 0, rocket_at: u64 = 0,
+    nails: u16 = 0, cells: u16 = 0, armor: u16 = 0, refill: u64 = 0, serve: u64 = 0
+    // Teleporters: 32 the way in, 33 the way out. Done is when the work ends.
+    gate: u8 = 0, state: u8 = 0, done: u64 = 0
+    front: f32 = 0.0, base: f32 = 0.0, yaw: f32 = 0.0, pitch: f32 = 0.0, fired: u32 = 0 }
+
+fn Sim.build_sentry(mut s: Sim, i: u64) { s.tfc_raise(i,17) }
+
+fn Sim.defenses(mut s: Sim) {
+    s.tfc_works_on()
+    s.sentries.retain { gun => gun.hp > 0 }
+    for j in 0..s.sentries.len() {
+        if s.sentries[j].next > s.now || s.sentries[j].done != 0 { continue }
+        if s.sentries[j].gate != 0 { s.tfc_gate(j); continue }
+        if s.sentries[j].dispenser { s.tfc_distribute(j); continue }
+        let bullets = s.sentries[j].shells != 0
+        let rockets = s.sentries[j].level == 3 && s.sentries[j].rockets > 0 && s.sentries[j].rocket_at <= s.now
+        if !bullets && !rockets { continue }
+        let b = s.sentries[j].pos
+        let owner = s.sentries[j].owner
+        let distance: f32 = 1048576.0
+        let target = s.people.len()
+        for i in 0..s.people.len() {
+            if s.people[i].score == owner || s.people[i].p.health == 0 || s.people[i].invis > s.now || s.people[i].tf.disguise != 0 || s.people[i].tf.feign != 0 { continue }
+            let p = s.people[i].b
+            p.z += 24.0
+            let d = distance2(b,p)
+            if d >= distance || s.terrain.ray(b.x,b.y,b.z,p.x-b.x,p.y-b.y,p.z-b.z) < 1.0 { continue }
+            target = i; distance = d
+        }
+        if target == s.people.len() {
+            // On watch it sweeps 45 degrees to either side.
+            let turn = ((s.now%512).to_f32()-256.0)/256.0
+            s.sentries[j].yaw = s.sentries[j].front+45.0*(2.0*std.f32.abs(turn)-1.0)
+            s.sentries[j].pitch = 0.0
+            s.sentries[j].next = s.now+13
+            continue
+        }
+        let aim = s.people[target].b
+        let (ax,ay,az) = (aim.x-b.x,aim.y-b.y,aim.z+24.0-b.z)
+        s.sentries[j].yaw = (std.f64.atan2(ay.to_f64(),ax.to_f64())*57.29577951308232).to_f32()
+        s.sentries[j].pitch = (std.f64.atan2(az.to_f64(),std.f32.sqrt(ax*ax+ay*ay).to_f64())*57.29577951308232).to_f32()
+        let level = s.sentries[j].level
+        s.sentries[j].next = s.now+if level == 1 { 26 } else { 13 }
+        if rockets && distance > 1.0 {
+            let p = s.people[target].b
+            let speed = 800.0/std.f32.sqrt(distance)
+            let shot = wire.GameShot { id: s.sentries[j].id, weapon: 6, x: b.x, y: b.y, z: b.z,
+                vx: (p.x-b.x)*speed, vy: (p.y-b.y)*speed, vz: (p.z+24.0-b.z)*speed }
+            s.missiles.push(Missile { shot, owner, damage: gun(3,6).damage, expires: s.now+256 })
+            s.sentries[j].rocket_at = s.now+384
+            s.sentries[j].rockets -= 1
+            if s.sentries[j].rockets == 10 { s.tfc_say(owner,14,0,0,0) }
+            if s.sentries[j].rockets == 0 { s.tfc_say(owner,15,0,0,0) }
+        }
+        if bullets {
+            s.sentries[j].shells -= 1
+            s.sentries[j].fired += 1
+            s.tfc_push(target,owner,b.x,b.y,b.z,16)
+            s.apply_damage(target,owner,16,28,false)
+            if s.sentries[j].shells == 20 { s.tfc_say(owner,16,0,0,0) }
+            if s.sentries[j].shells == 0 { s.tfc_say(owner,17,0,0,0) }
+        }
+    }
+}
+
+fn Sim.sentry_contact(s: Sim, shot: wire.GameShot, owner: u64, limit: f32) -> (f32,u64) {
+    let nearest = limit
+    let target = s.sentries.len()
+    for j in 0..s.sentries.len() {
+        if s.sentries[j].hp == 0 || s.sentries[j].done != 0 || (s.sentries[j].owner == owner && shot.weapon != 17) { continue }
+        let b = s.sentries[j].pos
+        let near: f32 = 0.0
+        let far = nearest
+        // A swing that misses along its line sweeps a crouched body's box.
+        let slack: f32 = if shot.weapon == 17 { 18.0 } else { 0.0 }
+        if slab(shot.x,shot.vx,b.x-16.0,b.x+16.0,mut near,mut far) &&
+           slab(shot.y,shot.vy,b.y-16.0,b.y+16.0,mut near,mut far) &&
+           slab(shot.z,shot.vz,b.z-24.0-slack,b.z-24.0+wire.tfc_tall(s.sentries[j].shape())+slack,mut near,mut far) && near < nearest {
+            nearest = near; target = j
+        }
+    }
+    (nearest,target)
+}
+
+fn Sim.hit_sentry(mut s: Sim, shot: wire.GameShot, owner: u64, limit: f32, damage: u16) -> bool {
+    let (_,target) = s.sentry_contact(shot,owner,limit)
+    if target == s.sentries.len() { return false }
+    if s.sentries[target].owner == owner {
+        s.tfc_service(target,owner)
+        return true
+    }
+    let hp = s.sentries[target].hp
+    s.sentries[target].hp = hp-std.num.min(hp,damage)
+    true
+}
+
+/// Submunitions start next tick, outside the in-place projectile compaction pass.
+fn Sim.split_grenade(mut s: Sim, m: Missile) {
+    for j in 0..4u64 {
+        let angle = j.to_f64()*1.5707963267948966+((s.now+m.owner*32)%128).to_f64()*0.04908738521234052
+        let shot = m.shot
+        shot.weapon = 19
+        shot.z += 32.0
+        shot.vx = 150.0*std.f64.cos(angle).to_f32()
+        shot.vy = 150.0*std.f64.sin(angle).to_f32()
+        shot.vz = 50.0+j.to_f32()*50.0
+        s.pending.push(Missile { shot, owner: m.owner, damage: 180, expires: s.now+256+j*32 })
+    }
+}
+
+/// Count loaded shells and explosives once. Nails, darts and tools don't
+/// contribute. A nearly empty launcher is safer than a freshly loaded one.
+priv fn Fighter.emp_payload(f: Fighter) -> u16 {
+    // Three quarters of a point a shell, one and a half a rocket or cell.
+    // Loaded rounds are safe, and so is an engineer's metal.
+    let cells = f.rounds[12]
+    (f.tf.shells*3+(f.tf.rockets+f.rounds[13]+cells)*6)/4
+}
+
+fn Sim.special_grenade(mut s: Sim, m: Missile) -> bool {
+    let a = m.shot
+    let w = a.weapon
+    if w == 23 {
+        let radius = gun(3,w).radius
+        for i in 0..s.people.len() {
+            if s.people[i].p.health == 0 { continue }
+            let b = s.people[i].b
+            let (x,y,z) = (b.x-a.x,b.y-a.y,b.z+24.0-a.z)
+            let d = std.f32.sqrt(x*x+y*y+z*z)
+            if d >= radius || s.terrain.ray(a.x,a.y,a.z,x,y,z) < 1.0 { continue }
+            let payload = s.people[i].emp_payload()
+            s.apply_damage(i,m.owner,(payload.to_f32()*(1.0-d/radius)).to_u16(),23,false)
+        }
+        for g in mut s.sentries {
+            let b = g.pos
+            let (x,y,z) = (b.x-a.x,b.y-a.y,b.z-a.z)
+            if x*x+y*y+z*z >= radius*radius || s.terrain.ray(a.x,a.y,a.z,x,y,z) < 1.0 { continue }
+            g.hp -= std.num.min(g.hp,g.shells/2+g.rockets*8)
+            g.shells = 0; g.rockets = 0
+        }
+        return true
+    }
+    if w != 22 && w != 25 { return false }
+    // Keep hazards in the projectile stream for snapshots and match cleanup.
+    // Pending avoids overwriting the active missile during in-place compaction.
+    let shot = a
+    shot.vx = 0.0; shot.vy = 0.0; shot.vz = 0.0
+    if w != 25 {
+        let floor = s.terrain.ray(a.x,a.y,a.z,0.0,0.0,-256.0)
+        if floor == 1.0 { return false }
+        shot.z += 2.0-floor*256.0
+    }
+    let life: u64 = if w == 25 { 1920 } else { 512 }
+    s.pending.push(Missile { shot, owner: m.owner, launch: s.now, expires: s.now+life, damage: 0 })
+    // Napalm also has an initial incendiary burst.
+    w != 22
+}
+
+fn Sim.field_tick(mut s: Sim, m: Missile) -> bool {
+    let a = m.shot
+    let w = a.weapon
+    if m.damage != 0 || (w != 22 && w != 25) { return false }
+    let period: u64 = if w == 25 { 96 } else { 64 }
+    if s.now >= m.expires || (s.now-m.launch)%period != 0 { return true }
+    let radius = gun(3,w).radius
+    for i in 0..s.people.len() {
+        if s.people[i].p.health == 0 { continue }
+        let b = s.people[i].b
+        let (x,y,z) = (b.x-a.x,b.y-a.y,b.z+8.0-a.z)
+        if x*x+y*y+z*z >= radius*radius || s.terrain.ray(a.x,a.y,a.z,x,y,z) < 1.0 { continue }
+        if w == 22 {
+            if s.people[i].p.role == 7 { continue }
+            s.people[i].tfc_ignite(m.owner,s.now)
+        } else {
+            // 18 s of visions, 3 s more a breath. A medic shakes them off twice as fast.
+            let (full,more): (u64,u64) = if s.people[i].p.role == 5 { (1152,192) } else { (2304,384) }
+            let trip = s.people[i].tf.trip
+            s.people[i].tf.trip = if trip > s.now { std.num.max(s.now+full,trip+more) } else { s.now+full }
+            s.apply_damage(i,m.owner,10,m.shot.weapon,false)
+        }
+    }
+    true
+}

@@ -52,6 +52,12 @@ namespace uplink
     pub height: f32
     pub tree: f32
     pub chat: f32
+    /// cl_righthand and the colour of the crosshair in Counter-Strike.
+    pub cs_left: bool = false
+    pub cs_cross: u8 = 0
+    /// cl_logofile and cl_logocolor, for Fortress too.
+    pub cs_logo: u8 = 29
+    pub cs_ink: u8 = 0
 }
 pub fn Settings.new(nick: str, secret: str) -> Settings {
     Settings {
@@ -91,6 +97,33 @@ pub fn Tab.new(room: Room, title: str) -> Tab { Tab { room, uid: "", title: titl
 pub struct Face { pub uid: str, pub stamp: u64, pub art: Option<mac.Obj> }
 
 pub struct Conn {
+    pub et_pick: u8 = 0, pub et_primary: u8 = 0, pub et_map: u16 = 514
+    pub et_filter: u32 = 0, pub et_open: bool = false
+    // Hits and shots by line of the statistics, experience, seven levels of three bits, and when the first were last asked for.
+    pub et_tally: [u32;64] = [0;64], pub et_xp: u32 = 0, pub et_levels: u32 = 0, pub et_asked: u64 = 0
+    pub playing: Vec<(u16, u16)> = []
+    pub arena: u16 = wire.NO_MAP
+    pub snapshot: wire.GameFrame = wire.GameFrame {}
+    pub game_list: bool = true
+    pub join_after: u16 = wire.NO_MAP
+    pub game_menu: u8 = 0
+    pub menu_cursor: u64 = 0
+    pub menu_screen: u64 = 0
+    pub menu_moved: bool = false
+    pub menu_x: f32 = 0.0, pub menu_y: f32 = 0.0
+    pub menu_follow: bool = true
+    pub menu_wheel: f32 = 0.0
+    pub weapon_request: u8 = 0
+    /// What the buy menu answers in the middle of the screen.
+    pub cs_said: str = ""
+    /// The line being typed in a match, and lines not yet shown.
+    pub typing: Option<Typing> = .None
+    pub heard: Vec<Heard> = []
+    pub choosing: bool = false
+    pub title_index: u64 = 0
+    pub denied: str = ""
+    /// Why this server hosts no games for this app, or empty.
+    pub closed: str = ""
     pub id: u32
     pub mark: Mark
     pub token: str
@@ -158,6 +191,29 @@ pub fn Conn.inside(c: Conn, channel: u32) -> Vec<u64> {
 // ---- The whole app ----
 
 pub struct App {
+    trial_row: Option<(u16,gfx.Box)> = .None
+    trial_input: Option<wire.GameInput> = .None
+    observe_fun: bool = false, last_fun: str = ""
+    pub skins: [u8; 4] = [wire.Q3_SARGE,1,1,1]
+    pub prepared: bool = false
+    pub downloading: bool = false
+    pub pack_cancelling: bool = false
+    pub on_disk: bool = false
+    pub progress: u64 = 0
+    pub pack_queue: Vec<u64> = []
+    pub pack_error: str = ""
+    pub menu_files: MenuFiles = MenuFiles {}
+    /// The device maps are made ready on, once their files are here, and the lobby last pointed at.
+    pub map_device: Option<mac.Obj> = .None, pub pointed: u16 = wire.NO_MAP
+    pub portraits: Vec<(u64,u64,mac.Obj)> = []
+    cs_art: CsArt = CsArt {}
+    cs_room: CsRoom = CsRoom {}
+    q3_room: Q3Room = Q3Room {}
+    tfc_room: TfcRoom = TfcRoom {}
+    cs_ears: CsEars = CsEars {}
+    et_air: EtAir = EtAir {}
+    pub viewport: Option<gfx.Box> = .None
+    pub displayed: Option<gfx.Box> = .None
     pub set: Settings
     pub conns: Vec<Conn>
     pub at: u64
@@ -179,6 +235,8 @@ pub struct App {
     pub sheets: Vec<Sheet>
     pub orders: Vec<net.Order>
     pub sounds: Vec<audio.Order>
+    /// The next letter belongs to a key that did something else.
+    pub skip_letter: bool = false
     pub shows: Vec<video.Order>
     pub jobs: Vec<stage.Do>
     /// The last thing the microphone was pointed at, so that it is told only of changes.
@@ -219,6 +277,7 @@ pub struct App {
     /// How much of the details' height they take, so that pictures can have the rest.
     pub under: f32
     /// How the lines of people looked at lately are doing.
+    ping_slot: u64 = 0
     pub pings: Vec<(u16, wire.Health)>
     /// The version that is ready to be restarted into; empty when there is none.
     pub newer: str

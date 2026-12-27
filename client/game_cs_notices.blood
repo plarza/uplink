@@ -1,0 +1,63 @@
+namespace uplink
+
+/// Notices that are neither a death nor speech: a gun picked up, its id in
+/// `sex`, and a line for the middle of the screen.
+const CS_PICKED: u8 = 253
+const CS_SAID: u8 = 254
+
+// Four deaths, the oldest making room.
+priv fn cs_make_room(mut notices: Vec<gamerender.CsNotice>) {
+    let count = 0u64
+    let first = notices.len()
+    for i in 0..notices.len() {
+        if notices[i].weapon >= CS_PICKED { continue }
+        if count == 0 { first = i }
+        count += 1
+    }
+    if count >= 4 { let _ = notices.try_remove(first) }
+}
+
+// The even skins are the counter-terrorists.
+fn cs_blue(c: Conn, id: u16) -> bool {
+    for p in c.snapshot.players { if p.id == id { return (if p.skin != 0 { p.skin } else { p.role })%2 == 0 } }
+    false
+}
+
+// A body carries who killed it and with what, however much either did since.
+fn cs_deaths(mut notices: Vec<gamerender.CsNotice>, c: Conn, old: wire.GameFrame) needs { mac.Sys } {
+    let tick = c.snapshot.tick
+    notices.retain { event => tick.wrapping_sub(event.tick) < 768 }
+    if old.players.is_empty() { return }
+    for p in c.snapshot.players {
+        if p.health != 0 { continue }
+        let .Some(i) = old.players.find_index({ q => q.id == p.id }) else { continue }
+        if old.players[i].health == 0 { continue }
+        let killer = ((p.owned>>40)&65535).to_u16()
+        let known = killer != 0 && killer != p.id
+        cs_make_room(mut notices)
+        notices.push(gamerender.CsNotice { tick, victim: game_name(c,p.id), head: p.owned&wire.CS_HEAD != 0,
+            killer_blue: cs_blue(c,killer), victim_blue: cs_blue(c,p.id),
+            killer: if known { game_name(c,killer) } else { "" }, weapon: ((p.owned>>32)&255).to_u8() })
+    }
+}
+
+/// What only the player concerned sees: a changed fire mode, an answer from the
+/// buy menu, the icon of a gun just taken.
+fn cs_told(mut notices: Vec<gamerender.CsNotice>, c: Conn, old: wire.GameFrame, mut said: str) {
+    let tick = c.snapshot.tick
+    for p in c.snapshot.players {
+        if p.id != c.you || p.health == 0 { continue }
+        let .Some(i) = old.players.find_index({ q => q.id == p.id && q.health != 0 }) else { continue }
+        let q = old.players[i]
+        if q.weapon == p.weapon && (p.flags^q.flags)&4096 != 0 && (p.weapon == 10 || p.weapon == 20) {
+            said = if p.flags&4096 != 0 { "Switched to Burst-Fire mode" } else if p.weapon == 10 { "Switched to semi-automatic" } else { "Switched to automatic" }
+        }
+        for w in 1..29u8 {
+            if wire.cs_owned(p.owned&~q.owned,w) { notices.push(gamerender.CsNotice { tick, victim: "", killer: "", weapon: CS_PICKED, sex: w }) }
+        }
+    }
+    if said.is_empty() { return }
+    notices.retain { n => n.weapon != CS_SAID }
+    notices.push(gamerender.CsNotice { tick, victim: said.clone(), killer: "", weapon: CS_SAID })
+    said = ""
+}

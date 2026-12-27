@@ -1,0 +1,214 @@
+namespace wire
+
+/// Grenades are off-hand equipment, independent of weapon selection.
+pub fn tfc_grenade(role: u8, secondary: bool) -> u8 {
+    if role == 0 || role >= 10 { return 0 }
+    if !secondary { return if role == 1 { 24 } else { 19 } }
+    match role {
+        1 => 20, 3 => 26, 4 => 21, 5 => 20, 6 => 21,
+        7 => 22, 8 => 25, 9 => 23, _ => 0,
+    }
+}
+
+pub fn tfc_limits(role: u8) -> (u16,u16) {
+    let stats: [(u16,u16); 10] = [(75,50),(90,50),(100,200),(90,120),(90,100),(100,300),(100,150),(90,100),(80,50),(50,0)]
+    if role == 0 || role > 10 { return (0,0) }
+    stats[role.to_u64()-1]
+}
+
+/// GoldSrc slots, including the gaps for weapons a class cannot carry.
+pub fn tfc_slots(role: u8) -> [u8; 8] {
+    match role {
+        1 => [1,2,0,4,0,0,0,0],
+        2 => [1,10,11,4,0,0,0,0],
+        3 => [1,2,3,0,6,0,0,0],
+        4 => [1,2,0,7,8,0,0,0],
+        5 => [18,2,3,0,5,0,0,0],
+        6 => [1,2,3,0,9,0,0,0],
+        7 => [1,2,0,12,13,0,0,0],
+        8 => [15,14,3,4,0,0,0,0],
+        9 => [17,16,3,0,0,0,0,0],
+        _ => [1,0,0,0,0,0,0,0],
+    }
+}
+
+/// Shared by prediction, server movement and the camera's stride clock.
+pub fn tfc_speed(role: u8, w: u8, buttons: u16) -> f32 {
+    let pace: f32 = match role {
+        1 => 400.0, 3 => 240.0, 4 => 280.0, 5 => 320.0,
+        6 => 230.0, 10 => 240.0, _ => 300.0,
+    }
+    if (w == 10 && buttons&64 != 0) || (w == 9 && buttons&192 != 0) { pace = 80.0 }
+    if buttons&512 != 0 { pace*0.3 } else { pace }
+}
+
+/// Resolve against the actual BSP normal, including oblique ramps. A pipe
+/// skids along the floor before settling and stays live until detonation.
+pub fn Terrain.tfc_bounce(t: Terrain, mut a: GameShot, start: GameShot) {
+    let v = xyz(start.vx,start.vy,start.vz)
+    let h = t.sweep(xyz(start.x,start.y,start.z),v.scale(1.0/128.0),0.0,0.0)
+    let impact = xyz(a.vx,a.vy,a.vz)
+    let normal = impact.dot(h.n)
+    let glide = impact.along(h.n,-normal)
+    let out = glide.scale(0.75).along(h.n,-normal*0.5)
+    a.x += h.n.x*0.125; a.y += h.n.y*0.125; a.z += h.n.z*0.125
+    if h.n.z >= 0.7 && out.dot(out) < 1024.0 {
+        a.vx = 0.0; a.vy = 0.0; a.vz = 0.0
+    } else { a.vx = out.x; a.vy = out.y; a.vz = out.z }
+}
+
+/// Buildings never move, so their velocity carries what is worth knowing in
+/// steps of 1/65536: a sentry's health and shots, a teleporter's health and
+/// state. Percent of full health, then the smaller number.
+pub fn tfc_pack(share: u64, low: u64, span: u64) -> f32 { (share*span+low%span).to_f32()/65536.0 }
+pub fn tfc_share(v: f32, span: u64) -> u64 { (v*65536.0+0.5).to_u64()/span }
+/// A building's aim and the way its base stands: 4096 and 256 steps a turn.
+pub fn tfc_stance(aim: f32, base: f32) -> f32 {
+    let (a,b) = (aim/360.0,base/360.0)
+    ((((b-std.f32.floor(b))*256.0+0.5).to_u32()%256)*4096+((a-std.f32.floor(a))*4096.0+0.5).to_u32()%4096).to_f32()/16777216.0
+}
+pub fn tfc_aim(v: f32) -> f32 { ((v*16777216.0+0.5).to_u32()%4096).to_f32()*0.087890625 }
+pub fn tfc_base(v: f32) -> f32 { ((v*16777216.0+0.5).to_u32()/4096).to_f32()*1.40625 }
+pub fn tfc_low(v: f32, span: u64) -> u64 { (v*65536.0+0.5).to_u64()%span }
+
+/// Ladders and water as PM_LadderMove, PM_WaterMove and PM_CheckWaterJump have
+/// them. Dry ground is the walk every game shares.
+pub fn Terrain.tfc_move(t: Terrain, mut b: Body, yaw: f32, pitch: f32, keys: u16, speed: f32) {
+    let f = (keys&1).to_f32()-((keys>>1)&1).to_f32()
+    let r = ((keys>>3)&1).to_f32()-((keys>>2)&1).to_f32()
+    let (jump,duck) = (keys&16 != 0,keys&32 != 0)
+    let height: f32 = if b.duck { 36.0 } else { 72.0 }
+    let normal = xyz(0.0,0.0,0.0)
+    for zone in t.cs_zones {
+        let (l,h) = (zone.lo,zone.hi)
+        if zone.water || b.x+16.0 < l.x || b.x-16.0 > h.x || b.y+16.0 < l.y || b.y-16.0 > h.y || b.z >= h.z || b.z+height <= l.z { continue }
+        if h.x-l.x < h.y-l.y { normal.x = if b.x < (l.x+h.x)*0.5 { -1.0 } else { 1.0 } }
+        else { normal.y = if b.y < (l.y+h.y)*0.5 { -1.0 } else { 1.0 } }
+        break
+    }
+    let ladder = normal.dot(normal) > 0.0 && speed > 1.0
+    let water = !ladder && t.cs_wet(b,height*0.5)
+    // Whoever pushed off flies until clear of the rungs.
+    let leaving = ladder && !b.ground && b.vx*normal.x+b.vy*normal.y > 200.0
+    let angle = yaw.to_f64()*0.017453292519943295
+    let (c,s) = (std.f64.cos(angle).to_f32(),std.f64.sin(angle).to_f32())
+    let away = ladder && b.ground && (f*c+r*s)*normal.x+(f*s-r*c)*normal.y > 0.0
+    if (!ladder && !water) || leaving || away { t.run_body(mut b,3,yaw,f,r,jump,duck,1.0/128.0,speed); return }
+    let aim = pitch.to_f64()*0.017453292519943295
+    let (level,rise) = (f*std.f64.cos(aim).to_f32(),f*std.f64.sin(aim).to_f32())
+    let v = xyz(b.vx,b.vy,b.vz)
+    if ladder {
+        let climb = std.f32.min(200.0,speed)*(if b.duck { 0.333 } else { 1.0 })
+        // Looking up or down the rungs turns pushing into climbing.
+        let dir = xyz(level*c+r*s,level*s-r*c,rise)
+        let into = dir.dot(normal)
+        if jump { v = normal.scale(270.0) }
+        else {
+            v = dir.along(normal,-into)
+            v.z -= into
+            v = v.scale(climb)
+        }
+    } else {
+        if jump { v.z = 100.0 }
+        let wish = xyz(level*c+r*s,level*s-r*c,rise).scale(speed)
+        if f == 0.0 && r == 0.0 && !jump { wish.z -= 60.0 }
+        if duck { wish.z -= speed }
+        let size = std.f32.sqrt(wish.dot(wish))
+        let quick = std.f32.sqrt(v.dot(v))
+        let kept = std.f32.max(0.0,quick*(1.0-4.0/128.0))
+        if quick > 0.0 { v = v.scale(kept/quick) }
+        let goal = std.f32.min(size,speed)*0.8
+        if goal >= 0.1 && goal > kept { v = v.along(wish,std.f32.min(goal-kept,10.0*goal/128.0)/size) }
+        // At the surface, facing a wall with room above it: out onto the edge.
+        let eyes = b.eye(3)-b.z
+        if v.z >= -180.0 && f > 0.0 && !t.cs_wet(b,eyes) {
+            let low = t.sweep(xyz(b.x,b.y,b.z+height*0.5+8.0),xyz(c*24.0,s*24.0,0.0),0.0,0.0)
+            if low.f < 1.0 && std.f32.abs(low.n.z) < 0.1 &&
+               t.sweep(xyz(b.x,b.y,b.z+height-8.0),xyz(c*24.0,s*24.0,0.0),0.0,0.0).f == 1.0 {
+                v = low.n.scale(-50.0); v.z = 225.0
+            }
+        }
+    }
+    let m = t.slide(xyz(b.x,b.y,b.z),v,16.0,height,1.0/128.0)
+    b.x = m.p.x; b.y = m.p.y; b.z = m.p.z
+    b.vx = m.v.x; b.vy = m.v.y; b.vz = m.v.z
+    b.held = jump; b.duck = duck || (b.duck && t.sweep(m.p,xyz(0.0,0.0,0.0),16.0,72.0).inside)
+    b.ground = m.v.z <= 0.0 && t.sweep(m.p,xyz(0.0,0.0,-2.0),16.0,height).n.z >= 0.7
+}
+
+/// How deep a body stands: 0 dry, 1 feet, 2 waist, 3 over the eyes.
+pub fn Terrain.tfc_depth(t: Terrain, b: Body) -> u8 {
+    if !t.cs_wet(b,1.0) { 0 } else if !t.cs_wet(b,if b.duck { 18.0 } else { 36.0 }) { 1 } else if !t.cs_wet(b,b.eye(3)-b.z) { 2 } else { 3 }
+}
+
+pub fn Terrain.tfc_rungs(t: Terrain, b: Body) -> bool {
+    for z in t.cs_zones {
+        if !z.water && b.x+16.0 >= z.lo.x && b.x-16.0 <= z.hi.x && b.y+16.0 >= z.lo.y && b.y-16.0 <= z.hi.y && b.z < z.hi.z && b.z+72.0 > z.lo.z { return true }
+    }
+    false
+}
+
+/// A building as walkers meet it, by the shape it shows and its middle, 24
+/// above the floor. A sentry's gun stands on its base, a teleporter is a step.
+pub fn tfc_tall(shape: u8) -> f32 { match shape { 17 | 29 | 30 => 69.2, 31 => 48.0, 28 => 24.0, 32 | 33 => 12.0, _ => 0.0 } }
+pub fn tfc_hull(shape: u8, x: f32, y: f32, z: f32) -> Option<Stander> {
+    let tall = tfc_tall(shape)
+    if tall == 0.0 { return .None }
+    .Some(Stander { x, y, z: z-24.0, tall, wide: 16.0 })
+}
+
+/// Room for a building: a cube of 64 units with no wall in it.
+pub fn Terrain.tfc_room(t: Terrain, x: f32, y: f32, z: f32) -> bool {
+    let h = t.sweep(xyz(x,y,z-32.0),xyz(0.0,0.0,0.0625),32.0,63.9375,STOPS_SHOT)
+    h.f >= 1.0 && !h.inside
+}
+
+/// MOVETYPE_TOSS for one tick: slide along walls, stop dead on a floor.
+pub fn Terrain.tfc_toss(t: Terrain, mut a: GameShot) {
+    let v = xyz(a.vx,a.vy,a.vz)
+    let h = t.sweep(xyz(a.x,a.y,a.z),v.scale(1.0/128.0),0.0,0.0)
+    a.x += a.vx*h.f/128.0; a.y += a.vy*h.f/128.0; a.z += a.vz*h.f/128.0
+    if h.f >= 1.0 { return }
+    a.x += h.n.x*0.125; a.y += h.n.y*0.125; a.z += h.n.z*0.125
+    if h.n.z > 0.7 { a.vx = 0.0; a.vy = 0.0; a.vz = 0.0; return }
+    let out = v.along(h.n,-v.dot(h.n))
+    a.vx = out.x; a.vy = out.y; a.vz = out.z
+}
+
+/// Leg wounds, up to six. Each one costs a tenth of the speed.
+pub fn tfc_limp(owned: u64) -> f32 { 1.0-((owned>>29)&7).to_f32()*0.1 }
+
+/// What a gassed player imagines now, one of 21 every 0.3 s and most of them
+/// nothing. Eyes, ears and balance all ask the same player clock.
+pub fn tfc_vision(before: u32, seq: u32) -> u32 {
+    if before/38 == seq/38 { return 99 }
+    ((seq/38).wrapping_mul(2654435761)>>8)%21
+}
+
+pub fn tfc_tube(w: u8) -> bool { w == 2 || w == 3 || (w >= 6 && w <= 8) }
+
+pub fn tfc_tip(role: u8) -> str {
+    match role {
+        1 => "F  Caltrops    G  Concussion    Touch a spy to reveal",
+        2 => "Hold fire to charge    Release to shoot    Right click to zoom",
+        3 => "F  Grenade    G  Nail grenade    Right click to reload",
+        4 => "Right click to detonate pipes    Hold M on the ground to plant a detpack",
+        5 => "Right click for medikit    G  Concussion    Health regenerates",
+        6 => "Hold right click to spin the cannon    G  Cluster grenade",
+        7 => "Right click for flamethrower    G  Napalm",
+        8 => "Right click with knife to hide    G  Gas grenade",
+        9 => "Right click with spanner to build    Strike sentry to repair or upgrade",
+        10 => "Crowbar only",
+        _ => "",
+    }
+}
+
+/// The shared player rig names its ten holds by a Counter-Strike weapon that
+/// uses each. games/tfcrig.py fills those slots, in order, with onehanded,
+/// shotgun, mp5, rpg, egon, autosniper, medkit, knife, crowbar and ac.
+pub fn tfc_hold(w: u8) -> u8 {
+    match w {
+        14 | 16 => 2, 2 | 3 => 16, 4 | 5 | 7 | 8 => 4, 6 | 13 => 3, 12 => 7,
+        10 | 11 => 8, 18 => 18, 15 => 13, 9 => 9, _ => 1,
+    }
+}

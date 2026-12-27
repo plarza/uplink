@@ -1,0 +1,110 @@
+/// Files a map needs that do not depend on each other, decoded together on every core
+/// before the open asks for them one by one.
+namespace gamerender
+
+priv const AHEAD: std.ffi.CStr = c"uplink.game.ahead"
+
+priv fn ahead_store() -> mac.Obj needs { mac.Sys, Metal } {
+    let host = Metal.files(Metal.files_class())
+    let old = mac.Sys.kept(host,AHEAD)
+    if old != 0 { return mac.from_id(old) }
+    let made = mac.Sys.new(Metal.cache_class())
+    mac.Sys.keep(host,AHEAD,made.id(),0x301)
+    mac.Sys.release(made)
+    mac.from_id(mac.Sys.kept(host,AHEAD))
+}
+
+/// Work is a list of items. An item is [path], or [path, file, place] for one slice
+/// of a large shape. Each leaves its bytes at the end of its own item.
+@c_fn("uplink_ahead")
+pub fn ahead_one(work: mac.Obj, index: u64) {
+    provide { mac.Sys, Metal } {
+        let pool = mac.Sys.pool_push()
+        defer mac.Sys.pool_pop(pool)
+        let item = mac.Sys.at(work,index)
+        let made: Option<Vec<u8>> = .None
+        if mac.Sys.count(item) == 3 {
+            let place = Vec.filled(16,0u8)
+            let _ = mac.Sys.copy_out(mut place,Metal.bytes(mac.Sys.at(item,2)),mac.size(16))
+            made = utx.geometry(data_part(mac.Sys.at(item,1),std.bytes.load_u64_le(place,0),std.bytes.load_u64_le(place,8)))
+        } else {
+            let path = mac.read_text(mac.Sys.at(item,0))
+            if path.ends_with(".lzma") {
+                if Metal.data(Metal.data_class(),mac.text(path)) is .Some(file) { made = (try uplink.decode_asset(file)).ok() }
+            } else if uplink.packed_image(path) is .Some(img) { made = .Some(img.pixels.clone()) }
+        }
+        if made is .Some(b) { mac.Sys.push(item,Metal.data_of(Metal.data_class(),b,b.len())) }
+    }
+}
+
+/// Decode what the map in `dir` will ask for. Anything not here is still read when it is needed.
+fn ahead(dir: str) needs { mac.Sys, Metal } {
+    let map = std.num.parse_u64(mac.read_text(Metal.leaf(mac.text(dir)))) ?? 0
+    let paths: Vec<str> = ["$dir/mesh.bin.lzma","$dir/collision.bin.lzma","$dir/../hud/${map/256}.rgba"]
+    if map < 256 { paths.push("$dir/../hud/q3.rgba") }
+    else if map < 512 { paths.push("$dir/../hud/cs.rgba"); paths.push("$dir/../hud/cs_fx.rgba") }
+    else if map < 768 { paths.push("$dir/../et/fx.rgba"); paths.push("$dir/../et/ring.rgba"); paths.push("$dir/../et/pins.rgba") }
+    else { paths.push("$dir/../hud/tfc.rgba"); paths.push("$dir/../hud/tfc_fx.rgba") }
+    if Metal.text(mac.Sys.c_string(),mac.text("$dir/../sky/$map.sky"),4,0) is .Some(file) {
+        let words: Vec<str> = mac.read_text(file).split(" ")
+        if words.len() == 3 { paths.push("$dir/../sky/${words[2].trim()}.rgba") }
+    }
+    let work = mac.Sys.new(mac.Sys.c_array())
+    defer mac.Sys.release(work)
+    // One flat list: a parallel loop inside another would run its turns in sequence.
+    let spans: Vec<(u64,u64)> = []
+    for p in paths {
+        let from = mac.Sys.count(work)
+        let parts: Vec<(u64,u64,u64,u64)> = []
+        let file: Option<mac.Obj> = .None
+        if p.ends_with(".bin.lzma") {
+            file = Metal.data(Metal.data_class(),mac.text(p))
+            if file is .Some(f) { parts = utx.slices(data_part(f,0,mac.Sys.length(f))) }
+        }
+        for i in 0..std.num.max(parts.len(),1) {
+            let item = mac.Sys.new(mac.Sys.c_array())
+            mac.Sys.push(item,mac.text(p))
+            if parts.len() > 1 {
+                if file is .Some(f) { mac.Sys.push(item,f) }
+                let place = std.bytes.Bytes.new()
+                place.push_u64_le(parts[i].0)
+                place.push_u64_le(parts[i].1)
+                mac.Sys.push(item,Metal.data_of(Metal.data_class(),place,16))
+            }
+            mac.Sys.push(work,item)
+            mac.Sys.release(item)
+            if parts.len() < 2 { break }
+        }
+        spans.push((from,mac.Sys.count(work)-from))
+    }
+    Metal.decode_all(mac.Sys.count(work),0,work,Metal.ahead_worker())
+    let store = ahead_store()
+    for i in 0..paths.len() {
+        let (from,n) = spans[i]
+        let first = mac.Sys.at(work,from)
+        if n == 1 {
+            if mac.Sys.count(first) == 2 { Metal.store(store,mac.Sys.at(first,1),mac.text(paths[i]),1) }
+            continue
+        }
+        let all = mac.Sys.new(Metal.mutable_data())
+        let whole = true
+        for k in from..from+n {
+            let item = mac.Sys.at(work,k)
+            if mac.Sys.count(item) == 4 { Metal.append(all,mac.Sys.at(item,3)) } else { whole = false }
+        }
+        if whole { Metal.store(store,all,mac.text(paths[i]),1) }
+        mac.Sys.release(all)
+    }
+}
+
+/// Bytes decoded ahead, handed over once.
+pub fn ahead_take(path: str) -> Option<Vec<u8>> needs { mac.Sys, Metal } {
+    let store = ahead_store()
+    let key = mac.text(path)
+    let .Some(data) = mac.Sys.get(store,key) else { return .None }
+    let n = mac.Sys.length(data)
+    let out = Vec.filled(n,0u8)
+    let _ = mac.Sys.copy_out(mut out,Metal.bytes(data),mac.size(n))
+    Metal.forget(store,key)
+    .Some(move out)
+}

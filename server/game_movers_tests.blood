@@ -1,0 +1,202 @@
+namespace uplinkd
+
+priv fn brush_trial(kind: u32, game: u8, hp: f32) -> Sim fails { wire.Bad } {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(0x31564d55); b.push_u32_le(1); b.push_u32_le(kind); b.push_u32_le(1)
+    b.push_u32_le(0); b.push_u32_le(0xffffffff)
+    for v in [-64.0f32,-64.0,-8.0,64.0,64.0,0.0,0.0,0.0,128.0,0.0,0.0,0.0,0.0,0.0,0.0,128.0,1.0,hp,2.0,0.0] { b.push_u32_le(v.to_bits()) }
+    let s = Sim { game, terrain: wire.Terrain.new([])? }
+    s.terrain.load_movers(b)?
+    s.spawns.push(wire.Body { x: 0.0, y: 0.0, z: 0.0, ground: true })
+    s.angles.push(0.0)
+    s.join(1)
+    move s
+}
+
+test "moving brush server carries every ruleset one unit per tick" {
+    for game in 0u8..4u8 {
+        let s = brush_trial(2,game,0.0)?
+        for n in 1..129u64 {
+            s.tick()
+            assert std.f32.abs(s.people[0].b.z-n.to_f32()) < 0.125
+        }
+        let .Some(f) = wire.decode_frame(s.snapshot()) else { assert false; return }
+        assert f.movers.len() == 1 && f.movers[0].phase == 1.0
+    }
+}
+
+test "moving brush only breaks after sufficient damage" {
+    let s = brush_trial(6,1,32.0)?
+    let shot = wire.GameShot { z: 8.0, vz: -16.0 }
+    s.strike_brush(shot,0.5,16)
+    assert !s.terrain.movers[0].state.broken
+    s.strike_brush(shot,0.5,16)
+    assert s.terrain.movers[0].state.broken
+    assert s.terrain.ray(0.0,0.0,8.0,0.0,0.0,-16.0) == 1.0
+}
+
+test "moving brush touch switches propagate once and closing doors reverse" {
+    let s = brush_trial(8,1,0.0)?
+    s.terrain.movers[0].wait = -1.0
+    s.terrain.movers[0].target = 1
+    let door = s.terrain.movers[0]
+    door.kind = 1; door.target = 0xffffffff; door.state.id = 1; door.linked = true
+    s.terrain.movers.push(door)
+    s.move_brushes()
+    assert s.terrain.movers[0].until == std.u64.MAX
+    assert s.terrain.movers[1].state.phase > 0.0
+    s.terrain.movers[1].state.phase = 0.6328125
+    s.terrain.movers[1].state.rate = -1.0/128.0
+    s.people[0].b.z = 0.5
+    s.move_brushes()
+    assert s.terrain.movers[1].state.rate > 0.0 && s.terrain.movers[1].state.phase == 0.6328125
+}
+
+test "moving brush projectile impact uses the traced tick segment" {
+    let s = brush_trial(6,0,64.0)?
+    s.people[0].b.x = 512.0
+    s.missiles.push(Missile { shot: wire.GameShot { weapon: 5, z: 8.0, vz: -1024.0 }, owner: 0, expires: 128, damage: 100 })
+    s.fly()
+    assert !s.terrain.movers[0].state.broken
+    s.fly()
+    assert s.terrain.movers[0].state.broken && s.missiles.is_empty()
+}
+
+test "bobbing brush carries its rider through a whole cycle" {
+    for game in 0u8..4u8 {
+        let s = brush_trial(9,game,0.0)?
+        s.terrain.movers[0].speed = 0.125
+        s.terrain.movers[0].wait = 0.0
+        let top = 0.0f32
+        for _ in 0..1024u64 {
+            s.tick()
+            let deck = 128.0*s.terrain.movers[0].state.phase
+            assert s.people[0].p.health > 0
+            assert std.f32.abs(s.people[0].b.z-deck) < 0.0625
+            top = std.f32.max(top,s.people[0].b.z)
+        }
+        assert top > 126.0
+        let .Some(f) = wire.decode_frame(s.snapshot()) else { assert false; return }
+        assert f.movers.len() == 1
+    }
+}
+
+test "pendulum shoves whoever has room and crushes whoever has none" {
+    let s = brush_trial(9,0,0.0)?
+    s.terrain.movers[0].speed = 0.125
+    s.terrain.movers[0].wait = 0.0
+    s.terrain.movers[0].travel = wire.xyz(128.0,0.0,0.0)
+    s.terrain.movers[0].hi = wire.xyz(64.0,64.0,64.0)
+    s.people[0].b.x = 79.5
+    s.now = 8
+    s.move_brushes()
+    let from = s.people[0].b.x
+    s.now = 16
+    s.move_brushes()
+    assert s.people[0].b.x > from && s.people[0].p.health > 0
+    // The same shove against a second solid brush.
+    let wall = s.terrain.movers[0]
+    wall.kind = 1; wall.linked = true; wall.state = wire.MoverState { id: 1, phase: 0.0 }; wall.previous = 0.0
+    wall.travel = wire.xyz(0.0,0.0,0.0)
+    wall.lo = wire.xyz(s.people[0].b.x+15.25,-64.0,-64.0); wall.hi = wire.xyz(1024.0,64.0,64.0)
+    s.terrain.movers.push(wall)
+    s.now = 48
+    s.move_brushes()
+    assert s.people[0].p.health == 0
+}
+
+// A crate 32 wide and tall whose near face is 20 from someone facing it.
+priv fn crate_trial() -> Sim fails { wire.Bad } {
+    let s = brush_trial(13,1,0.0)?
+    let m = s.terrain.movers[0]
+    m.lo = wire.xyz(20.0,-16.0,0.0); m.hi = wire.xyz(52.0,16.0,32.0); m.travel = wire.xyz(4096.0,0.0,0.0)
+    m.speed = 50.0; m.target = 1; m.reach = 16777216.0
+    s.terrain.movers[0] = m
+    for i in 1u16..3u16 { let n = m; n.kind = 14; n.target = 0xffffffff; n.state.id = i; s.terrain.movers.push(n) }
+    // Something to stand on, for both.
+    let floor = m
+    floor.kind = 6; floor.target = 0xffffffff; floor.state.id = 3; floor.travel = wire.xyz(0.0,0.0,0.0)
+    floor.lo = wire.xyz(-512.0,-512.0,-16.0); floor.hi = wire.xyz(512.0,512.0,0.0); floor.hub = wire.xyz(0.0,0.0,0.0); floor.reach = 2048.0
+    s.terrain.movers.push(floor)
+    s.people[0].b = wire.Body { x: 0.0, y: 0.0, z: 0.0, ground: true }
+    move s
+}
+
+test "a crate moves with whoever walks into it, stops when let go and at a wall" {
+    let s = crate_trial()?
+    for _ in 0..64u64 { s.tick() }
+    assert s.terrain.movers[0].shift.x == 0.0 && std.f32.abs(s.terrain.movers[0].shift.z) < 0.25
+    for n in 1u32..129u32 { s.input(1,wire.pack(wire.GameInput { seq: n, buttons: 1 })); s.tick() }
+    let far = s.terrain.movers[0].shift.x
+    assert far > 32.0
+    assert s.people[0].b.x > 16.0 && s.people[0].b.x < 20.0+far-14.0
+    for n in 129u32..257u32 { s.input(1,wire.pack(wire.GameInput { seq: n })); s.tick() }
+    let rest = s.terrain.movers[0].shift.x
+    assert rest < far+24.0
+    let wall = s.terrain.movers[3]
+    wall.state.id = 4; wall.lo = wire.xyz(rest+92.0,-64.0,0.0); wall.hi = wire.xyz(rest+108.0,64.0,64.0)
+    s.terrain.movers.push(wall)
+    for n in 257u32..769u32 { s.input(1,wire.pack(wire.GameInput { seq: n, buttons: 1 })); s.tick() }
+    assert s.terrain.movers[0].shift.x > rest+32.0 && s.terrain.movers[0].shift.x <= rest+40.25
+    let .Some(f) = wire.decode_frame(s.snapshot()) else { assert false; return }
+    assert f.movers.len() >= 1 && f.movers[0].id == 0
+}
+
+test "a crate pushed off an edge falls to the floor below" {
+    let s = crate_trial()?
+    s.terrain.movers[3].hi.x = 48.0
+    let low = s.terrain.movers[3]
+    low.state.id = 4; low.lo = wire.xyz(-512.0,-512.0,-144.0); low.hi = wire.xyz(512.0,512.0,-128.0)
+    s.terrain.movers.push(low)
+    for n in 1u32..513u32 { s.input(1,wire.pack(wire.GameInput { seq: n, buttons: 1 })); s.tick() }
+    assert std.f32.abs(s.terrain.movers[0].shift.z+128.0) < 0.5
+}
+
+test "a belt carries whoever stands on it and nobody else" {
+    let s = brush_trial(2,1,0.0)?
+    let m = s.terrain.movers[0]
+    m.kind = 6
+    s.terrain.movers[0] = m
+    m.kind = 11; m.state.id = 1; m.travel = wire.xyz(300.0,0.0,0.0)
+    s.terrain.movers.push(m)
+    s.people[0].b.z = m.hi.z
+    for _ in 0..8u64 { s.tick() }
+    let from = s.people[0].b.x
+    for _ in 0..16u64 { s.tick() }
+    assert std.f32.abs(s.people[0].b.x-from-37.5) < 1.0
+    s.people[0].b.z = 200.0; s.people[0].b.ground = false
+    let x = s.people[0].b.x
+    s.move_brushes()
+    assert s.people[0].b.x == x
+}
+
+test "moving brush that waits to be used ignores a touch and hears the key" {
+    for game in [1u8,3] {
+        let s = brush_trial(1,game,0.0)?
+        s.terrain.movers[0].flags = 256
+        for _ in 0..16u64 { s.tick() }
+        assert s.terrain.movers[0].state.phase == 0.0
+        // Looking away, then at it.
+        for (seq,pitch) in [(1u32,60.0f32),(2,-60.0)] {
+            for held in [0u16,16384] {
+                s.people[0].cmd.pitch = pitch
+                s.people[0].pressed = held
+                s.tick()
+            }
+            assert (s.terrain.movers[0].state.phase > 0.0) == (seq == 2)
+        }
+    }
+}
+
+test "a crate meets the map with both its sides" {
+    let s = brush_trial(6,1,0.0)?
+    // The brush is 128 wide around the middle; a crate 96 long and 32 wide comes along either axis.
+    let d = wire.xyz(-256.0,0.0,0.0)
+    let long = s.crate_sweep(wire.xyz(200.0,0.0,-4.0),d,48.0,16.0,8.0)
+    let short = s.crate_sweep(wire.xyz(200.0,0.0,-4.0),d,16.0,48.0,8.0)
+    assert std.f32.abs(200.0-256.0*long.f-112.0) < 0.25
+    assert std.f32.abs(200.0-256.0*short.f-80.0) < 0.25
+    // Its long side also catches what a square of the narrow one would pass by.
+    assert s.crate_sweep(wire.xyz(200.0,100.0,-4.0),d,16.0,48.0,8.0).f < 1.0
+    assert s.terrain.sweep(wire.xyz(200.0,100.0,-4.0),d,16.0,8.0).f == 1.0
+}

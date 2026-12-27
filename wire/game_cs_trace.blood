@@ -1,0 +1,48 @@
+namespace wire
+
+// Every block of the static collision is one solid cell of the original's
+// point hull. A trace that starts in solid gets out only if the cell it is in
+// opens onto space: with another solid cell behind it, SV_RecursiveHullCheck
+// gives up and reports nothing hit at all.
+priv fn Terrain.cs_cell(t: Terrain, p: Axis3) -> u64 {
+    let i = 0u64
+    while i < t.nodes.len() {
+        let b = t.nodes[i]
+        i += 1
+        if p.x < b.lo.x || p.x > b.hi.x || p.y < b.lo.y || p.y > b.hi.y || p.z < b.lo.z || p.z > b.hi.z {
+            if b.end == 0 { i = b.first }
+            continue
+        }
+        if b.end == 0 || b.stops&STOPS_SHOT == 0 { continue }
+        let held = true
+        for j in b.first..b.end { if p.dot(t.faces[j].n) >= t.faces[j].d { held = false; break } }
+        if held { return i-1 }
+    }
+    t.nodes.len()
+}
+
+/// Where along the line a bullet set down at its start is in the open: 0 if
+/// it already is, negative if it never gets out.
+pub fn Terrain.cs_leave(t: Terrain, x: f32, y: f32, z: f32, dx: f32, dy: f32, dz: f32) -> f32 {
+    let p = xyz(x,y,z)
+    let d = xyz(dx,dy,dz)
+    let at = t.cs_cell(p)
+    if at == t.nodes.len() { return 0.0 }
+    let out = 1.0f32
+    let b = t.nodes[at]
+    for j in b.first..b.end {
+        let rate = t.faces[j].n.dot(d)
+        if rate > 0.0 { out = std.f32.min(out,(t.faces[j].d-t.faces[j].n.dot(p))/rate) }
+    }
+    out += 0.03125/std.f32.max(0.03125,std.f32.sqrt(d.dot(d)))
+    if out >= 1.0 || t.cs_cell(p.along(d,out)) != t.nodes.len() { -1.0 } else { out }
+}
+
+/// First surface from an open start: the fraction the engine reports, held a
+/// thirty-second of a unit off the plane.
+pub fn Terrain.cs_line(t: Terrain, x: f32, y: f32, z: f32, dx: f32, dy: f32, dz: f32) -> f32 {
+    let d = xyz(dx,dy,dz)
+    let hit = t.sweep(xyz(x,y,z),d,0.0,0.0)
+    if hit.f >= 1.0 { return 1.0 }
+    std.f32.max(0.0,hit.f-0.03125/std.f32.max(0.03125,std.f32.abs(d.dot(hit.n))))
+}

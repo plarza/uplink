@@ -1,0 +1,221 @@
+namespace uplinkd
+
+// Only the low 16 bits feed Q3's reproducible pellet pattern.
+priv fn q3_random(mut seed: u64) -> f32 {
+    seed = (69069*seed+1)%65536
+    seed.to_f32()/32768.0-1.0
+}
+
+fn Fighter.q3_push(mut f: Fighter, x: f32, y: f32, z: f32, damage: u16) {
+    let length = x*x+y*y+z*z
+    if length == 0.0 { return }
+    let unit = 1.0/std.f32.sqrt(length)
+    f.arena.from = [x*unit,y*unit,z*unit]
+    if damage != 0 && f.b.q3_impulse == 0 {
+        let ms = std.num.min(200u64,std.num.max(50u64,damage.to_u64()*2))
+        f.b.q3_impulse = ((ms*128+999)/1000).to_u8()
+    }
+    let scale = std.num.min(damage,200).to_f32()*5.0/std.f32.sqrt(length)
+    f.b.vx += x*scale; f.b.vy += y*scale; f.b.vz += z*scale
+    if f.b.vz > 0.0 { f.b.ground = false }
+}
+
+fn Sim.q3_fire(mut s: Sim, i: u64) {
+    let buttons = s.people[i].cmd.buttons | s.people[i].pressed
+    if buttons&2048 != 0 && s.now >= s.people[i].arena.gesture {
+        s.people[i].arena.gesture = s.now+Q3_GESTURE_TICKS
+        s.people[i].arena.note(38)
+    }
+    // The press that brought someone back does not also fire.
+    if s.people[i].arena.rising {
+        if buttons&1088 != 0 { return }
+        s.people[i].arena.rising = false
+    }
+    if s.q3_use(i,buttons) { return }
+    if !s.people[i].q3_trigger(s.now,buttons) { return }
+    let p = s.people[i].p
+    let w = p.weapon
+    let owner = s.people[i].score
+    let b = s.people[i].b
+    let spec = gun(0,w)
+    let damage = spec.damage
+    if s.people[i].quad > s.now { damage *= 3 }
+    let yaw = s.people[i].cmd.yaw.to_f64()*0.017453292519943295
+    let pitch = s.people[i].cmd.pitch.to_f64()*0.017453292519943295
+    let (cy,sy) = (std.f64.cos(yaw).to_f32(),std.f64.sin(yaw).to_f32())
+    let (cp,sp) = (std.f64.cos(pitch).to_f32(),std.f64.sin(pitch).to_f32())
+    let (x,y) = (cp*cy,cp*sy)
+    let a = wire.GameShot { id: p.id, weapon: w, x: b.x+x*14.0, y: b.y+y*14.0, z: b.eye(0)+sp*14.0 }
+    // CalcMuzzlePoint: every shot starts from whole units.
+    a.x = std.f32.trunc(a.x); a.y = std.f32.trunc(a.y); a.z = std.f32.trunc(a.z)
+    if spec.speed > 0.0 {
+        let z = if w == 4 { sp+0.2 } else { sp }
+        let scale = if w == 4 { spec.speed/std.f32.sqrt(cp*cp+z*z) } else { spec.speed }
+        a.vx = x*scale; a.vy = y*scale; a.vz = z*scale
+        // Missiles leave at whole speeds.
+        a.vx = std.f32.trunc(a.vx); a.vy = std.f32.trunc(a.vy); a.vz = std.f32.trunc(a.vz)
+        s.missiles.push(Missile { shot: a, owner, expires: s.now+q3_fuse(w)-1, damage })
+        return
+    }
+    let reach = if w == 2 || w == 3 { 131072.0 } else if w == 7 { 8192.0 } else { spec.reach }
+    let seed = ((s.now%65536)*25173+p.id.to_u64()*13849)%65536
+    if w == 3 { seed %= 256 }
+    let rail_hits = 0u64
+    for _ in 0..spec.pellets.to_u64() {
+        let u: f32 = 0.0
+        let v: f32 = 0.0
+        if w == 3 {
+            u = q3_random(mut seed)*(700.0/8192.0)
+            v = q3_random(mut seed)*(700.0/8192.0)
+        } else if w == 2 {
+            let angle = q3_random(mut seed).to_f64()*3.141592653589793
+            u = std.f64.cos(angle).to_f32()*q3_random(mut seed)*(200.0/8192.0)
+            v = std.f64.sin(angle).to_f32()*q3_random(mut seed)*(200.0/8192.0)
+        }
+        a.vx = reach*(x-sy*u-sp*cy*v)
+        a.vy = reach*(y+cy*u-sp*sy*v)
+        a.vz = reach*(sp+cp*v)
+        let struck: u64 = 0
+        loop {
+            let (fraction,hit) = s.trace_excluding(a,owner,1.0,struck)
+            if hit == s.people.len() { if fraction < 1.0 { s.strike_brush(a,fraction,damage) }; break }
+            // A gauntlet miss neither fires nor starts the refire timer.
+            if w == 1 { let _ = s.people[i].discharge(0,s.now,buttons,spec) }
+            s.people[hit].q3_push(a.vx,a.vy,a.vz,damage)
+            s.q3_contact(hit,owner,damage,w)
+            if w != 7 { break }
+            rail_hits += 1
+            struck |= 1u64 << hit
+        }
+    }
+    if w == 7 {
+        if rail_hits == 0 { s.people[i].arena.rail_hits = 0 }
+        else {
+            s.people[i].arena.rail_hits += rail_hits
+            if s.people[i].arena.rail_hits >= 2 {
+                s.people[i].arena.rail_hits %= 2
+                s.people[i].arena.note(34)
+            }
+        }
+    }
+}
+
+// The original runs missiles in 50 ms frames. A shot starts one frame along
+// its path, and a grenade that bounces stays put until the frame ends. Both
+// decide where a grenade is when its fuse runs out, so both are kept here,
+// while the flight itself moves every tick. Returns false once it is gone.
+fn Sim.q3_fly(mut s: Sim, mut m: Missile) -> bool {
+    let w = m.shot.weapon
+    let spec = gun(0,w)
+    let age = (s.now+q3_fuse(w)-m.expires).to_f32()
+    let last = s.now >= m.expires
+    let dt: f32 = if age <= 1.0 { 0.05+1.0/128.0 } else { 1.0/128.0 }
+    if m.held > 0 {
+        let wait = age-m.held.to_f32()*6.4
+        if wait <= 0.0 { if last { s.blast(m,s.people.len()) }; return !last }
+        dt = std.f32.min(wait,1.0)/128.0; m.held = 0
+    }
+    if m.shot.vx == 0.0 && m.shot.vy == 0.0 && m.shot.vz == 0.0 { if last { s.blast(m,s.people.len()) }; return !last }
+    m.shot.vz -= spec.gravity*dt*0.5
+    let start = m.shot
+    let (frac,hit) = s.trace(start,m.owner,dt)
+    // Leave the blast on the airborne side of the contact plane.
+    let run = if frac < 1.0 { std.f32.max(frac-0.015625,0.0)*dt } else { dt }
+    m.shot.x += m.shot.vx*run; m.shot.y += m.shot.vy*run; m.shot.z += m.shot.vz*run
+    m.shot.vz += (0.5-frac)*spec.gravity*dt
+    if frac < 1.0 && hit == s.people.len() && w == 4 {
+        m.held = std.num.max(1,std.f32.ceil((age-1.0+frac)/6.4).to_u64())
+        // Where the flight was when this frame began, or at the muzzle for the
+        // first, which traces two frames of flight but times the hit as one.
+        let first = m.held == 1
+        let t = if first { if age <= 1.0 { frac*dt } else { 0.05+(age-1.0+frac)/128.0 } } else { (age-1.0+frac)/128.0-(m.held-1).to_f32()*0.05 }
+        let hit = [start.x+start.vx*dt*frac,start.y+start.vy*dt*frac,start.z+start.vz*dt*frac]
+        let rise = m.shot.vz+spec.gravity*t
+        let from = [hit[0]-m.shot.vx*t,hit[1]-m.shot.vy*t,hit[2]-rise*t+0.5*spec.gravity*t*t]
+        s.q3_carom(mut m.shot,from,rise,spec.gravity,first,start,dt)
+    } else if frac < 1.0 {
+        if hit == s.people.len() && !s.terrain.movers.is_empty() {
+            let ray = start
+            ray.vx *= dt; ray.vy *= dt; ray.vz *= dt
+            s.strike_brush(ray,frac,m.damage)
+        }
+        if hit == s.people.len() {
+            // An eighth of a unit off the wall, whatever the angle.
+            let d = [start.vx*dt,start.vy*dt,start.vz*dt]
+            let (f,n) = s.terrain.q3_ray([start.x,start.y,start.z],d)
+            let into = std.f32.max(0.001,std.f32.abs(d[0]*n[0]+d[1]*n[1]+d[2]*n[2]))
+            let k = std.f32.max(0.0,f-0.125/into)
+            m.shot.x = start.x+d[0]*k; m.shot.y = start.y+d[1]*k; m.shot.z = start.z+d[2]*k
+        }
+        m.shot.x = q3_snap(m.shot.x,start.vx); m.shot.y = q3_snap(m.shot.y,start.vy); m.shot.z = q3_snap(m.shot.z,start.vz)
+        s.blast(m,hit); return false
+    }
+    if last { m.shot.x = std.f32.trunc(m.shot.x); m.shot.y = std.f32.trunc(m.shot.y); m.shot.z = std.f32.trunc(m.shot.z); s.blast(m,s.people.len()); return false }
+    true
+}
+
+// SnapVectorTowards: a blast sits on a whole unit, cut toward zero and moved
+// one up if the shot came from above. Below zero that can be inside the wall.
+fn q3_snap(at: f32, v: f32) -> f32 { std.f32.trunc(at)+if v < 0.0 { 1.0 } else { 0.0 } }
+
+// G_BounceMissile: the frame's flight is traced as one straight line, and the
+// speed is taken at the whole millisecond of the hit.
+fn Sim.q3_carom(s: Sim, mut a: wire.GameShot, from: [f32; 3], rise: f32, gravity: f32, first: bool, start: wire.GameShot, dt: f32) {
+    let span: f32 = if first { 0.1 } else { 0.05 }
+    let d = [a.vx*span,a.vy*span,rise*span-0.5*gravity*span*span]
+    let (f,n) = s.terrain.q3_ray(from,d)
+    if f >= 1.0 || f <= 0.0 { s.terrain.q3_bounce(mut a,start,dt); return }
+    let k = std.f32.max(0.0,f-0.125/std.f32.max(0.001,std.f32.abs(d[0]*n[0]+d[1]*n[1]+d[2]*n[2])))
+    let late = std.f32.trunc(50.0*k)*0.001+if first { 0.05 } else { 0.0 }
+    let v = [a.vx,a.vy,rise-gravity*late]
+    let into = 2.0*(v[0]*n[0]+v[1]*n[1]+v[2]*n[2])
+    let out = [(v[0]-into*n[0])*0.65,(v[1]-into*n[1])*0.65,(v[2]-into*n[2])*0.65]
+    a.x = from[0]+d[0]*k; a.y = from[1]+d[1]*k; a.z = from[2]+d[2]*k
+    if n[2] > 0.2 && out[0]*out[0]+out[1]*out[1]+out[2]*out[2] < 1600.0 { a.vx = 0.0; a.vy = 0.0; a.vz = 0.0; return }
+    a.x += n[0]; a.y += n[1]; a.z += n[2]
+    a.vx = out[0]; a.vy = out[1]; a.vz = out[2]
+}
+
+// Ticks from the shot to the frame its fuse ends in, counting the first.
+fn q3_fuse(w: u8) -> u64 { if w == 4 { 320 } else if w == 5 { 1920 } else { 1280 } }
+
+fn Sim.q3_blast(mut s: Sim, m: Missile, direct: u64) {
+    let a = m.shot
+    let radius = gun(0,a.weapon).radius
+    let splash = if a.weapon == 8 { m.damage*3/4 } else { m.damage }
+    // Look for people from the open side of the wall the blast may have cut into.
+    let from = a
+    let fast = std.f32.sqrt(a.vx*a.vx+a.vy*a.vy+a.vz*a.vz)
+    if fast > 1.0 && a.weapon != 4 { from.x -= 2.0*a.vx/fast; from.y -= 2.0*a.vy/fast; from.z -= 2.0*a.vz/fast }
+    for i in 0..s.people.len() {
+        if s.people[i].p.health == 0 { continue }
+        if i == direct {
+            s.people[i].q3_push(a.vx,a.vy,a.vz,m.damage)
+            s.q3_contact(i,m.owner,m.damage,a.weapon)
+            continue
+        }
+        let b = s.people[i].b
+        let height: f32 = if b.duck { 40.0 } else { 56.0 }
+        let (x,y,z) = (b.x-a.x,b.y-a.y,b.z-a.z)
+        let dx = std.f32.max(0.0,std.f32.abs(x)-16.0) // the linked box is a unit larger all round
+        let dy = std.f32.max(0.0,std.f32.abs(y)-16.0)
+        let dz = std.f32.max(0.0,std.f32.max(z,-z-height)-1.0)
+        let d2 = dx*dx+dy*dy+dz*dz
+        if d2 >= radius*radius { continue }
+        let (ex,ey,ez) = (b.x-from.x,b.y-from.y,b.z-from.z+height*0.5)
+        if s.terrain.ray(from.x,from.y,from.z,ex,ey,ez) < 1.0 {
+            let visible = false
+            for offset in 0..4u64 {
+                let ox: f32 = if offset&1 == 0 { -15.0 } else { 15.0 }
+                let oy: f32 = if offset&2 == 0 { -15.0 } else { 15.0 }
+                if s.terrain.ray(from.x,from.y,from.z,ex+ox,ey+oy,ez) == 1.0 { visible = true; break }
+            }
+            if !visible { continue }
+        }
+        let points = (splash.to_f32()*(1.0-std.f32.sqrt(d2)/radius)).to_u16()
+        s.people[i].q3_push(x,y,z+48.0,points)
+        if s.people[i].suit > s.now || points == 0 { continue }
+        if s.people[i].score == m.owner { points = std.num.max(1,points/2) }
+        s.q3_contact(i,m.owner,points,a.weapon+16)
+    }
+}

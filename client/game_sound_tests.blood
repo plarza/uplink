@@ -1,0 +1,97 @@
+namespace audio
+
+test "game sound keeps the first transient and leaves speech alone" {
+    let effects = Bank.new()
+    effects.start("gun0_1", true)
+    effects.start("gun0_1", true)
+    let bank: Map<str, voice.Wave> = Map.new()
+    bank.insert("gun0_1", voice.wave([0.5f32, -0.5f32]))
+    effects.install(move bank, true)
+    effects.start("fx_missing", true)
+    assert effects.clips.len() == 1
+    let mix = Vec.filled(PIECE * 2, 0.25f32)
+    play_clips(mut effects.clips, effects.sounds, mut mix, 1.0)
+    assert mix[0] == 0.75 && mix[1] == -0.25 && mix[2] == 0.25
+    assert effects.clips.is_empty()
+}
+
+test "game sound overload bounds mixing and keeps fresh effects" {
+    let effects = Bank.new()
+    effects.ready = true
+    for i in 0..64u64 {
+        let name = "fx$i"
+        effects.sounds.insert(name.clone(), voice.wave([0.0f32, 0.0f32]))
+        effects.start(name, true)
+        effects.start(name, true)
+    }
+    assert effects.clips.len() == EFFECTS
+    assert effects.clips[0].name == "fx48" && effects.clips[EFFECTS - 1].name == "fx63"
+    assert voice.game_sound("fx_jump") && voice.game_sound("gun3_2") && !voice.game_sound("startup")
+}
+
+test "game sound announcements start at the exact end of startup" {
+    let ui = Bank.new()
+    ui.ready = true
+    ui.sounds.insert("startup", voice.wave(Vec.filled(2, 0.5f32)))
+    ui.sounds.insert("away", voice.wave(Vec.filled(2, 0.25f32)))
+    ui.start("startup", false)
+    ui.start("away", false)
+    let mix = Vec.filled(PIECE * 2, 0.0f32)
+    play_clips(mut ui.clips, ui.sounds, mut mix, 1.0)
+    assert mix[0] == 0.5 && mix[2] == 0.25 && mix[4] == 0.0
+    assert ui.clips.is_empty()
+}
+
+test "game sound bank accepts both families and stops at a truncated record" {
+    provide { voice.Opus } {
+        let .Some(encoder) = voice.Encoder.open(false, false, 64000) else { assert false; return }
+        let e = move encoder
+        let packet = std.bytes.Bytes.new()
+        let encoded = e.encode(Vec.filled(voice.FRAME, 0.25f32), mut packet)
+        e.close()
+        assert encoded
+        let file = std.bytes.Bytes.new()
+        for name in ["startup", "gun1", "fx1", "chat_1"] {
+            file.push_byte(name.len().to_u8())
+            file.push_byte(1)
+            file.push_u32_le(128)
+            file.push_u16_le(1)
+            file.push_str(name)
+            file.push_u16_le(packet.len().to_u16())
+            file.push_bytes(packet)
+        }
+        file.push_u64_le(0xffffffffffffffff)
+        let bank = voice.sound_bank(file, true)
+        assert bank.len() == 2 && bank.contains("gun1") && bank.contains("fx1")
+        let .Some(samples) = bank.get_view("fx1") else { assert false; return }
+        assert samples.frames() == 128 && !samples.wide
+        let ui = voice.sound_bank(file, false)
+        assert ui.len() == 1 && ui.contains("chat_1")
+        assert voice.sound(file, "startup").is_some()
+    }
+}
+
+test "game playback does not queue silence in front of new speech" {
+    let r = Ring.new()
+    let out = Vec.filled(4, 0.0f32)
+    r.game.push([0.25f32, -0.25f32, 0.5f32, -0.5f32, 0.125f32, -0.125f32])
+    assert r.count() == 0
+    assert !r.pull(mut out)
+    assert r.blend(mut out, false)
+    assert out[2] == 0.5
+    r.push([0.5f32, 0.5f32, 0.25f32, 0.25f32])
+    assert r.pull(mut out)
+    assert r.blend(mut out, true)
+    assert out[0] == 0.625 && out[1] == 0.375
+    assert out[2] == 0.25 && out[3] == 0.25
+    assert r.count() == 0 && r.game.count() == 0
+}
+
+test "last partial game block clears stale speaker samples" {
+    let r = Ring.new()
+    let out = Vec.filled(4, 0.5f32)
+    r.game.push([0.125f32, -0.125f32])
+    assert r.blend(mut out, false)
+    assert out[2] == 0.0 && out[3] == 0.0
+    assert !r.blend(mut out, false)
+}

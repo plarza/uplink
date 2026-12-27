@@ -1,0 +1,952 @@
+/// UTX1 images: 4 to 32 pixel cosine blocks, probability tables shared by the
+/// whole bank, four interleaved rANS states and synthesised grain.
+namespace utx
+
+const TYPES: u64 = 6
+const CONTEXTS: u64 = 3429
+priv const WIDE: [u64; 6] = [8,8,16,8,16,32]
+priv const TALL: [u64; 6] = [8,8,8,16,16,32]
+priv const START: [u64; 6] = [0,64,128,256,384,640]
+priv const CELLS: u64 = 1664
+priv const LAST: u64 = 3168
+priv const ENDS: u64 = 3264
+priv const TOPS: u64 = 3408
+priv const FLAT: u64 = 3432
+priv const PART: u64 = 3456
+priv const STEP: u64 = 3465
+priv const TINT: u64 = 3468
+priv const MASK: u64 = 3474
+priv const CELL: u64 = 3554
+pub const TOTAL: u64 = 3563
+priv const EXTRA: [u64; 4] = [1,2,4,12]
+priv const BASE: [u64; 4] = [12,14,18,34]
+priv const HEAD: u64 = 118
+priv const OCTAVE: [u64; 8] = [256,279,304,332,362,395,431,470]
+priv const LEVEL: [u8; 16] = [0,1,2,3,4,5,5,6,6,7,7,7,8,8,8,8]
+// Powers of two, so that a masked index needs no check.
+priv const ROWS: u64 = 262144
+priv const ORDER: u64 = 2048
+priv const ROOM: u64 = 32768
+priv const LIST: u64 = 4096
+/// Bytes for the sizes of one plane: 66 diagonals of 64.
+priv const HALL: u64 = 4224
+
+pub struct Tables {
+    /// Per context, sixteen cumulative starts then sixteen frequencies, two bytes each: one cache line.
+    priv odds: Vec<u8>
+    /// Places of a block's numbers in the order they are read, last diagonal first, and their bands.
+    priv scan: Vec<u32>
+    priv hues: Vec<u8>
+    priv step: Vec<f32>
+    priv wave: Vec<f32>
+    priv fixed: Vec<u64>
+    priv coin: Vec<f32>
+    /// Rows and columns that hold every coefficient before a scan position.
+    priv reach: Vec<u16>
+}
+
+/// Premultiplied RGBA bytes, top row first.
+pub struct Image { pub w: u64, pub h: u64, pub pixels: Vec<u8> }
+
+priv fn weight(v: u8) -> u64 {
+    let x = v.to_u64()
+    if x < 16 { x } else { (16+(x&15)) << ((x>>4)-1) }
+}
+
+/// A single image file: this tag, then one image that uses the bank's tables.
+pub fn tagged(b: [u8]) -> bool { b.len() > 4 && std.bytes.load_u32_le(b,0) == 0x49585455 }
+
+/// Offset of the first image.
+pub fn bank_start() -> u64 { HEAD+TOTAL*16 }
+
+pub fn tables(bank: [u8]) -> Option<Tables> {
+    if bank.len() < bank_start() || std.bytes.load_u32_le(bank,0) != 0x31585455 { return .None }
+    let fixed: Vec<u64> = []
+    for i in 0..57u64 { fixed.push(std.bytes.load_u16_le(bank,4+2*i).to_u64()) }
+    let odds = Vec.filled(ROWS,0u8)
+    for c in 0..TOTAL {
+        let sum: u64 = 0
+        let top: u64 = 0
+        let at = HEAD+c*16
+        for s in 0..16u64 {
+            let w = weight(bank[at+s])
+            sum += w
+            if w > weight(bank[at+top]) { top = s }
+        }
+        if sum == 0 { return .None }
+        let left: i64 = 4096
+        let f = Vec.filled(16,0i64)
+        for s in 0..16u64 {
+            f[s] = std.num.max(1,weight(bank[at+s])*4096/sum).to_i64()
+            left -= f[s]
+        }
+        f[top] += left
+        if f[top] < 1 { return .None }
+        let base: u64 = 0
+        for s in 0..16u64 {
+            let n = f[s].to_u64()
+            for j in 0..2u64 {
+                odds[c*64+2*s+j] = ((base>>(8*j))&255).to_u8()
+                odds[c*64+32+2*s+j] = ((n>>(8*j))&255).to_u8()
+            }
+            base += n
+        }
+    }
+    let scan = Vec.filled(ORDER,0u32)
+    let hues = Vec.filled(ORDER,0u8)
+    let step = Vec.filled(CELLS*3,0.0f32)
+    let reach = Vec.filled(CELLS,0u16)
+    let bands = Vec.filled(CELLS,0u8)
+    for t in 0..TYPES {
+        let w = WIDE[t]
+        let h = TALL[t]
+        let keys: Vec<u64> = []
+        for y in 0..h { for x in 0..w {
+            let fx = x*(32/w)
+            let fy = y*(32/h)
+            if t == 0 && (x > 1 || y > 1) {
+                fx = (x>>1)*8+(x&1)*3
+                fy = (y>>1)*8+(y&1)*3
+            }
+            let k = fx*fx+fy*fy
+            let p = y*w+x
+            // Diagonals, and up along each, so that reading backwards goes down.
+            keys.push(((x+y)<<26)|((h-1-y)<<20)|p)
+            let f = std.f64.sqrt(k.to_f64())/32.0
+            bands[START[t]+p] = (if k < 18 { 0 } else if k < 41 { 1 } else if k < 100 { 2 } else if k < 207 { 3 } else if k < 369 { 4 } else if k < 615 { 5 } else if k < 1024 { 6 } else { 7u64 }).to_u8()
+            step[START[t]+p] = (1.0+3.5*f).to_f32()
+            step[CELLS+START[t]+p] = (1.0+0.6*f).to_f32()
+            step[2*CELLS+START[t]+p] = (1.3*(1.0+0.6*f)).to_f32()
+        } }
+        keys.sort()
+        let deep: u64 = 0
+        let far: u64 = 0
+        for i in 0..w*h {
+            let p = keys[i]&1023
+            let band = bands[START[t]+p].to_u64()
+            deep = std.num.max(deep,p/w+1)
+            far = std.num.max(far,p%w+1)
+            reach[START[t]+i] = (deep|(far<<8)).to_u16()
+            scan[START[t]+w*h-1-i] = (p|(band<<21)).to_u32()
+            hues[START[t]+w*h-1-i] = (band*11).to_u8()
+        }
+    }
+    let wave = Vec.filled(4*1024,0.0f32)
+    for j in 0..4u64 {
+        let n = 4u64<<j
+        for k in 0..n { for x in 0..n {
+            let a = if k == 0 { std.f64.sqrt(1.0/n.to_f64()) } else { std.f64.sqrt(2.0/n.to_f64()) }
+            wave[j*1024+k*n+x] = (a*std.f64.cos(3.14159265358979323846*((2*x+1)*k).to_f64()/(2*n).to_f64())).to_f32()
+        } }
+    }
+    // Random signs in thirty-seconds, long enough for any start plus a block.
+    let coin = Vec.filled(2048,0.0f32)
+    let r = 2654435761u32
+    for i in 0..2048u64 {
+        r ^= r<<13
+        r ^= r>>17
+        r ^= r<<5
+        coin[i] = if r&65536 != 0 { 0.03125 } else { -0.03125 }
+    }
+    .Some(Tables { odds, scan, hues, step, wave, fixed, coin, reach })
+}
+
+/// Prepared tables as plain bytes, so worker threads need not build their own.
+pub fn freeze(t: Tables) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(400000)
+    b.push_bytes(t.odds)
+    for v in t.scan { b.push_u32_le(v) }
+    b.push_bytes(t.hues)
+    for v in t.reach { b.push_u16_le(v) }
+    for v in t.fixed { b.push_u64_le(v) }
+    let k = b.len()
+    b.resize(k+(t.step.len()+t.wave.len()+t.coin.len())*4,0)
+    let out = std.bytes.Bytes.into_vec(move b)
+    k = put(t.step,mut out,k)
+    k = put(t.wave,mut out,k)
+    let _ = put(t.coin,mut out,k)
+    move out
+}
+
+priv fn put(f: [f32], mut out: [u8], at: u64) -> u64 {
+    for i in 0..f.len()/8 { std.simd.f32x8.store(std.simd.f32x8.load_slice(f,i*8),mut out,at+i*32) }
+    at+f.len()*4
+}
+
+pub fn thaw(b: [u8]) -> Option<Tables> {
+    let n = ROWS
+    let words = CELLS*3+4096+2048
+    if b.len() != n+ORDER*5+CELLS*2+57*8+words*4 { return .None }
+    let odds = b[0..n].to_vec()
+    let at = n
+    let scan = Vec.filled(ORDER,0u32)
+    for i in 0..ORDER/8 { std.simd.u32x8.store_slice(std.simd.u32x8.load(b,at+i*32),mut scan,i*8) }
+    at += ORDER*4
+    let hues = b[at..at+ORDER].to_vec()
+    at += ORDER
+    let reach = Vec.filled(CELLS,0u16)
+    for i in 0..CELLS/16 { std.simd.u16x16.store_slice(std.simd.u16x16.load(b,at+i*32),mut reach,i*16) }
+    at += CELLS*2
+    let fixed: Vec<u64> = []
+    for i in 0..57u64 { fixed.push(std.bytes.load_u64_le(b,at+i*8)) }
+    at += 57*8
+    let step = floats(b,mut at,CELLS*3)
+    let wave = floats(b,mut at,4096)
+    let coin = floats(b,mut at,2048)
+    .Some(Tables { odds, scan, hues, step, wave, fixed, coin, reach })
+}
+
+priv fn floats(b: [u8], mut at: u64, n: u64) -> Vec<f32> {
+    let out = Vec.filled(n,0.0f32)
+    for i in 0..n/8 { std.simd.f32x8.store_slice(std.simd.f32x8.load(b,at+i*32),mut out,i*8) }
+    at += n*4
+    move out
+}
+
+priv struct Stream { a: u64, b: u64, c: u64, d: u64, at: u64, bits: u64, bad: bool }
+
+/// The symbol whose span holds the slot. Four starts sit in one word: the top bit of each lane
+/// says that the slot is not below it. Only one symbol in twenty is past them.
+@inline(always)
+@overflow(wrap)
+priv fn find(odds: [u8], row: u64, slot: u64) -> u64 {
+    let past = (slot*0x0001000100010001+0x8000800080008000)-std.bytes.load_u64_le(odds,row+2)
+    let tok = std.u64.trailing_zeros((past&0x8000800080008000)^0x8000800080008000)>>4
+    if tok < 4 { return tok }
+    while tok < 15 && slot >= std.bytes.load_u32_le(odds,row+2*tok+2).to_u64()&65535 { tok += 1 }
+    tok
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn span(odds: [u8], row: u64, tok: u64, x: u64) -> u64 {
+    (std.bytes.load_u64_le(odds,row+2*(tok&15)+26)>>48)*(x>>12)+(x&4095)-(std.bytes.load_u32_le(odds,row+2*(tok&15))&65535).to_u64()
+}
+
+@inline
+@overflow(wrap)
+priv fn symbol(mut s: Stream, t: Tables, src: [u8], c: u64) -> u64 {
+    let odds = t.odds[0..ROWS]
+    let row = (c&4095)*64
+    let i = find(odds,row,s.a&4095)
+    let x = span(odds,row,i,s.a)
+    if x < 65536 {
+        if s.at+2 <= src.len() { x = (x<<16)|std.bytes.load_u16_le(src,s.at).to_u64() } else { s.bad = true; x = 65536 }
+        s.at += 2
+    }
+    s.a = s.b
+    s.b = s.c
+    s.c = s.d
+    s.d = x
+    i
+}
+
+@inline
+@overflow(wrap)
+priv fn raw(mut s: Stream, src: [u8], n: u64) -> u64 {
+    if n == 0 { return 0 }
+    let back = (s.bits>>3)+8
+    if back > src.len() { s.bad = true; return 0 }
+    let w = std.bytes.load_u64_le(src,src.len()-back) << (s.bits&7)
+    s.bits += n
+    w >> (64-n)
+}
+
+@inline
+@overflow(wrap)
+priv fn number(mut s: Stream, src: [u8], tok: u64) -> u64 {
+    if tok < 12 { tok }
+    else if tok == 12 { 12+raw(mut s,src,1) }
+    else if tok == 13 { 14+raw(mut s,src,2) }
+    else if tok == 14 { 18+raw(mut s,src,4) }
+    else { 34+raw(mut s,src,12) }
+}
+
+@inline
+@overflow(wrap)
+priv fn signed(mut s: Stream, src: [u8], tok: u64) -> i64 {
+    let v = number(mut s,src,tok).to_i64()
+    if v != 0 && raw(mut s,src,1) == 1 { -v } else { v }
+}
+
+@inline
+@overflow(wrap)
+priv fn length(v: u64) -> u64 { 64-std.u64.leading_zeros(v) }
+
+@inline
+@overflow(wrap)
+priv fn scaled(d: u64, e: u64) -> i64 { (((d*OCTAVE[e&7]) << (e>>3)) >> 16).to_i64() }
+
+@inline
+@overflow(wrap)
+priv fn gap(a: i64, b: i64) -> i64 { if a > b { a-b } else { b-a } }
+
+// Broadcast sparse coefficients across each row, then combine rows.
+@overflow(wrap)
+priv fn inverse(t: Tables, c: [f32], rows: u64, cols: u64, kind: u64, mut tmp: [f32], mut out: [f32], at: u64, pitch: u64) {
+    let w = WIDE[kind]
+    let h = TALL[kind]
+    let zero = std.simd.f32x8.splat(0.0)
+    if kind == 0 {
+        // Four interleaved 4x4 blocks. Lanes stay in place for the column pass.
+        let q = tmp
+        for j in 0..2u64 { for y in 0..4u64 {
+            let sum = zero
+            for v in 0..4u64 { sum = std.simd.f32x8.fma(std.simd.f32x8.splat(t.wave[v*4+y]),std.simd.f32x8.load_slice(c,(v*2+j)*8),sum) }
+            std.simd.f32x8.store_slice(sum,mut q,(j*4+y)*8)
+        } }
+        for y in 0..8u64 { for i in 0..2u64 { for x in 0..4u64 {
+            let r = y*8+i
+            out[at+y*pitch+i*4+x] = t.wave[x]*q[r]+t.wave[4+x]*q[r+2]+t.wave[8+x]*q[r+4]+t.wave[12+x]*q[r+6]
+        } } }
+        return
+    }
+    let cw = (if w == 8 { 1u64 } else if w == 16 { 2 } else { 3 })*1024
+    let ch = (if h == 8 { 1u64 } else if h == 16 { 2 } else { 3 })*1024
+    let across = t.wave[cw..cw+w*w]
+    let down = t.wave[ch..ch+h*h]
+    let v: u64 = 0
+    while v < rows {
+        let one = c[v*w..v*w+w]
+        let two = c[(v+1)*w..(v+1)*w+w]
+        let g: u64 = 0
+        while g < w {
+            let a = zero
+            let b = zero
+            let d = zero
+            let e = zero
+            let o = g
+            if w > 8 {
+                for u in 0..cols {
+                    let k = std.simd.f32x8.splat(one[u])
+                    let l = std.simd.f32x8.splat(two[u])
+                    let f = across[o..o+16]
+                    let x = std.simd.f32x8.load_slice(f,0)
+                    let y = std.simd.f32x8.load_slice(f,8)
+                    a = std.simd.f32x8.fma(k,x,a)
+                    b = std.simd.f32x8.fma(k,y,b)
+                    d = std.simd.f32x8.fma(l,x,d)
+                    e = std.simd.f32x8.fma(l,y,e)
+                    o += w
+                }
+                std.simd.f32x8.store_slice(b,mut tmp,v*w+g+8)
+                std.simd.f32x8.store_slice(e,mut tmp,(v+1)*w+g+8)
+            } else {
+                for u in 0..cols {
+                    let x = std.simd.f32x8.load_slice(across,o)
+                    a = std.simd.f32x8.fma(std.simd.f32x8.splat(one[u]),x,a)
+                    d = std.simd.f32x8.fma(std.simd.f32x8.splat(two[u]),x,d)
+                    o += 8
+                }
+            }
+            std.simd.f32x8.store_slice(a,mut tmp,v*w+g)
+            std.simd.f32x8.store_slice(d,mut tmp,(v+1)*w+g)
+            g += 16
+        }
+        v += 2
+    }
+    let pairs = (rows+1)/2
+    let lanes: u64 = std.num.min(w,16)
+    let g: u64 = 0
+    while g < w {
+        for y in 0..h/2 {
+            let e0 = zero
+            let e1 = zero
+            let o0 = zero
+            let o1 = zero
+            let o = g
+            let basis = down[y..h*h]
+            let last = lanes-8
+            for v in 0..pairs {
+                let r = tmp[o..o+w+lanes]
+                let j = std.simd.f32x8.splat(basis[2*v*h])
+                let k = std.simd.f32x8.splat(basis[(2*v+1)*h])
+                e0 = std.simd.f32x8.fma(j,std.simd.f32x8.load_slice(r,0),e0)
+                e1 = std.simd.f32x8.fma(j,std.simd.f32x8.load_slice(r,last),e1)
+                o0 = std.simd.f32x8.fma(k,std.simd.f32x8.load_slice(r,w),o0)
+                o1 = std.simd.f32x8.fma(k,std.simd.f32x8.load_slice(r,w+last),o1)
+                o += 2*w
+            }
+            let p = at+y*pitch+g
+            let q = at+(h-1-y)*pitch+g
+            std.simd.f32x8.store_slice(std.simd.f32x8.add(e0,o0),mut out,p)
+            std.simd.f32x8.store_slice(std.simd.f32x8.add(e1,o1),mut out,p+last)
+            std.simd.f32x8.store_slice(std.simd.f32x8.sub(e0,o0),mut out,q)
+            std.simd.f32x8.store_slice(std.simd.f32x8.sub(e1,o1),mut out,q+last)
+        }
+        g += 16
+    }
+}
+
+priv struct Work {
+    s: Stream
+    cw: u64
+    ch: u64
+    pitch: u64
+    qi: u64
+    q: f32
+    grain: [u64; 8]
+    lit: u64
+    wide: u64
+    mean: Vec<i64>
+    dens: Vec<u8>
+    room: Vec<u8>
+    level: Vec<f32>
+    dust: Vec<f32>
+    dusted: [bool; 6]
+    coef: Vec<f32>
+    tmp: Vec<f32>
+    plane: Vec<f32>
+    /// Set when another processor does the transforms: keep numbers, draw nothing.
+    sink: bool
+    list: Vec<u32>
+    count: u64
+    coefs: Vec<u32>
+    boxes: [Vec<u32>; 6]
+    picture: u64
+}
+
+/// Where a block's numbers begin and how they are read.
+@derive(Copy) priv struct Run { kind: u64, pl: u64, end: u64, found: u64, first: u64, ctx: u64, luma: u64, blue: u64 }
+
+/// The sizes of one plane of a block, diagonal by diagonal from the far corner. All that a
+/// number's odds depend on lies on the two diagonals before it, so those of a whole diagonal
+/// are worked out together. Damaged input rereads the edge and fails the length check at the end.
+@inline(never)
+@overflow(wrap)
+priv fn sizes(mut s: Stream, t: Tables, src: [u8], mut room: [u8], mut list: [u32], r: Run) -> u64 {
+    let odds = t.odds[0..ROWS]
+    let scan = t.scan[0..ORDER]
+    let hues = t.hues[0..ORDER]
+    let found = r.found
+    if room.len() != ROOM || list.len() != LIST || src.len() < 8 || r.kind > 5 || r.pl > 2 { return found }
+    let w = WIDE[r.kind]
+    let h = TALL[r.kind]
+    let j = START[r.kind]+w*h-r.end
+    let stop = START[r.kind]+w*h-1
+    let (one,two,three,four) = (s.a,s.b,s.c,s.d)
+    // Kept six bytes back, so that the last two bytes still load as part of a word.
+    let at = s.at-6
+    let bits = s.bits-found
+    let last = src.len()-8
+    let own = r.pl*HALL
+    let p = (scan[j&2047]&1023).to_u64()
+    let y = p/w
+    let d = y+p%w
+    let none = std.simd.u8x16.splat(0)
+    for i in 0..8u64 { std.simd.u8x16.store(none,mut room,(own+(d+1)*64+i*16)&16368) }
+    let c = r.first
+    let begun = false
+    while j < stop {
+        let row = (own+d*64)&16320
+        for i in 0..3u64 { std.simd.u8x16.store(none,mut room,row+i*16) }
+        let n = std.num.min(std.num.min(d+1,h)-y,stop-j)
+        let v: u64 = 0
+        while v < n {
+            let near = (row+64+y+v)&16383
+            let far = (row+128+y+v)&16383
+            let a = std.simd.u8x16.wrapping_add(std.simd.u8x16.load(room,std.num.min(near,16368)),std.simd.u8x16.load(room,std.num.min(near+1,16368)))
+            let b = std.simd.u8x16.wrapping_add(std.simd.u8x16.load(room,std.num.min(far,16368)),std.simd.u8x16.load(room,std.num.min(far+1,16368)))
+            let sum = std.simd.u8x16.wrapping_add(std.simd.u8x16.wrapping_add(a,a),std.simd.u8x16.wrapping_add(b,std.simd.u8x16.load(room,std.num.min(far+2,16368))))
+            // Brightness makes numbers in both colours likelier, blue those in red.
+            if d < r.luma { sum = std.simd.u8x16.wrapping_add(sum,std.simd.u8x16.min(std.simd.u8x16.load(room,(d*64+y+v)&8191),std.simd.u8x16.splat(2))) }
+            if d < r.blue {
+                let k = std.simd.u8x16.min(std.simd.u8x16.load(room,HALL+((d*64+y+v)&8191)),std.simd.u8x16.splat(3))
+                sum = std.simd.u8x16.wrapping_add(sum,std.simd.u8x16.wrapping_add(k,k))
+            }
+            let step = std.simd.u8x16.splat(1)
+            let level = std.simd.u8x16.wrapping_add(std.simd.u8x16.swizzle(std.simd.u8x16.from_array(LEVEL),std.simd.u8x16.min(sum,std.simd.u8x16.splat(15))),
+                std.simd.u8x16.wrapping_add(std.simd.u8x16.min(std.simd.u8x16.sat_sub(sum,std.simd.u8x16.splat(16)),step),std.simd.u8x16.min(std.simd.u8x16.sat_sub(sum,std.simd.u8x16.splat(27)),step)))
+            std.simd.u8x16.store(std.simd.u8x16.wrapping_add(level,std.simd.u8x16.load(hues,std.num.min(j+v,2032))),mut room,16384+((row+y+v)&16383))
+            v += 16
+        }
+        // Along a diagonal the place in the block goes down a line and back a column.
+        let from = (scan[j&2047]&1023).to_u64()
+        for spot in row+y..row+y+n {
+            let here = if begun { r.ctx+room[16384+(spot&16383)].to_u64() } else { c }
+            begun = true
+            let line = (here&4095)*64
+            let tok = find(odds,line,one&4095)
+            let size = tok
+            let v = tok
+            if tok >= 12 {
+                let q = bits+found
+                let n = EXTRA[tok-12]
+                bits += n
+                v = BASE[tok-12]+((std.bytes.load_u64_le(src,last-std.num.min((q>>3),last)) << (q&7)) >> (64-n))
+                size = std.num.min(v,15)
+            }
+            let x = span(odds,line,tok,one)
+            // One in seven refills, at random, so it must not be a branch, and as arithmetic it cannot become one.
+            let low = (x-65536)>>63
+            let word = std.bytes.load_u64_le(src,std.num.min(at,last))>>48
+            one = two
+            two = three
+            three = four
+            four = (x<<(low<<4))|(word&(0-low))
+            at += low<<1
+            room[spot&16383] = size.to_u8()
+            list[found&4095] = (from|(v<<10)).to_u32()
+            from += w-1
+            found += if tok != 0 { 1 } else { 0 }
+        }
+        j += n
+        d -= 1
+        y = if d+1 > w { d+1-w } else { 0 }
+    }
+    s.a = one
+    s.b = two
+    s.c = three
+    s.d = four
+    s.at = at+6
+    found
+}
+
+/// Give the numbers their signs, one raw bit each, after the extra bits of a large one.
+@inline(never)
+@overflow(wrap)
+priv fn signs(mut list: [u32], from: u64, found: u64, src: [u8], mut bits: u64) {
+    if list.len() != LIST || found > LIST { return }
+    let tail = src.len()-8
+    let i = from
+    while i < found {
+        let word = std.bytes.load_u64_le(src,tail-std.num.min(bits>>3,tail)) << (bits&7)
+        let stop = std.num.min(found,i+56)
+        let start = i
+        while i < stop {
+            let v = list[i]
+            if v >= 12288 { break }
+            let low = 0-(word>>63).to_u32()
+            list[i] = (v&1023)|((((v>>10)^low)-low)<<10)
+            word <<= 1
+            i += 1
+        }
+        bits += i-start
+        if i < stop {
+            let v = list[i]
+            let n = v>>10
+            bits += if n < 14 { 1 } else if n < 18 { 2 } else if n < 34 { 4 } else { 12 }
+            let low = 0-((std.bytes.load_u64_le(src,tail-std.num.min(bits>>3,tail)) << (bits&7))>>63).to_u32()
+            list[i] = (v&1023)|(((n^low)-low)<<10)
+            bits += 1
+            i += 1
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn block(mut m: Work, t: Tables, src: [u8], cx: u64, cy: u64, kind: u64, k: i64, tint: [i64; 2]) {
+    let w = WIDE[kind]
+    let h = TALL[kind]
+    let nw = w/8
+    let nh = h/8
+    let area = w*h
+    let cells = m.cw*m.ch
+    let i0 = cy*m.cw+cx
+    let e = (m.qi.to_i64()+2*k).to_u64()
+    let kk = m.q*std.f64.exp2(k.to_f64()*0.25).to_f32()
+    let first: i64 = 0
+    let root = std.f64.sqrt(area.to_f64())/64.0
+    let base = START[kind]
+    let means = [0u32; 3]
+    let counts: u64 = 0
+    let lit: u64 = 0
+    m.count = 0
+    let tops = [0u64; 3]
+    for pl in 0..3u64 {
+        let po = pl*cells
+        // Mean of the block from its neighbours.
+        let pred: i64 = if pl == 0 { 8192 } else { 0 }
+        let g: u64 = 7
+        if cx > 0 || cy > 0 {
+            let l: i64 = 0
+            let u: i64 = 0
+            if cx > 0 { for i in 0..nh { l += m.mean[po+i0+i*m.cw-1] }; l /= nh.to_i64() }
+            if cy > 0 { for i in 0..nw { u += m.mean[po+i0-m.cw+i] }; u /= nw.to_i64() }
+            if cx == 0 { l = u }
+            if cy == 0 { u = l }
+            let c = if cx > 0 && cy > 0 { m.mean[po+i0-m.cw-1] } else { (l+u)/2 }
+            let d = gap(l,c)+gap(u,c)
+            g = std.num.min(6,length((d/std.num.max(1,scaled(t.fixed[54+pl],m.qi))).to_u64()))
+            pred = (std.num.clamp(l+u-c,std.num.min(l,u),std.num.max(l,u))*2+l+u)/4
+        }
+        if pl > 0 { pred += (tint[pl-1]*first)>>3 }
+        let ds = std.num.max(1,scaled(t.fixed[pl*18+kind],e))
+        let tok = symbol(mut m.s,t,src,FLAT+pl*8+g)
+        let r = signed(mut m.s,src,tok)*ds
+        if pl == 0 { first = r }
+        let mean = pred+r
+        // Coefficients, highest frequency first.
+        let a = if cx > 0 { m.dens[po+i0-1].to_u64() } else { 255 }
+        let b = if cy > 0 { m.dens[po+i0-m.cw].to_u64() } else { 255 }
+        if a == 255 { a = b }
+        if b == 255 { b = a }
+        let d: u64 = if a == 255 { 7 } else { std.num.min(6,(a+b+1)/2) }
+        let n = symbol(mut m.s,t,src,ENDS+(pl*TYPES+kind)*8+d)
+        let end = n
+        let pb: u64 = if pl > 0 { 1 } else { 0 }
+        if n > 1 {
+            if n > 11 { m.s.bad = true; return }
+            let top = symbol(mut m.s,t,src,TOPS+pb*12+n)
+            end = if n == 2 { 2+(top&1) } else { (((4|(top&3)) << (n-3))|raw(mut m.s,src,n-3)) }
+        }
+        if end > area { m.s.bad = true; return }
+        let zero = std.simd.f32x8.splat(0.0)
+        for i in 0..(if m.sink { 0u64 } else { area/8 }) {
+            std.simd.f32x8.store_slice(zero,mut m.level,pl*1024+i*8)
+            std.simd.f32x8.store_slice(zero,mut m.coef,i*8)
+        }
+        let found = m.count
+        let lx: i64 = 0
+        let ly: i64 = 0
+        let rows: u64 = 1
+        let cols: u64 = 1
+        if end > 1 {
+            let dd: u64 = if d >= 6 { 2 } else if d >= 4 { 1 } else { 0 }
+            let ctx = ((pb*TYPES+kind)*3+dd)*88
+            let ext = t.reach[base+end-1].to_u64()
+            rows = ext&255
+            cols = ext>>8
+            let first = LAST+(pb*TYPES+kind)*8+(t.scan[base+area-end].to_u64()>>21)
+            let p = (t.scan[base+area-end]&1023).to_u64()
+            // Diagonals that hold numbers, one more than the last, or none.
+            tops[pl] = p/w+p%w+1
+            found = sizes(mut m.s,t,src,mut m.room,mut m.list,Run { kind, pl, end, found, first, ctx, luma: if pl > 0 { tops[0] } else { 0 }, blue: if pl > 1 { tops[1] } else { 0 } })
+            signs(mut m.list,m.count,found,src,mut m.s.bits)
+            // The first frequency each way comes among the last few.
+            if kind > 1 { for i in std.num.max(m.count+4,found)-4..found {
+                let p = (m.list[i]&1023).to_u64()
+                let n = (m.list[i].to_i32()>>10).to_i64()
+                if p == 1 { lx = n }
+                if p == w { ly = n }
+            } }
+            if !m.sink { for i in m.count..found { m.level[pl*1024+(m.list[i]&1023).to_u64()] = (m.list[i].to_i32()>>10).to_f32() } }
+            let by = std.simd.f32x8.splat(kk)
+            for i in 0..(if m.sink { 0u64 } else { rows*w/8 }) {
+                let v = std.simd.f32x8.mul(std.simd.f32x8.load_slice(m.level,pl*1024+i*8),std.simd.f32x8.load_slice(t.step,pl*CELLS+base+i*8))
+                std.simd.f32x8.store_slice(std.simd.f32x8.mul(v,by),mut m.coef,i*8)
+            }
+        }
+        // Neighbour state for later blocks.
+        let dense = std.num.min(7,length(end*64/area+(if end > 0 { 1 } else { 0 }))).to_u8()
+        let sx = if nw > 1 { lx*scaled(t.fixed[pl*18+6+kind],e) } else { 0 }
+        let sy = if nh > 1 { ly*scaled(t.fixed[pl*18+12+kind],e) } else { 0 }
+        for y in 0..nh { for x in 0..nw {
+            let c = po+i0+y*m.cw+x
+            m.dens[c] = dense
+            m.mean[c] = mean+sx*(nw.to_i64()-1-2*x.to_i64())/nw.to_i64()+sy*(nh.to_i64()-1-2*y.to_i64())/nh.to_i64()
+        } }
+        if m.sink {
+            means[pl] = (mean&0xffffffff).to_u32()
+            counts |= (found-m.count) << (10*pl)
+            m.count = found
+            if pl == 0 && end > 1 { lit = 1 }
+            continue
+        }
+        if pl == 0 && end > 1 {
+            if !m.dusted[kind] {
+                m.dusted[kind] = true
+                for i in 0..area {
+                    let z = t.scan[base+i].to_u64()
+                    m.dust[base+(z&1023)] = m.grain[(z>>21)&7].to_f32()*t.step[base+(z&1023)]
+                }
+            }
+            let from = (i0*37)&1023
+            let amp = std.simd.f32x8.splat(kk)
+            for i in 0..area/8 {
+                let add = std.simd.f32x8.mul(std.simd.f32x8.mul(std.simd.f32x8.load_slice(t.coin,from+i*8),std.simd.f32x8.load_slice(m.dust,base+i*8)),amp)
+                let have = std.simd.f32x8.load_slice(m.coef,i*8)
+                std.simd.f32x8.store_slice(std.simd.f32x8.select(have == zero,add,have),mut m.coef,i*8)
+            }
+        }
+        if pl == 0 {
+            m.lit = rows
+            m.wide = cols
+            if end > 1 { rows = h; cols = w }
+        }
+        if pl > 0 && tint[pl-1] != 0 {
+            let f = std.simd.f32x8.splat(tint[pl-1].to_f32()*0.125*kk)
+            rows = std.num.max(rows,m.lit)
+            cols = std.num.max(cols,m.wide)
+            for i in 0..m.lit*w/8 {
+                let add = std.simd.f32x8.mul(std.simd.f32x8.load_slice(m.level,i*8),std.simd.f32x8.load_slice(t.step,base+i*8))
+                std.simd.f32x8.store_slice(std.simd.f32x8.fma(add,f,std.simd.f32x8.load_slice(m.coef,i*8)),mut m.coef,i*8)
+            }
+        }
+        m.coef[0] = (mean.to_f64()*root).to_f32()
+        if kind == 0 {
+            let a = m.coef[0]
+            let b = m.coef[1]
+            let c = m.coef[8]
+            let d = m.coef[9]
+            m.coef[0] = (a+b+c+d)*0.5
+            m.coef[1] = (a-b+c-d)*0.5
+            m.coef[8] = (a+b-c-d)*0.5
+            m.coef[9] = (a-b-c+d)*0.5
+        }
+        inverse(t,m.coef,rows,cols,kind,mut m.tmp,mut m.plane,pl*cells*64+cy*8*m.pitch+cx*8,m.pitch)
+    }
+    if m.sink {
+        let first = m.coefs.len()
+        for i in 0..m.count { m.coefs.push(m.list[i]) }
+        let box = [(cx|(cy<<16)).to_u32(),m.picture.to_u32(),first.to_u32(),counts.to_u32(),
+            ((k+8).to_u64()|((tint[0]+16).to_u64()<<4)|((tint[1]+16).to_u64()<<9)|(m.qi<<14)|(((i0*37)&1023)<<20)|(lit<<30)).to_u32(),means[0],means[1],means[2]]
+        for v in box { m.boxes[kind].push(v) }
+    }
+}
+
+@overflow(wrap)
+priv fn mask(mut s: Stream, t: Tables, src: [u8], w: u64, h: u64) -> Vec<u8> {
+    let out = Vec.filled(w*h,0u8)
+    let row = Vec.filled((w+7)/8,0u8)
+    for cy in 0..(h+7)/8 {
+    let left: u64 = 0
+    for cx in 0..(w+7)/8 {
+    // Cells of 8x8 are clear, solid or mixed. Only mixed ones code their pixels.
+    let x0 = cx*8
+    let y0 = cy*8
+    let x1 = std.num.min(x0+8,w)
+    let y1 = std.num.min(y0+8,h)
+    left = std.num.min(symbol(mut s,t,src,CELL+left*3+row[cx].to_u64()),2)
+    row[cx] = left.to_u8()
+    if left < 2 {
+        if left == 1 { for y in y0..y1 { for x in x0..x1 { out[y*w+x] = 255 } } }
+        continue
+    }
+    for y in y0..y1 { for x in x0..x1 {
+        let i = y*w+x
+        let l: i64 = if x > 0 { out[i-1].to_i64() } else if y > 0 { out[i-w].to_i64() } else { 255 }
+        let n = if y > 0 { out[i-w].to_i64() } else { l }
+        let c = if x > 0 && y > 0 { out[i-w-1].to_i64() } else { n }
+        let e = if y > 0 && x+1 < w && (y == y0 || x < x0+7) { out[i-w+1].to_i64() } else { n }
+        let ll = if x > 1 { out[i-2].to_i64() } else { l }
+        let nn = if y > 1 { out[i-2*w].to_i64() } else { n }
+        let pred = std.num.clamp(l+n-c,std.num.min(l,n),std.num.max(l,n))
+        let ctx = if ((l+1)&254)|((n+1)&254)|((c+1)&254)|((e+1)&254)|((ll+1)&254)|((nn+1)&254) == 0 {
+            ((l&1)|(n&2)|(c&4)|(e&8)|(ll&16)|(nn&32)).to_u64()
+        } else { 64+std.num.min(15,length((gap(l,c)+gap(n,c)+gap(e,n)).to_u64())) }
+        let tok = symbol(mut s,t,src,MASK+ctx)
+        let v = if tok < 6 { tok } else if tok == 6 { 6+raw(mut s,src,1) } else if tok < 15 {
+            let b = 4+(tok-7)/2
+            ((2|((tok-7)&1)) << (b-2))|raw(mut s,src,b-2)
+        } else { 128+raw(mut s,src,7) }
+        let d = if v&1 == 1 { ((v+1)/2).to_i64() } else { -(v/2).to_i64() }
+        out[i] = ((pred+d)&255).to_u8()
+    } }
+    } }
+    move out
+}
+
+/// Soft alpha is a second image after the colour, with its length last.
+pub fn decode(t: Tables, src: [u8]) -> Option<Image> {
+    if src.len() < 15 { return .None }
+    if src[0]&4 == 0 { return picture(t,src) }
+    let .Some((at,n)) = soft(src) else { return .None }
+    let .Some(out) = picture(t,src[..at]) else { return .None }
+    let .Some(soft) = picture(t,src[at..at+n]) else { return .None }
+    if soft.w != out.w || soft.h != out.h { return .None }
+    let keep = src[0]&8 != 0
+    for i in 0..out.w*out.h { cover(mut out.pixels,i*4,soft.pixels[i*4],keep) }
+    .Some(move out)
+}
+
+@inline
+@overflow(wrap)
+priv fn cover(mut px: [u8], at: u64, a: u8, keep: bool) {
+    if a == 255 { return }
+    px[at+3] = a
+    if keep { return }
+    for c in 0..3u64 { px[at+c] = ((px[at+c].to_u64()*a.to_u64()+127)/255).to_u8() }
+}
+
+/// Size, flags and start of the coded part. Flags: 1 exact alpha, 4 soft alpha, 8 colour already premultiplied, 32 square root of light.
+@derive(Copy) pub struct Shape { pub w: u64, pub h: u64, pub flags: u8, qi: u64, grain: [u64; 8], at: u64 }
+
+@overflow(wrap)
+pub fn shape(src: [u8]) -> Option<Shape> {
+    if src.len() < 15 { return .None }
+    let flags = src[0]
+    let at: u64 = 5
+    let w = 0u64
+    let h = 0u64
+    if flags&2 != 0 {
+        w = 1u64 << (src[1]&15).to_u64()
+        h = 1u64 << (src[1]>>4).to_u64()
+        at = 2
+    } else {
+        w = std.bytes.load_u16_le(src,1).to_u64()
+        h = std.bytes.load_u16_le(src,3).to_u64()
+    }
+    if w == 0 || h == 0 || w > 16384 || h > 16384 || w*h > 67108864 { return .None }
+    let qi = src[at].to_u64()
+    if qi < 12 || qi > 63 { return .None }
+    let grain = [0u64; 8]
+    for i in 0..4u64 {
+        grain[2*i] = (src[at+1+i]&15).to_u64()
+        grain[2*i+1] = (src[at+1+i]>>4).to_u64()
+    }
+    at += 5
+    if src.len() < at+16 { return .None }
+    .Some(Shape { w, h, flags, qi, grain, at })
+}
+
+@overflow(wrap)
+priv fn work(src: [u8], z: Shape, sink: bool) -> Work {
+    let cw = (z.w+7)/8
+    let ch = (z.h+7)/8
+    let cells = cw*ch
+    let empty = if sink { 0u64 } else { 1 }
+    Work {
+        s: Stream { a: std.bytes.load_u32_le(src,z.at).to_u64(), b: std.bytes.load_u32_le(src,z.at+4).to_u64(), c: std.bytes.load_u32_le(src,z.at+8).to_u64(), d: std.bytes.load_u32_le(src,z.at+12).to_u64(), at: z.at+16, bits: 0, bad: false },
+        cw, ch, pitch: cw*8, qi: z.qi, q: std.f64.exp2((z.qi.to_f64()-16.0)/8.0).to_f32(), grain: z.grain, lit: 1, wide: 1,
+        mean: Vec.filled(cells*3,0i64), dens: Vec.filled(cells*3,0u8), room: Vec.filled(ROOM,0u8),
+        level: Vec.filled(3072,0.0f32), dust: Vec.filled(CELLS*empty,0.0f32), dusted: [false; 6], coef: Vec.filled(1024*empty,0.0f32), tmp: Vec.filled(1056*empty,0.0f32),
+        plane: Vec.filled(cells*192*empty,0.0f32), sink, list: Vec.filled(LIST,0u32), count: 0, coefs: [], boxes: [[],[],[],[],[],[]], picture: 0
+    }
+}
+
+/// Everything that depends on order: numbers, block sizes and neighbour state.
+@overflow(wrap)
+priv fn walk(mut m: Work, t: Tables, src: [u8]) -> bool {
+    let cw = m.cw
+    let ch = m.ch
+    let k: i64 = 0
+    let tint = [0i64; 2]
+    for sy in 0..(ch+3)/4 { for sx in 0..(cw+3)/4 {
+        let x0 = sx*4
+        let y0 = sy*4
+        if m.s.bad { return false }
+        let pc: u64 = if sx > 0 || sy > 0 { 1 } else { 0 }
+        let whole = x0+4 <= cw && y0+4 <= ch && symbol(mut m.s,t,src,PART+pc) == 1
+        for q in 0..(if whole { 1u64 } else { 4 }) {
+            let x = x0+(q&1)*2
+            let y = y0+(q>>1)*2
+            if x >= cw || y >= ch { continue }
+            let kind = if !whole && x+2 <= cw && y+2 <= ch { symbol(mut m.s,t,src,PART+3+pc) } else { 0 }
+            let z = symbol(mut m.s,t,src,STEP).to_i64()
+            k += if z&1 == 1 { (z+1)/2 } else { -(z/2) }
+            if k < -6 || k > 6 { return false }
+            for j in 0..2u64 {
+                let tok = symbol(mut m.s,t,src,TINT+j)
+                tint[j] += signed(mut m.s,src,tok)
+                if tint[j] < -15 || tint[j] > 15 { return false }
+            }
+            if whole { block(mut m,t,src,x,y,5,k,tint) }
+            else if kind == 1 { block(mut m,t,src,x,y,4,k,tint) }
+            else if kind == 2 { block(mut m,t,src,x,y,2,k,tint); block(mut m,t,src,x,y+1,2,k,tint) }
+            else if kind == 3 { block(mut m,t,src,x,y,3,k,tint); block(mut m,t,src,x+1,y,3,k,tint) }
+            else {
+                for i in 0..4u64 {
+                    let xx = x+(i&1)
+                    let yy = y+(i>>1)
+                    if xx >= cw || yy >= ch { continue }
+                    let small = symbol(mut m.s,t,src,PART+6+pc)
+                    block(mut m,t,src,xx,yy,1-std.num.min(1,small),k,tint)
+                }
+            }
+        }
+    } }
+    !m.s.bad
+}
+
+/// The numbers of a picture, for a processor that draws many blocks at once.
+/// Six counts of blocks by kind, then the blocks (eight words each), then coefficients.
+/// `mask` is the exact alpha, a byte a pixel, when the picture has one.
+pub struct Numbers { pub kinds: [Vec<u32>; 6], pub coefs: Vec<u32>, pub grain: u32, pub step: f32, pub mask: Vec<u8> }
+
+pub fn numbers(t: Tables, all: [u8], picture: u64) -> Option<Numbers> {
+    let src = if soft(all) is .Some((at,_)) { all[..at] } else { all }
+    let .Some(z) = shape(src) else { return .None }
+    let m = work(src,z,true)
+    m.picture = picture
+    if !walk(mut m,t,src) { return .None }
+    let mask = if z.flags&1 != 0 { mask(mut m.s,t,src,z.w,z.h) } else { [] }
+    if m.s.bad || m.s.at+(m.s.bits+7)/8 != src.len() { return .None }
+    let grain: u64 = 0
+    for i in 0..8u64 { grain |= z.grain[i] << (4*i) }
+    let Work { boxes, coefs, q, .. } = move m
+    .Some(Numbers { kinds: move boxes, coefs: move coefs, grain: grain.to_u32(), step: q, mask: move mask })
+}
+
+/// Where the second picture, the soft alpha, starts and how long it is.
+pub fn soft(src: [u8]) -> Option<(u64,u64)> {
+    if src.len() < 34 || src[0]&4 == 0 { return .None }
+    let end = src.len()-4
+    let n = std.bytes.load_u32_le(src,end).to_u64()
+    if n < 15 || n+15 > end { return .None }
+    .Some((end-n,n))
+}
+
+/// What the drawing side needs once: steps, bands and signs of grain, waves. Floats.
+pub fn constants(t: Tables) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(12800)
+    for v in t.step { out.push(v) }
+    let band = Vec.filled(CELLS,0.0f32)
+    for k in 0..TYPES { for i in 0..WIDE[k]*TALL[k] {
+        let z = t.scan[START[k]+i].to_u64()
+        band[START[k]+(z&1023)] = ((z>>21)&7).to_f32()
+    } }
+    for v in band { out.push(v) }
+    for v in t.coin { out.push(v) }
+    for v in t.wave { out.push(v) }
+    move out
+}
+
+// Values arrive with half a step added for rounding.
+@inline
+priv fn squared(v: simd<f32, 8>) -> simd<f32, 8> {
+    let half = std.simd.f32x8.splat(0.5)
+    let x = std.simd.f32x8.clamp(std.simd.f32x8.sub(v,half),0.0,255.0)
+    std.simd.f32x8.fma(x,std.simd.f32x8.mul(x,std.simd.f32x8.splat(0.003921568627)),half)
+}
+
+@overflow(wrap)
+priv fn picture(t: Tables, src: [u8]) -> Option<Image> {
+    let .Some(z) = shape(src) else { return .None }
+    let w = z.w
+    let h = z.h
+    let flags = z.flags
+    let m = work(src,z,false)
+    if !walk(mut m,t,src) { return .None }
+    let cw = m.cw
+    let cells = m.cw*m.ch
+    let pitch = cw*8
+    let line = Vec.filled(pitch*4,0u8)
+    let out = Vec.filled(w*h*4,0u8)
+    let direct = w == pitch
+    let half = std.simd.f32x8.splat(0.5)
+    let root = flags&32 != 0
+    let full = std.simd.u32x8.splat(0xff000000u32)
+    let n = cells*64
+    for y in 0..h {
+        for g in 0..cw {
+            let o = y*pitch+g*8
+            let yy = std.simd.f32x8.add(std.simd.f32x8.load_slice(m.plane,o),half)
+            let cb = std.simd.f32x8.load_slice(m.plane,n+o)
+            let cr = std.simd.f32x8.load_slice(m.plane,2*n+o)
+            let r = std.simd.f32x8.fma(cr,std.simd.f32x8.splat(1.402),yy)
+            let v = std.simd.f32x8.fma(cb,std.simd.f32x8.splat(-0.344136),std.simd.f32x8.fma(cr,std.simd.f32x8.splat(-0.714136),yy))
+            let b = std.simd.f32x8.fma(cb,std.simd.f32x8.splat(1.772),yy)
+            if root {
+                r = squared(r)
+                v = squared(v)
+                b = squared(b)
+            }
+            let ri = std.simd.f32x8.to_u32(std.simd.f32x8.clamp(r,0.0,255.0))
+            let gi = std.simd.u32x8.rotate_left(std.simd.f32x8.to_u32(std.simd.f32x8.clamp(v,0.0,255.0)),8)
+            let bi = std.simd.u32x8.rotate_left(std.simd.f32x8.to_u32(std.simd.f32x8.clamp(b,0.0,255.0)),16)
+            let px = std.simd.u32x8.wrapping_add(std.simd.u32x8.wrapping_add(ri,gi),std.simd.u32x8.wrapping_add(bi,full))
+            if direct { std.simd.u32x8.store(px,mut out,o*4) } else { std.simd.u32x8.store(px,mut line,g*32) }
+        }
+        if !direct { for x in 0..w*4 { out[y*w*4+x] = line[x] } }
+    }
+    if flags&1 != 0 {
+        // Metal samples these with premultiplied alpha, as ImageIO did.
+        let a = mask(mut m.s,t,src,w,h)
+        for i in 0..w*h {
+            cover(mut out,i*4,a[i],flags&8 != 0)
+        }
+    }
+    if m.s.bad || m.s.at+(m.s.bits+7)/8 != src.len() { return .None }
+    .Some(Image { w, h, pixels: move out })
+}

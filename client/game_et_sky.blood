@@ -1,0 +1,136 @@
+namespace gamerender
+
+// Rain on Radar and snow on Railgun, as in cg_atmospheric.c. The map says how
+// much falls, how hard the gusts blow, and where there is open sky above.
+@derive(Copy)
+struct EtDrop { x: f32 = 0.0, y: f32 = 0.0, vx: f32 = 0.0, vy: f32 = 0.0, born: f32 = 0.0, until: f32 = 0.0 }
+
+struct EtSky {
+    pipeline: Option<mac.Obj> = .None, drops: Option<mac.Obj> = .None
+    n: Vec<f32> = [], heights: Vec<u8> = [], image: Vec<u8> = [], live: Vec<EtDrop> = [], zero: f64 = 0.0, seed: u32 = 1
+    // When the calm ends, the gust starts, it ends, and the calm is back.
+    calm: f32 = 0.0, blow: f32 = 0.0, drop: f32 = 0.0, back: f32 = 0.0
+}
+
+fn EtSky.open(mut s: EtSky, device: mac.Obj, lib: mac.Obj, d: mac.Obj, dir: str) needs { mac.Sys, Metal } {
+    let map = mac.read_text(Metal.leaf(mac.text(dir)))
+    let .Some(data) = uplink.atlas_bytes("$dir/../et/$map.sky",131200) else { return }
+    if !s.read(data) { return }
+    let .Some(v) = mac.Sys.function(lib,mac.text("et_fall")) else { return }
+    defer mac.Sys.release(v)
+    mac.Sys.set_vertex(d,v)
+    let err = mac.Out { raw: 0 }
+    s.pipeline = mac.Sys.pipeline(device,d,mut err)
+    s.image = Vec.filled(s.live.len()*48,0u8)
+    s.drops = mac.Sys.buffer(device,s.image,s.image.len(),0)
+}
+
+fn EtSky.read(mut s: EtSky, data: [u8]) -> bool {
+    if data.len() != 131200 { return false }
+    for i in 0..32u64 { let v = brush_float(data,i*4); if !(std.f32.abs(v) < 1048576.0) { return false }; s.n.push(v) }
+    for i in 128..131200u64 { s.heights.push(data[i]) }
+    let count = std.f32.clamp(std.f32.max(s.n[1],s.n[2]),0.0,4000.0).to_u64()
+    s.live = Vec.filled(count,EtDrop {})
+    s.gust(0.0)
+    count > 0 && s.n[15] != s.n[17] && s.n[16] != s.n[18]
+}
+
+priv fn EtSky.roll(mut s: EtSky) -> f32 {
+    s.seed = ((s.seed.to_u64()*1664525+1013904223)%4294967296).to_u32()
+    (s.seed>>8).to_f32()/16777216.0
+}
+priv fn EtSky.between(mut s: EtSky, i: u64) -> f32 { s.n[i]+s.roll()*(s.n[i+1]-s.n[i]) }
+priv fn EtSky.gust(mut s: EtSky, now: f32) {
+    s.calm = now+s.between(9); s.blow = s.calm+s.between(11)
+    s.drop = s.blow+s.between(13); s.back = s.drop+s.between(11)
+}
+
+// Ground and sky over a point. No sky above, no weather.
+fn EtSky.column(s: EtSky, x: f32, y: f32) -> Option<(f32,f32)> {
+    let i = std.f32.clamp((x-s.n[15])/(s.n[17]-s.n[15])*256.0,0.0,255.0).to_u64()
+    let j = std.f32.clamp((y-s.n[16])/(s.n[18]-s.n[16])*256.0,0.0,255.0).to_u64()
+    let (above,below) = (s.heights[j*256+i],s.heights[65536+j*256+i])
+    if above == 0 || below == 0 { return .None }
+    let ground = s.n[19]+below.to_f32()*(if s.n[20] == s.n[19] { 1.0 } else { (s.n[20]-s.n[19])/254.0 })
+    let sky = s.n[21]+above.to_f32()*(if s.n[22] == s.n[21] { 1.0 } else { (s.n[22]-s.n[21])/254.0 })
+    if ground >= sky { .None } else { .Some((ground,sky)) }
+}
+
+/// Replace what has landed or been left behind. Hands each new drop to `out`
+/// as its slot and twelve floats, and counts them.
+fn EtSky.fall(mut s: EtSky, eye: Pose, now: f32, mut out: std.bytes.Bytes, mut slots: Vec<u64>) {
+    let rain = s.n[0] == 1.0
+    if now >= s.back { s.gust(now) }
+    let blow = if now < s.calm { 0.0 } else if now < s.blow { (now-s.calm)/(s.blow-s.calm) } else if now < s.drop { 1.0 }
+        else { 1.0-(now-s.drop)/std.f32.max(0.001,s.back-s.drop) }
+    let (wx,wy) = (s.n[3]+blow*(s.n[5]-s.n[3]),s.n[4]+blow*(s.n[6]-s.n[4]))
+    for i in 0..s.live.len() {
+        let d = s.live[i]
+        if now < d.until {
+            let (x,y) = (d.x+d.vx*(now-d.born)-eye.x,d.y+d.vy*(now-d.born)-eye.y)
+            if d.vx == 0.0 && d.vy == 0.0 || x*x+y*y <= 1000000.0 { continue }
+        }
+        let a = s.roll().to_f64()*6.283185307179586
+        let r = 20.0+1000.0*s.roll()
+        let (x,y) = (eye.x+std.f64.sin(a).to_f32()*r,eye.y+std.f64.cos(a).to_f32()*r)
+        // Under a roof there is nothing to do. Look again in a sixteenth of a second.
+        let .Some((ground,sky)) = s.column(x,y) else { s.live[i] = EtDrop { born: now, until: now+0.0625 }; continue }
+        let z = ground+s.roll()*(sky-ground)
+        let vz = if rain { -880.0+(s.roll()*2.0-1.0)*100.0 } else { -80.0+(s.roll()*2.0-1.0)*25.0 }
+        let tall = if rain { 150.0+(s.roll()*2.0-1.0)*100.0 } else { 3.0+s.roll()*2.0 }
+        let weight = if rain { s.n[7]+blow*(s.n[8]-s.n[7]) } else { tall*0.5 }
+        // Where it lands is not where it formed.
+        let floor = ground
+        for _ in 0..2u64 {
+            let t = (z-floor)/-vz
+            if s.column(x+wx*t,y+wy*t) is .Some((g,_)) { floor = std.f32.min(g,z) }
+        }
+        let until = now+(z+(if rain { tall } else { 0.0 })-floor)/-vz
+        s.live[i] = EtDrop { x, y, vx: wx, vy: wy, born: now, until }
+        slots.push(i)
+        vector(mut out,x,y,z,now); vector(mut out,wx,wy,vz,tall); vector(mut out,floor,weight,until,0.0)
+    }
+}
+
+fn draw_et_sky(mut f: EtEffects, mut b: std.bytes.Bytes, e: mac.Obj, eye: Pose) needs { mac.Sys, Metal } {
+    let .Some(pipe) = f.sky.pipeline else { return }
+    let .Some(drops) = f.sky.drops else { return }
+    let .Some(art) = f.art else { return }
+    let clock = Metal.sky_time()
+    if f.sky.zero == 0.0 { f.sky.zero = clock }
+    let now = (clock-f.sky.zero).to_f32()
+    let slots: Vec<u64> = []
+    b.clear()
+    f.sky.fall(eye,now,mut b,mut slots)
+    let fresh = b.view_of()
+    for i in 0..slots.len() { for k in 0..48u64 { f.sky.image[slots[i]*48+k] = fresh[i*48+k] } }
+    if !slots.is_empty() { let _ = mac.Sys.copy_in(Metal.room(drops),f.sky.image,mac.size(f.sky.image.len())) }
+    mac.Sys.use_pipeline(e,pipe)
+    mac.Sys.use_texture(e,.Some(art),0)
+    mac.Sys.vertex_buffer(e,drops,0,0)
+    b.clear()
+    vector(mut b,now,f.sky.n[0],0.0,0.0)
+    mac.vertex_bytes(e,b,16,2)
+    mac.Sys.draw(e,3,0,3,f.sky.live.len(),0)
+    b.clear()
+}
+
+test "ET weather fills the open sky, falls to the ground and stays out of houses" {
+    let b = std.bytes.Bytes.new()
+    // Snow, 256 flakes, still air, on a square of 2048 with a roof over x > 0.
+    for v in [2.0f32,256.0,256.0,0.0,0.0,0.0,0.0,3.0,5.0,5.0,10.0,0.5,0.5,0.25,2.0,-1024.0,1024.0,1024.0,-1024.0,0.0,254.0,508.0,762.0] { b.push_u32_le(v.to_bits()) }
+    for _ in 23..32u64 { b.push_u32_le(0) }
+    for i in 0..65536u64 { b.push_byte(if i%256 >= 128 { 0 } else { 128 }) }
+    for _ in 0..65536u64 { b.push_byte(100) }
+    let s = EtSky {}
+    assert s.read(b.view_of())
+    let out = std.bytes.Bytes.new()
+    let slots: Vec<u64> = []
+    let eye = Pose { x: 0.0, y: 0.0, z: 64.0, yaw: 0.0, pitch: 0.0 }
+    for i in 0..64u64 { s.fall(eye,i.to_f32()*0.0625,mut out,mut slots) }
+    let formed = 0u64
+    for d in s.live { if d.x != 0.0 { formed += 1; assert d.x < 8.0 && d.until > d.born } }
+    assert formed > 240 && slots.len()*48 == out.len()
+    let .Some((ground,sky)) = s.column(-512.0,0.0) else { assert false; return }
+    assert ground == 100.0 && sky == 636.0 && s.column(512.0,0.0).is_none()
+}

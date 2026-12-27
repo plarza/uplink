@@ -1,0 +1,87 @@
+namespace wire
+
+/// Radio travels as an equipment request: 64 plus the command, 1 to 21, in
+/// the order of the three menus. The server repeats it for half a second as a
+/// shot from the speaker, which every client in the lobby hears once.
+/// A shot entry that marks where a round struck, its picture in the id.
+pub const CS_HOLE: u8 = 96
+/// Somebody pulled the trigger of an empty gun.
+pub const CS_CLICK: u8 = 97
+/// A player's flashlight is on. Its x is the charge left, of a hundred.
+pub const CS_LAMP: u8 = 98
+/// The spray can of both GoldSrc games, asked for and seen. Without a normal it met no wall.
+pub const GOLD_SPRAY: u8 = 59
+pub const SPRAY_LOGOS: u32 = 57
+pub const SPRAY_INKS: u32 = 9
+/// cl_logofile lambda and cl_logocolor orange, as the games ship.
+pub const SPRAY_LAMBDA: u8 = 29
+
+/// Which logo in which colour. An input that asks for the can says it where
+/// others name the last frame they saw, and the mark on the wall says it by how
+/// long its normal is.
+pub fn spray_choice(logo: u8, ink: u8) -> u32 { std.num.min(logo.to_u32(),SPRAY_LOGOS-1)+64*std.num.min(ink.to_u32(),SPRAY_INKS-1) }
+pub fn spray_known(choice: u32) -> u32 { if choice%64 < SPRAY_LOGOS && choice/64 < SPRAY_INKS { choice } else { SPRAY_LAMBDA.to_u32() } }
+pub fn GameShot.sprayed(mut a: GameShot, choice: u32) { let k = (choice+1).to_f32(); a.vx *= k; a.vy *= k; a.vz *= k }
+/// The normal at its proper length again, and the choice. None met no wall.
+pub fn GameShot.spray(a: GameShot) -> Option<(GameShot,u32)> {
+    let long = std.f32.sqrt(a.vx*a.vx+a.vy*a.vy+a.vz*a.vz)
+    if !(long >= 0.5 && long < 1024.0) { return .None }
+    let mark = a
+    mark.vx /= long; mark.vy /= long; mark.vz /= long
+    .Some((mark,spray_known((long+0.5).to_u32()-1)))
+}
+
+test "a spray carries its logo and colour through a snapshot" {
+    for logo in 0..57u8 { for ink in 0..9u8 {
+        let choice = spray_choice(logo,ink)
+        let f = GameFrame { tick: 4 }
+        f.shots.push(GameShot { id: 9, weapon: GOLD_SPRAY, x: 100.25, vx: 0.6, vy: -0.48, vz: 0.64 })
+        f.shots[0].sprayed(choice)
+        let .Some(back) = decode_frame(encode_frame(f)) else { assert false; return }
+        let .Some((mark,seen)) = back.shots[0].spray() else { assert false; return }
+        assert seen == choice && std.f32.abs(mark.vx-0.6) < 0.001 && std.f32.abs(mark.vy+0.48) < 0.001
+    } }
+    assert GameShot {}.spray().is_none() && spray_known(57) == 29 && spray_known(9*64) == 29 && spray_choice(255,255) == 56+512
+}
+pub const CS_RADIO: u8 = 64
+pub const CS_RADIO_COUNT: u8 = 21
+
+pub fn cs_radio(w: u8) -> bool { w > CS_RADIO && w <= CS_RADIO+CS_RADIO_COUNT }
+
+/// First command and length of each menu: Z, X and C.
+pub fn cs_radio_menu(menu: u8) -> (u8,u8) {
+    match menu { 1 => (1,6), 2 => (7,6), 3 => (13,9), _ => (0,0) }
+}
+
+priv const LABELS: [str; 21] = [
+    "Cover Me", "You Take the Point", "Hold This Position",
+    "Regroup Team", "Follow Me", "Taking Fire, Need Assistance",
+    "Go", "Fall Back", "Stick Together Team",
+    "Get in Position", "Storm the Front", "Report In",
+    "Affirmative/Roger", "Enemy Spotted", "Need Backup",
+    "Sector Clear", "I'm in Position", "Reporting In",
+    "She's gonna Blow!", "Negative", "Enemy Down",
+]
+priv const SPOKEN: [str; 21] = [
+    "Cover Me!", "You Take the Point.", "Hold This Position.",
+    "Regroup Team.", "Follow Me.", "Taking Fire...Need Assistance!",
+    "Go go go!", "Team, fall back!", "Stick together, team.",
+    "Get in position and wait for my go.", "Storm the Front!", "Report in, team.",
+    "Affirmative.", "Enemy spotted.", "Need backup.",
+    "Sector clear.", "I'm in position.", "Reporting in.",
+    "Get out of there, it's gonna blow!", "Negative.", "Enemy down.",
+]
+priv const CLIPS: [str; 21] = [
+    "ct_coverme", "takepoint", "position",
+    "regroup", "followme", "fireassis",
+    "com_go", "fallback", "sticktog",
+    "com_getinpos", "stormfront", "com_reportin",
+    "ct_affirm", "ct_enemys", "ct_backup",
+    "clear", "ct_inpos", "ct_reportingin",
+    "blow", "negative", "enemydown",
+]
+
+/// From titles.txt, cstrike_english.txt and sentences.txt.
+pub fn cs_radio_label(n: u8) -> str { if n >= 1 && n <= 21 { LABELS[n.to_u64()-1].clone() } else { "" } }
+pub fn cs_radio_text(w: u8) -> str { if cs_radio(w) { SPOKEN[(w-CS_RADIO).to_u64()-1].clone() } else { "" } }
+pub fn cs_radio_clip(w: u8) -> str { if cs_radio(w) { CLIPS[(w-CS_RADIO).to_u64()-1].clone() } else { "" } }

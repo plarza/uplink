@@ -1,0 +1,369 @@
+namespace uplinkd
+
+@derive(std.Json)
+struct MapEntity {
+    classname: str = "", origin: str = "", target: str = "", targetname: str = ""
+    mins: str = "", maxs: str = "", notfree: str = "", mdl: str = "", angle: str = "", angles: str = ""
+    team: str = "", dmg: str = "", spawnflags: str = "", count: str = "", wait: str = ""
+    health: str = "", armorvalue: str = "", item: str = ""
+    ammo_shells: str = "", ammo_nails: str = "", ammo_rockets: str = "", ammo_cells: str = ""
+    no_grenades_1: str = "", no_grenades_2: str = "", ammo_detpack: str = ""
+    goal_no: str = "", activate_goal_no: str = "", delay: str = ""
+}
+
+@derive(Copy)
+struct WorldTrigger {
+    push: bool = false, yaw: f32 = 0.0, damage: u16 = 16384, interval: u64 = 0
+    bypass: bool = false, exits: u64 = 1
+}
+@derive(Copy)
+struct WorldSupply {
+    shells: u16 = 0, nails: u16 = 0, rockets: u16 = 0, cells: u16 = 0
+    gren1: u16 = 0, gren2: u16 = 0, detpack: bool = false
+    health: u16 = 0, armor: u16 = 0, wait: u64 = 0
+    rx: f32 = 0.0, ry: f32 = 0.0, rz: f32 = 0.0
+}
+
+priv fn point3(text: str) -> Option<wire.Body> {
+    let values: [f32; 3] = [0.0; 3]
+    let i: u64 = 0
+    for word in text.trim().replace("\t"," ").split(" ") {
+        if word.is_empty() { continue }
+        let value = std.num.parse_f64(word) catch { _ => return .None }
+        if i == 3 || !(std.f64.abs(value) <= 1048576.0) { return .None }
+        values[i] = value.to_f32()
+        i += 1
+    }
+    if i != 3 { return .None }
+    .Some(wire.Body { x: values[0], y: values[1], z: values[2] })
+}
+
+priv fn MapEntity.yaw(e: MapEntity) -> f32 {
+    if e.angle.is_empty() {
+        if point3(e.angles) is .Some(a) { return a.y }
+        return 0.0
+    }
+    let angle = (std.num.parse_f64(e.angle) ?? 0.0).to_f32()
+    if std.f32.abs(angle) <= 1048576.0 { angle } else { 0.0 }
+}
+
+priv fn amount(text: str, fallback: u64) -> u16 {
+    std.num.min(16384,std.num.parse_u64(text) ?? fallback).to_u16()
+}
+
+priv fn pickup(name: str) -> (u8,u16) {
+    match name {
+        "weapon_machinegun" => (2,40), "weapon_shotgun" => (3,10),
+        "weapon_grenadelauncher" => (4,10), "weapon_rocketlauncher" => (5,10),
+        "weapon_lightning" => (6,100), "weapon_railgun" => (7,10),
+        "weapon_plasmagun" => (8,50), "weapon_bfg" => (9,20),
+        "item_health_small" => (64,5), "item_health" => (64,25),
+        "item_health_large" => (64,50), "item_healthkit" => (64,25),
+        "item_armor_body" => (65,100), "item_armor_combat" => (65,50),
+        "item_armor1" => (65,50), "item_armor3" => (65,200),
+        "item_quad" => (66,30), "item_haste" => (67,30), "item_invis" => (68,30),
+        "ammo_bullets" => (69,2), "ammo_shells" => (69,3), "ammo_grenades" => (69,4),
+        "ammo_rockets" => (69,5), "ammo_lightning" => (69,6), "ammo_slugs" => (69,7),
+        "ammo_cells" => (69,8), "ammo_bfg" => (69,9),
+        "item_health_mega" => (70,100), "item_armor_shard" => (71,5),
+        "item_regen" => (72,30), "item_flight" => (73,60), "item_enviro" => (74,30),
+        _ => (0,0),
+    }
+}
+
+priv fn Sim.brush_entity(mut s: Sim, e: MapEntity, entities: [MapEntity], offset: f32) {
+    let .Some(lo) = point3(e.mins) else { return }
+    let .Some(hi) = point3(e.maxs) else { return }
+    if hi.x < lo.x || hi.y < lo.y || hi.z < lo.z { return }
+    let (x,y,z) = ((lo.x+hi.x)*0.5,(lo.y+hi.y)*0.5,(lo.z+hi.z)*0.5)
+    let flags = std.num.parse_u64(e.spawnflags) ?? 0
+    let gold = s.game == 1 || s.game == 3
+    if e.classname == "trigger_heal" || e.classname == "trigger_ammo" {
+        let heal = e.classname == "trigger_heal"
+        let item = wire.GameItem { kind: if heal { 64 } else { 69 }, x,y,z }
+        let supply = WorldSupply { rx: hi.x-x, ry: hi.y-y, rz: hi.z-z }
+        s.prizes.push(Prize { item, value: if heal { 20 } else { 0 }, supply })
+        return
+    }
+    if s.game == 3 && (e.classname == "func_nogrenades" || e.classname == "func_nobuild") {
+        s.bans.push(TfcBan { lo, hi, build: e.classname == "func_nobuild" })
+        return
+    }
+    if e.classname == "trigger_hurt" {
+        if flags & (if gold { 2 } else { 1 }) != 0 { return }
+        let damage = amount(e.dmg,5)
+        // GoldSrc specifies damage per second in half-second pulses. The
+        // id maps specify damage per server frame, or per second for SLOW.
+        let interval: u64 = if gold { 64 } else if flags & 16 != 0 { 128 } else { 8 }
+        if gold { damage = (damage+1)/2 }
+        let trigger = WorldTrigger { damage, interval, bypass: !gold && flags & 8 != 0 }
+        s.zones.push(Zone { lo, hi, dest: lo, hurt: true, trigger })
+        return
+    }
+    if e.target.is_empty() { return }
+    let start = s.zones.len()
+    for target in entities {
+        if target.targetname != e.target { continue }
+        let .Some(dest) = point3(target.origin) else { continue }
+        if e.classname == "trigger_teleport" {
+            if !gold && flags & 1 != 0 { return }
+            dest.z -= offset
+            let yaw = target.yaw()
+            if !gold {
+                let radians = yaw.to_f64()*0.017453292519943295
+                dest.vx = std.f64.cos(radians).to_f32()*400.0
+                dest.vy = std.f64.sin(radians).to_f32()*400.0
+            }
+            s.zones.push(Zone { lo, hi, dest, hurt: false, trigger: WorldTrigger { yaw } })
+        } else {
+            if dest.z <= z { continue }
+            let time = std.f32.sqrt((dest.z-z)/400.0)
+            dest.vx = (dest.x-x)/time
+            dest.vy = (dest.y-y)/time
+            dest.vz = time*800.0
+            s.zones.push(Zone { lo, hi, dest, hurt: false, trigger: WorldTrigger { push: true } })
+            return
+        }
+    }
+    let exits = s.zones.len()-start
+    if exits > 1 { s.zones[start].trigger.exits = exits }
+}
+
+fn Sim.entities(mut s: Sim, text: str) fails { wire.Bad } {
+    let entities = std.json.decode<Vec<MapEntity>>(text) catch { _ => fail wire.Bad { why: "invalid map entities" } }
+    let offset: f32 = if s.game == 1 || s.game == 3 { 35.0 } else { 23.0 }
+    let sides: Vec<str> = []
+    for e in entities {
+        if e.notfree == "1" { continue }
+        if s.game == 1 && (e.classname == "func_ladder" || e.classname == "func_water") {
+            let .Some(lo) = point3(e.mins) else { continue }
+            let .Some(hi) = point3(e.maxs) else { continue }
+            s.terrain.cs_zone(lo,hi,e.classname == "func_water")?
+            continue
+        }
+        if e.classname == "trigger_heal" || e.classname == "trigger_ammo" || e.classname == "trigger_push" ||
+            e.classname == "trigger_hurt" || e.classname == "trigger_teleport" {
+            s.brush_entity(e,entities,offset)
+            continue
+        }
+        if s.game == 0 && e.classname == "trigger_multiple" { s.q3_alcove(e,entities); continue }
+        if e.origin.is_empty() { continue }
+        let spawn = e.classname == "info_player_deathmatch" || e.classname == "info_player_start" || e.classname == "info_player_teamspawn" ||
+            e.classname == "team_CTF_redspawn" || e.classname == "team_CTF_bluespawn" || e.classname == "team_CTF_redplayer" || e.classname == "team_CTF_blueplayer"
+        let pack = e.mdl == "models/backpack.mdl"
+        let gun = if s.game == 1 && e.classname == "armoury_entity" { cs_armoury(amount(e.item,0).to_u64()) } else { 0 }
+        let (kind,value) = if gun != 0 { (gun,0u16) } else if pack { (69u8,0u16) } else if s.game == 0 && e.classname == "holdable_teleporter" { (75u8,1u16) }
+            else if s.game == 0 && e.classname == "holdable_medkit" { (76u8,1u16) }
+            else { pickup(e.classname) }
+        if !spawn && kind == 0 { continue }
+        let .Some(b) = point3(e.origin) else { continue }
+        if spawn {
+            b.z -= offset
+            s.angles.push(e.yaw())
+            s.spawns.push(b)
+            if s.game == 3 { s.gifts.push(tfc_gift(entities,e.activate_goal_no)) }
+            continue
+        }
+        if gun != 0 {
+            let floor = s.terrain.ray(b.x,b.y,b.z+8.0,0.0,0.0,-4096.0)
+            if floor < 1.0 { b.z = b.z+8.0-4096.0*floor }
+            if wire.cs_slot(gun) == 1 { s.armoury = true }
+        }
+        if s.game == 3 && (kind == 64 || kind == 65) {
+            // CItem::Spawn drops kits and vests to the floor. Backpacks hang where they were put.
+            let fall = s.terrain.ray(b.x,b.y,b.z+1.0,0.0,0.0,-256.0)
+            if fall > 0.0 && fall < 1.0 { b.z += 1.0-256.0*fall }
+        }
+        // Which way it faces, in eighths of a turn, hides below a thousandth of a unit.
+        if s.game == 3 { b.x = std.f32.floor(b.x+0.5)+((e.yaw()/45.0+8.5).to_u32()%8).to_f32()/1024.0 }
+        let supply = WorldSupply { wait: amount(e.wait,0).to_u64() }
+        if pack {
+            supply.shells = amount(e.ammo_shells,0); supply.nails = amount(e.ammo_nails,0)
+            supply.rockets = amount(e.ammo_rockets,0); supply.cells = amount(e.ammo_cells,0)
+            supply.gren1 = amount(e.no_grenades_1,0); supply.gren2 = amount(e.no_grenades_2,0)
+            supply.detpack = amount(e.ammo_detpack,0) != 0
+            supply.health = amount(e.health,0)
+            supply.armor = amount(e.armorvalue,0)
+        }
+        if s.game == 0 && kind != 69 { value = amount(e.count,value.to_u64()) }
+        if s.game == 0 && amount(e.spawnflags,0)&1 == 0 {
+            if s.terrain.q3_drop(b.x,b.y,b.z) is .Some(z) { b.z = z }
+        }
+        let ammo_count = if s.game == 0 && kind == 69 { amount(e.count,0) } else { 0 }
+        let prize = Prize { ammo_count, item: wire.GameItem { kind, x: b.x, y: b.y, z: b.z }, value, supply }
+        if s.game == 0 {
+            // A targeted item is never seen. A starting point hands it over.
+            if e.targetname != "" { s.q3_boons(entities,e.targetname,prize); s.q3_charge(entities,e.targetname,prize); continue }
+            prize.ready = q3_first_spawn(kind,s.prizes.len())
+            if e.team != "" {
+                let .Some(at) = sides.find_index({ t => t == e.team }) else { sides.push(e.team.clone()); prize.team = sides.len().to_u8(); s.prizes.push(prize); continue }
+                prize.team = (at+1).to_u8()
+            }
+        }
+        s.prizes.push(prize)
+    }
+    s.q3_turns()
+    s.q3_fill()
+    if s.spawns.is_empty() { fail wire.Bad { why: "no player spawns" } }
+    // Discard hazardous or duplicate starts, keeping angle and position paired.
+    let kept: u64 = 0
+    for i in 0..s.spawns.len() {
+        let b = s.spawns[i]
+        let unsafe_spawn = false
+        for zone in s.zones {
+            if zone.hurt && zone.touches(b,s.game) { unsafe_spawn = true; break }
+        }
+        if unsafe_spawn { continue }
+        for j in 0..kept {
+            if distance2(b,s.spawns[j]) == 0.0 { unsafe_spawn = true; break }
+        }
+        if unsafe_spawn { continue }
+        s.spawns[kept] = b
+        s.angles[kept] = s.angles[i]
+        if i < s.gifts.len() { s.gifts[kept] = s.gifts[i] }
+        kept += 1
+    }
+    if kept > 0 {
+        s.spawns.truncate(kept)
+        s.angles.truncate(kept)
+    }
+}
+
+pub fn Sim.new(map: u16, dir: str) -> Sim needs { std.sys.Fs } fails { wire.Bad } {
+    let data = std.sys.Fs.read("$dir/collision.bin") catch { _ => fail wire.Bad { why: "missing collision" } }
+    let text = std.sys.Fs.read_text("$dir/entities.json") catch { _ => fail wire.Bad { why: "missing entities" } }
+    let s = Sim { game: (map/256).to_u8(), terrain: wire.Terrain.new(data)? }
+    if std.sys.Fs.exists("$dir/movers.bin") ?? false {
+        let movers = std.sys.Fs.read("$dir/movers.bin") catch { _ => fail wire.Bad { why: "missing mover data" } }
+        s.terrain.load_movers(movers)?
+    }
+    if s.game == 0 && (std.sys.Fs.exists("$dir/q3-liquid.bin") ?? false) {
+        let water = std.sys.Fs.read("$dir/q3-liquid.bin") catch { _ => fail wire.Bad { why: "missing liquid data" } }
+        s.terrain.q3_liquids(water)?
+    }
+    if s.game == 1 && (std.sys.Fs.exists("$dir/../cs-rig1.bin") ?? false) {
+        s.cs_rigs("$dir/..")?
+    }
+    if s.game == 1 && (std.sys.Fs.exists("$dir/cs-materials.bin") ?? false) {
+        let materials = std.sys.Fs.read("$dir/cs-materials.bin") catch { _ => fail wire.Bad { why:"missing CS materials" } }
+        s.cs_surfaces(materials)?
+    }
+    if s.game == 2 && (std.sys.Fs.exists("$dir/et-places.bin") ?? false) {
+        let places = std.sys.Fs.read("$dir/et-places.bin") catch { _ => fail wire.Bad { why: "missing ET water and ladders" } }
+        s.terrain.et_places(places)?
+    }
+    if s.game == 2 && (std.sys.Fs.exists("$dir/surfaces.bin") ?? false) {
+        let kinds = std.sys.Fs.read("$dir/surfaces.bin") catch { _ => fail wire.Bad { why: "missing ET surfaces" } }
+        // From another bake of the map, they say nothing. Everything is stone then.
+        s.ground = (try s.terrain.et_ground(data,kinds)).ok() ?? wire.EtGround {}
+    }
+    s.entities(text)?
+    if (s.game == 1 || s.game == 3) && (std.sys.Fs.exists("$dir/cs-zones.bin") ?? false) {
+        let zones = std.sys.Fs.read("$dir/cs-zones.bin") catch { _ => fail wire.Bad { why:"missing CS zones" } }
+        s.terrain.cs_decode(zones)?
+    }
+    move s
+}
+
+priv fn Zone.touches(z: Zone, b: wire.Body, game: u8) -> bool {
+    let r: f32 = if game == 0 { 15.0 } else if game == 2 { 18.0 } else { 16.0 }
+    if b.x+r < z.lo.x || b.x-r > z.hi.x || b.y+r < z.lo.y || b.y-r > z.hi.y || b.z > z.hi.z { return false }
+    let height: f32 = if game == 0 { if b.duck { 40.0 } else { 56.0 } }
+        else if !b.duck { 72.0 } else if game == 2 { 48.0 } else { 36.0 }
+    b.z+height >= z.lo.z
+}
+
+priv fn Prize.near(p: Prize, b: wire.Body, game: u8) -> bool {
+    let (x,y,z) = (p.item.x-b.x,p.item.y-b.y,p.item.z-b.z)
+    let a = p.supply
+    if a.rx > 0.0 {
+        return std.f32.abs(x) <= a.rx+18.0 && std.f32.abs(y) <= a.ry+18.0 &&
+            z >= -a.rz && z <= a.rz+(if b.duck { 48.0 } else { 72.0 })
+    }
+    if game == 0 { return x >= -44.0 && x <= 50.0 && std.f32.abs(y) <= 36.0 && std.f32.abs(z-24.0) <= 36.0 }
+    x*x+y*y+(z-24.0)*(z-24.0) <= 1600.0
+}
+
+fn Fighter.resupply(mut f: Fighter, supply: WorldSupply) -> bool {
+    if f.p.role == 0 || f.p.role > 10 { return false }
+    let cap = wire.tfc_limits(f.p.role)
+    let (hp,armor) = (f.p.health,f.p.armor)
+    if hp < cap.0 { f.p.health = std.num.min(cap.0,hp+supply.health) }
+    if armor < cap.1 { f.p.armor = std.num.min(cap.1,armor+supply.armor) }
+    hp != f.p.health || armor != f.p.armor
+}
+
+fn Sim.touch_world(mut s: Sim, i: u64) {
+    let b = s.people[i].b
+    if b.z < -65536.0 {
+        s.people[i].p.health = 0
+        s.people[i].ready = s.now+128
+        return
+    }
+    for j in 0..s.zones.len() {
+        let z = s.zones[j]
+        if !z.touches(b,s.game) { continue }
+        let t = z.trigger
+        if z.hurt {
+            if !t.bypass && s.people[i].suit > s.now { continue }
+            // A lethal pit must still fire when entered during a slow damage pulse.
+            if s.people[i].hazard_until > s.now && !(t.bypass && t.damage >= s.people[i].p.health) { continue }
+            if s.game == 0 { s.people[i].arena.killer = 0; s.people[i].arena.cause = 44; s.people[i].arena.gibbed = false }
+            if t.bypass {
+                let hp = s.people[i].p.health
+                s.people[i].p.health = hp-std.num.min(hp,t.damage)
+                if hp <= t.damage { s.people[i].ready = s.now+128; s.people[i].et.killer = 0; s.people[i].et.cause = 102 }
+            } else {
+                let owner = s.people[i].score
+                s.apply_damage(i,owner,t.damage,if s.game == 2 { 102 } else { 0 },false)
+            }
+            s.people[i].hazard_until = s.now+t.interval
+            if s.people[i].p.health == 0 { return }
+        } else if t.push {
+            if b.vz > 0.0 { continue }
+            b.vx = z.dest.vx; b.vy = z.dest.vy; b.vz = z.dest.vz
+            b.ground = false
+            s.people[i].b = b
+        } else if s.people[i].portal_until <= s.now {
+            let exit = s.zones[j+(s.now+i)%t.exits]
+            b = exit.dest
+            if s.game == 0 { b.q3_impulse = 21 }
+            s.people[i].b = b
+            s.people[i].cmd.yaw = exit.trigger.yaw
+            s.people[i].cmd.pitch = 0.0
+            s.people[i].portal_until = s.now+16
+            if s.game == 0 { s.q3_telefrag(i) }
+            break
+        }
+    }
+    let turn: (u8,u64) = (0,0)
+    let had = s.people[i].tfc_pockets()
+    for prize in mut s.prizes {
+        if prize.ready > s.now || !prize.near(b,s.game) { continue }
+        let a = prize.supply
+        let seconds: u64 = 0
+        if s.game == 3 && (prize.item.kind == 64 || prize.item.kind == 65) {
+            let pack = WorldSupply {}
+            if prize.item.kind == 64 { pack.health = prize.value } else { pack.armor = prize.value }
+            if s.people[i].resupply(pack) { seconds = 16 }
+        } else {
+            seconds = take_prize(mut s.people[i],prize,s.now,s.game)
+            if s.game == 3 && s.people[i].tfc_supply(a) { seconds = 5 }
+            if s.game == 3 && (a.health != 0 || a.armor != 0) && s.people[i].resupply(a) { seconds = 5 }
+        }
+        if seconds == 0 { continue }
+        if a.wait > 0 { seconds = a.wait }
+        if s.game == 2 && s.people[i].et.left != 0 {
+            // Its place is taken by the gun that was in hand.
+            let e = s.people[i].et
+            prize.item.kind = e.left; prize.value = e.left_rounds; prize.ammo_count = e.left_loose; prize.ready = s.now+128; prize.expires = s.now+3840
+            s.people[i].et.left = 0
+            continue
+        }
+        if prize.expires != 0 { prize.expires = s.now; prize.ready = s.now+128 }
+        else { prize.ready = s.now+seconds*128 }
+        if prize.team != 0 { turn = (prize.team,prize.ready) }
+    }
+    if s.game == 3 { s.tfc_gained(i,had) }
+    if turn.0 != 0 { s.q3_turn(turn.0,turn.1) }
+}

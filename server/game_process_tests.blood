@@ -1,0 +1,138 @@
+namespace uplinkd
+
+test "map identifiers preserve title gaps and exclude the leave sentinel" {
+    for (first, last) in [(0u16, 30u16), (256, 286), (512, 517), (768, 782)] {
+        assert valid_map(first) && valid_map(last)
+        assert !valid_map(last + 1) && !valid_map(first + 255)
+    }
+    assert !valid_map(1024) && !valid_map(wire.NO_MAP)
+}
+
+test "match records preserve boundaries and the last close delivers EOF" {
+    if !std.os.linux() { return }
+    provide { MatchOS } {
+        let pair = [0i32; 2]
+        assert MatchOS.pair(1, 5 | std.os.SOCK_NONBLOCK | std.os.O_CLOEXEC, 0, mut pair) == 0
+        defer { let _ = MatchOS.close(pair[1]) }
+        let data = Vec.filled(2048, 0u8)
+        assert read_match(pair[1], mut data) < 0
+        let b = std.bytes.Bytes.new()
+        command(mut b, ENTER, 513)
+        b.push_str("abc")
+        assert offer(pair[0], b)
+        command(mut b, LEAVE, 513)
+        assert offer(pair[0], b)
+        let _ = MatchOS.close(pair[0])
+        assert read_match(pair[1], mut data) == 6
+        assert data[0] == ENTER && data[1] == 1 && data[2] == 2
+        assert read_match(pair[1], mut data) == 3 && data[0] == LEAVE
+        assert read_match(pair[1], mut data) == 0
+    }
+}
+
+test "workers share the last allowed CPU and leave the rest for voice" {
+    let sparse = [5u8, 0, 144]
+    let cpu = match_cpu(mut sparse)
+    assert cpu.len() == 3 && cpu[0] == 0 && cpu[1] == 0 && cpu[2] == 128
+    assert sparse[0] == 5 && sparse[1] == 0 && sparse[2] == 16
+    let single = [0u8, 4]
+    let shared = match_cpu(mut single)
+    assert single[1] == 4 && shared[1] == 4
+}
+
+test "match scheduler skips missed ticks and distinguishes startup from a stall" {
+    assert deadline(0, STEP / 2) == STEP
+    assert deadline(STEP, STEP + 1) == 2 * STEP
+    assert deadline(0, 128 * STEP + 1) == 129 * STEP
+    assert remaining(false, SEC, SEC * 3) == SEC * 6
+    assert remaining(true, SEC, SEC * 3) == 0
+    assert remaining(false, SEC, SEC * 16) == 0
+    assert remaining(true, SEC, SEC - 1) == SEC * 2
+}
+
+test "match scheduler limits each turn across a full lobby and keeps fragment numbers" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Fixed } {
+        let c = new_core()?
+        c.saved.server.max = 128
+        let bots: Vec<Bot> = []
+        let m = Match { map: 0, fd: -1, players: [], heard: 0, frame: Vec.filled(wire.GAME_CHUNK * 8, 42u8) }
+        for i in 0..wire.MAP_CAP {
+            bots.push(bot("seat$i", (1024 + i).to_u16()))
+            join(mut c, mut bots[i], "seat$i", "good", "", SEC)?
+            c.handle(i, .Play { map: 0 })
+            m.players.push(Seat { id: c.peers[i].client.id, cid: c.peers[i].cid, index: i })
+        }
+        let size = m.frame.len()
+        m.begin_frame(size, SEC)
+        for turn in 0..32u64 {
+            let budget: u64 = 16
+            let done = m.distribute(mut c, mut budget)
+            assert done == (turn == 31)
+            assert budget == 0 && c.out.len() == 16
+            for k in 0..16u64 { assert c.out[k].to == bots[turn * 2 + k / 8].addr }
+            c.out.clear()
+        }
+        for p in c.peers { assert p.frame == 1 }
+    }
+}
+
+test "match scheduler resumes a split frame and skips a replaced connection" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Fixed } {
+        let c = new_core()?
+        let bots = [bot("left", 1024), bot("kept", 1025)]
+        let m = Match { map: 0, fd: -1, players: [], heard: 0, frame: Vec.filled(wire.GAME_LIMIT, 42u8) }
+        for i in 0..2u64 {
+            join(mut c, mut bots[i], "seat$i", "good", "", SEC)?
+            c.handle(i, .Play { map: 0 })
+            m.players.push(Seat { id: c.peers[i].client.id, cid: c.peers[i].cid, index: i })
+        }
+        m.begin_frame(wire.GAME_LIMIT, SEC)
+        let budget: u64 = 16
+        assert !m.distribute(mut c, mut budget)
+        assert m.part == 16 && c.out.len() == 16
+        c.out.clear()
+        c.peers[0].cid ^= 1
+        let _ = try m.players.swap_remove(0)
+        for turn in 0..4u64 {
+            budget = 16
+            let done = m.distribute(mut c, mut budget)
+            assert done == (turn == 3)
+            assert c.peers[1].frame == 1 && c.out.len() == 16
+            for p in c.out { assert p.to == bots[1].addr }
+            c.out.clear()
+        }
+        assert m.size == 0
+        match_failed(mut c, 0)
+        for p in c.peers { assert p.playing == wire.NO_MAP && !p.gone }
+    }
+}
+
+test "match passes on what is typed, and keeps the dead of Counter-Strike among themselves" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Fixed } {
+        let c = new_core()?
+        let bots: Vec<Bot> = []
+        let frame = wire.GameFrame { tick: 4 }
+        for i in 0..4u64 {
+            bots.push(bot("seat$i", (1024 + i).to_u16()))
+            join(mut c, mut bots[i], "seat$i", "good", "", SEC)?
+            c.handle(i, .Play { map: if i == 3 { 0 } else { 256 } })
+            // The second of them is dead.
+            if i < 3 { frame.players.push(wire.GamePlayer { id: c.peers[i].client.id, health: if i == 1 { 0 } else { 100 } }) }
+        }
+        let bytes = wire.encode_frame(frame)
+        let m = Match { map: 256, fd: -1, players: [], heard: 0, frame: Vec.filled(wire.GAME_LIMIT, 0u8), last: bytes.len() }
+        for i in 0..bytes.len() { m.frame[i] = bytes[i] }
+        let now = SEC
+        // Two living hear the living, and only the dead one the dead.
+        for (who,heard) in [(0u64,2u64),(1,1),(2,2)] {
+            for b in mut bots { b.heard.clear() }
+            c.says.push(GameLine { id: c.peers[who].client.id, map: 256, text: "hi", side: false })
+            m.speak(mut c)
+            c.says.clear()
+            run_for(mut c, mut bots, mut now, 64)
+            let told = 0u64
+            for b in bots { for d in b.heard { if d is .GameSaid { from, map, text, dead, .. } { assert from == c.peers[who].client.id && map == 256 && text == "hi" && dead == (who == 1); told += 1 } } }
+            assert told == heard
+        }
+    }
+}

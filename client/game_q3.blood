@@ -1,0 +1,127 @@
+namespace gamerender
+
+// The arena renderer moves the gun and bobs the eye itself, after cg_view and
+// cg_weapons. Only the field of view and the landing dip are shared.
+fn Motion.q3_view(m: Motion, p: wire.GamePlayer, step: f32, bob: f32, scoped: f32) -> ViewMotion {
+    ViewMotion { projection: 1.0+(scoped-1.0)*m.zoom, lift: -4.0*m.land }
+}
+
+// Health color includes the part of armor that can absorb damage before death.
+fn q3_color(p: wire.GamePlayer) -> u32 {
+    let hp = p.health.to_u32()
+    let effective = hp+std.num.min(p.armor.to_u32(),hp*66/34)
+    let green = if effective >= 60 { 255 } else if effective <= 30 { 0 } else { (effective-30)*255/30 }
+    let blue = if effective >= 100 { 255 } else if effective <= 66 { 0 } else { (effective-66)*255/34 }
+    0xff0000|(green<<8)|blue
+}
+
+fn q3_hud(mut b: std.bytes.Bytes, width: f32, height: f32, p: wire.GamePlayer, tick: u32, extended: bool) {
+    q3_fields(mut b,width,height,p,tick,extended,0)
+}
+
+fn q3_fields(mut b: std.bytes.Bytes, width: f32, height: f32, p: wire.GamePlayer, tick: u32, extended: bool, icons: u8) {
+    let x = (width-640.0)*0.5
+    let orange: u32 = 0xffb000
+    let white: u32 = 0xffffff
+    let red: u32 = 0xff3333
+    if extended && (p.owned&1 != 0 || p.flags&16384 != 0) {
+        sprite(mut b,if p.owned&1 != 0 { 54 } else { 55 },width-48.0,-height*0.5-24.0,48.0,48.0,white,1.0,1.0)
+    }
+    if p.weapon >= 2 && p.weapon <= 9 {
+        let ammo = if p.ammo == 0 { red } else if p.flags&4 != 0 { 0x999999 } else { orange }
+        digits(mut b,p.ammo,x+98.0,-48.0,32.0,48.0,ammo)
+        if icons&1 == 0 { sprite(mut b,16+p.weapon.to_u32(),x+100.0,-48.0,48.0,48.0,white,1.0,1.0) }
+    }
+    let hp = if p.health > 100 { white } else if p.health == 0 || (p.health <= 25 && (tick.to_u64()*1000/128)&256 != 0) { red } else { orange }
+    digits(mut b,p.health,x+283.0,-48.0,32.0,48.0,hp)
+    if icons&2 == 0 { sprite(mut b,10,x+288.0,-64.0,64.0,64.0,white,1.0,1.0) }
+    if p.armor != 0 {
+        digits(mut b,p.armor,x+468.0,-48.0,32.0,48.0,orange)
+        if icons&4 == 0 { sprite(mut b,11,x+470.0,-48.0,48.0,48.0,white,1.0,1.0) }
+    }
+    let remaining = wire.q3_select_left(p)
+    if remaining != 0 {
+        let alpha = std.f32.min(1.0,remaining.to_f32()/25.6)
+        let count: u32 = 0
+        for w in 1..10u64 { if p.owned&(1u64<<w) != 0 { count += 1 } }
+        let left = (width-count.to_f32()*40.0)*0.5
+        for w in 1..10u64 {
+            if p.owned&(1u64<<w) == 0 { continue }
+            let active = w == p.weapon.to_u64()
+            let cell = if extended { 32+w.to_u32() } else if w == 1 { 1 } else { 16+w.to_u32() }
+            sprite(mut b,cell,left,-100.0,32.0,32.0,white,1.0,alpha)
+            if active {
+                if extended { sprite(mut b,13,left-4.0,-104.0,40.0,40.0,white,1.0,alpha) }
+                else { sprite(mut b,63,left,-68.0,32.0,2.0,orange,1.0,alpha) }
+            }
+            if extended && wire.q3_empty(p,w) { sprite(mut b,14,left,-100.0,32.0,32.0,white,1.0,alpha) }
+            left += 40.0
+        }
+    }
+    // Powerup expiry is aligned to whole simulation seconds. Snapshot
+    // clocks round up, so restore the partial second for the final fade.
+    let order: [u64; 6] = [0; 6]
+    let count: u64 = 0
+    for i in 0..6u64 {
+        let bit = if i < 3 { i+3 } else { i+5 }
+        if p.health == 0 || (p.flags.to_u64()>>bit)&1 == 0 { continue }
+        let seconds = (p.owned>>(34+i*5))&31
+        let j = count
+        while j > 0 && order[j-1]/8 > seconds {
+            order[j] = order[j-1]; j -= 1
+        }
+        order[j] = seconds*8+i
+        count += 1
+    }
+    let y = -64.0f32
+    for j in 0..count {
+        let seconds = (order[j]/8).to_u16()
+        let partial = tick%128
+        let alpha = if seconds > 0 && seconds <= 5 && partial != 0 { 1.0-partial.to_f32()/128.0 } else { 1.0 }
+        if seconds != 0 && seconds < 31 {
+            let display = if partial == 0 { seconds } else { seconds-1 }
+            digits(mut b,display,width-46.0,y,32.0,48.0,red)
+        }
+        sprite(mut b,48+(order[j]%8).to_u32(),width-48.0,y,48.0,48.0,white,1.0,alpha)
+        y -= 48.0
+    }
+}
+
+// Smooth only the displayed eye. The collision hull, jump and aim command
+// always use the current predicted state. Reset on teleport, death or pause.
+pub struct ArenaEye {
+    last: wire.Body = wire.Body { x: 0.0, y: 0.0, z: 0.0 }
+    time: u64 = 0, offset: f32 = 0.0, until: u64 = 0
+}
+
+pub fn ArenaEye.height(mut eye: ArenaEye, b: wire.Body, health: u16, now: u64) -> f32 {
+    let old = eye.last
+    let dx = b.x-old.x; let dy = b.y-old.y
+    let dz = b.z-old.z
+    if health == 0 || eye.time == 0 || now < eye.time || now-eye.time > 256000000 ||
+       dx*dx+dy*dy > 128.0*128.0 || std.f32.abs(dz) > 32.0 {
+        eye.offset = 0.0; eye.until = 0
+    } else {
+        if now >= eye.until { eye.offset = 0.0 }
+        else { eye.offset *= (eye.until-now).to_f32()/(eye.until-eye.time).to_f32() }
+        let stair = old.ground && b.ground && dz > 2.0 && dz <= 18.25
+        if stair || old.duck != b.duck {
+            let duck = if old.duck == b.duck { 0.0f32 } else if b.duck { 14.0 } else { -14.0 }
+            eye.offset = std.f32.clamp(eye.offset+duck-(if stair { dz } else { 0.0 }),-32.0,14.0)
+            eye.until = now+if stair { 200000000 } else { 100000000 }
+        }
+    }
+    eye.time = if health == 0 { 0 } else { now }
+    eye.last = b
+    b.eye(0)+eye.offset
+}
+
+// Floating items spin on the display clock. Only the model moves, so pickup
+// bounds and the position used to match sound events remain authoritative.
+fn q3_item(mut b: std.bytes.Bytes, p: Pose, time: f64) {
+    let cycle = time/2.048
+    let yaw = (cycle-cycle.to_u64().to_f64()).to_f32()*6.2831853
+    let phase = time*(1.0+p.role.to_f64()*0.001)
+    let bob = 4.0+std.f64.cos(phase).to_f32()*4.0
+    vector(mut b,p.x,p.y,p.z+bob,yaw)
+}

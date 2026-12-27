@@ -1,0 +1,77 @@
+/// The maps this server has on disk, and the client pack they were made with.
+namespace uplinkd
+
+/// Where maps can be: the data directory first, then beside the program.
+pub fn library_roots(dir: str) -> Vec<str> needs { std.sys.Process } {
+    let roots: Vec<str> = ["$dir/Games"]
+    let exe = std.sys.Process.self_path() catch { _ => return roots }
+    let bin = std.path.parent(exe) catch { _ => return roots }
+    roots.push("$bin/server/Games")
+    roots.push("$bin/Games")
+    roots.push("$bin/../share/uplink/Games")
+    roots
+}
+
+/// The folder that holds this map.
+pub fn library_root(roots: [str], map: u16) -> Option<str> needs { std.sys.Fs } {
+    for root in roots { if std.sys.Fs.exists("$root/$map/collision.bin") ?? false { return .Some(root.clone()) } }
+    .None
+}
+
+pub struct Fault { pub log: str, pub say: str }
+
+/// Why a player with this pack cannot open this map. Read from the disk each
+/// time, so that maps put there while the server runs are found.
+pub fn library_fault(roots: [str], map: u16, pack: u64) -> Option<Fault> needs { std.sys.Fs } {
+    let .Some(root) = library_root(roots, map) else {
+        return .Some(Fault { log: "no files for map $map in ${roots[0]}; unpack uplinkd-games.tar.gz of this release there", say: "This server does not have the files for this map" })
+    }
+    let text = std.sys.Fs.read_text("$root/pack.txt") catch { _ => return .None }
+    let first = true
+    let own = "$map/"
+    for line in text.split("\n") {
+        if first {
+            first = false
+            let made = wire.pack_id(line)
+            if made != pack {
+                return .Some(Fault { log: "map $map: the maps in $root belong to pack ${wire.pack_name(made)}, the player has ${wire.pack_name(pack)}; the app and the server must be of the same release", say: "This server has another version of the games. Update Uplink and the server" })
+            }
+            continue
+        }
+        // The files of this map, and those that all maps share.
+        if line.is_empty() || (line.contains("/") && !line.starts_with(own)) { continue }
+        let at = line.find(" ") catch { _ => continue }
+        let name = line[0..at]
+        let size = std.num.parse_u64(line[at + 1..line.len()]) catch { _ => continue }
+        let there = if (try std.sys.Fs.stat("$root/$name")).ok() is .Some(f) { f.len } else { 0 }
+        if there != size {
+            return .Some(Fault { log: "map $map: $root/$name is ${if there == 0 { "missing" } else { "damaged" }}; unpack uplinkd-games.tar.gz of this release again", say: "This server's files for this map are incomplete" })
+        }
+    }
+    .None
+}
+
+/// What a player is told when they come: are there maps, and of which pack.
+pub fn library_state(roots: [str]) -> (bool, u64) needs { std.sys.Fs } {
+    if roots.is_empty() { return (true, 0) }
+    for map in 0..1024u64 {
+        if !valid_map(map.to_u16()) { continue }
+        let .Some(root) = library_root(roots, map.to_u16()) else { continue }
+        let text = std.sys.Fs.read_text("$root/pack.txt") catch { _ => return (true, 0) }
+        return (true, wire.pack_id(text))
+    }
+    (false, 0)
+}
+
+/// One line for the log when the server starts.
+pub fn library_line(roots: [str]) -> str needs { std.sys.Fs } {
+    let count: u64 = 0
+    let from = ""
+    for map in 0..1024u64 {
+        if !valid_map(map.to_u16()) { continue }
+        if library_root(roots, map.to_u16()) is .Some(root) { count += 1; if from.is_empty() { from = root } }
+    }
+    if count == 0 { return "uplinkd: no games: there are no maps in ${roots[0]}" }
+    let text = std.sys.Fs.read_text("$from/pack.txt") catch { _ => return "uplinkd: games: $count maps in $from, without pack.txt, so their version is not checked" }
+    "uplinkd: games: $count maps in $from, for pack ${wire.pack_name(wire.pack_id(text))}"
+}

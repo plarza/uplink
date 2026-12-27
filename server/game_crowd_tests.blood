@@ -1,0 +1,44 @@
+namespace uplinkd
+
+// Two people on one floor, the second standing still east of the first.
+priv fn pair(game: u8, gap: f32) -> Sim fails { wire.Bad } {
+    let s = brush_trial(6,game,0.0)?
+    s.terrain.movers[0].lo = wire.xyz(-4096.0,-4096.0,-8.0); s.terrain.movers[0].hi = wire.xyz(4096.0,4096.0,0.0); s.terrain.movers[0].reach = 16777216.0
+    s.join(2)
+    s.people[0].b = wire.Body { x: 0.0, y: 0.0, z: 0.0, ground: true }
+    s.people[1].b = wire.Body { x: gap, y: 0.0, z: 0.0, ground: true }
+    move s
+}
+
+test "players are solid to each other in every game" {
+    for game in 0u8..4u8 {
+        let s = pair(game,96.0)?
+        for n in 1u32..257u32 { s.input(1,wire.pack(wire.GameInput { seq: n, buttons: 1 })); s.tick() }
+        let gap = s.people[1].b.x-s.people[0].b.x
+        let wide: f32 = if game == 0 { 30.0 } else if game == 2 { 36.0 } else { 32.0 }
+        assert gap >= wide-0.25
+        assert gap < wide+2.0
+        assert std.f32.abs(s.people[1].b.x-96.0) < 0.5
+    }
+}
+
+test "players inside each other can walk apart" {
+    for game in 0u8..4u8 {
+        let s = pair(game,4.0)?
+        for n in 1u32..129u32 { s.input(1,wire.pack(wire.GameInput { seq: n, buttons: 2 })); s.tick() }
+        assert s.people[0].b.x < -48.0
+    }
+}
+
+test "someone can stand on another's head and the dead are in nobody's way" {
+    for game in 0u8..4u8 {
+        let s = pair(game,2.0)?
+        s.people[0].b.z = 96.0; s.people[0].b.ground = false
+        for _ in 0..128u64 { s.tick() }
+        assert s.people[0].b.z >= s.people[1].b.height(game)-0.5
+        let t = pair(game,96.0)?
+        t.people[1].p.health = 0; t.people[1].ready = std.u64.MAX
+        for n in 1u32..129u32 { t.input(1,wire.pack(wire.GameInput { seq: n, buttons: 1 })); t.tick() }
+        assert t.people[0].b.x > 96.0
+    }
+}

@@ -1,0 +1,320 @@
+/// What an engineer arms and what a field officer calls down.
+namespace uplinkd
+
+fn Fighter.et_note(mut f: Fighter, code: u8, now: u64) { f.et.notice = code; f.et.notice_until = now+32 }
+
+fn Sim.et_tell(mut s: Sim, owner: u64, code: u8) {
+    for i in 0..s.people.len() { if s.people[i].score == owner { s.people[i].et_note(code,s.now) } }
+}
+
+/// How a missile looks from outside: an armed charge says so in a velocity too
+/// small to carry it anywhere, and a mine somebody stands on in another.
+fn Missile.et_shown(m: Missile, now: u64) -> wire.GameShot {
+    let a = m.shot
+    if a.weapon == 17 && a.vx == 0.0 && a.vy == 0.0 && a.vz == 0.0 {
+        // Its light goes by its age.
+        a.vy = wire.ET_AGE*(if m.armed != 0 { now-m.armed } else { 2125-std.num.min(2125,m.expires-std.num.min(now,m.expires)) }).to_f32()
+    }
+    if m.work >= 250 { a.vx = wire.ET_SPENT }
+    else if m.armed != 0 { a.vx = wire.ET_ARMED; if m.trod { a.vy = wire.ET_ARMED } }
+    a
+}
+
+/// Dynamite and mines. Neither does anything until pliers have been at it, and
+/// both sink into the ground after a quarter of a minute. 1 once it is gone, 2
+/// while there is nothing more to it. What pliers undid lies a moment longer, so
+/// that nobody takes its end for a blast.
+fn Sim.et_device(mut s: Sim, mut m: Missile) -> u8 {
+    if m.work >= 250 { return if s.now >= m.expires { 1 } else { 2 } }
+    if m.shot.weapon == 19 { return 0 }
+    let still = m.shot.vx == 0.0 && m.shot.vy == 0.0 && m.shot.vz == 0.0
+    if m.work == 0 {
+        m.work = 5
+        if m.shot.weapon == 17 { s.et_tell(m.owner,wire.ET_SAY_SET) }
+    }
+    if m.armed == 0 {
+        if s.now >= m.expires { return 1 }
+        if still && s.now+205 >= m.expires { m.shot.z -= 0.078125 }
+        return 0
+    }
+    if m.shot.weapon == 17 || s.now < m.armed+269 { return 0 }
+    if s.now >= m.expires { s.blast(m,s.people.len()); return 1 }
+    // LandminePostThink: the foot that wakes it is safe until it is lifted.
+    if m.expires-s.now <= 38 { return 0 }
+    let near = false
+    for f in s.people {
+        let (x,y,z) = (f.b.x-m.shot.x,f.b.y-m.shot.y,f.b.z+24.0-m.shot.z)
+        if x*x+y*y+z*z <= 4096.0 && std.f32.abs(z) < 45.0 { near = true; break }
+    }
+    if near { m.trod = true } else if m.trod { m.expires = s.now+38 }
+    0
+}
+
+/// Weapon_Engineer: a turn of the pliers every 50 ms on whatever charge lies
+/// within 64 units along the view.
+fn Sim.et_pliers(mut s: Sim, i: u64) -> bool {
+    if s.people[i].p.weapon != 26 || s.people[i].et.next != 0 || (s.people[i].cmd.buttons|s.people[i].pressed)&64 == 0 || s.people[i].b.et_lean != 0.0 { return false }
+    if s.now < s.people[i].ready { return true }
+    s.people[i].flash = s.now+8
+    if s.people[i].et.plied > s.now*1000+999 { return true }
+    s.people[i].et.plied = std.num.max(s.people[i].et.plied,s.now*1000)+6400
+    let owner = s.people[i].score
+    let c = s.people[i].cmd
+    let b = s.people[i].b
+    let (yaw,pitch) = (c.yaw.to_f64()*0.017453292519943295,c.pitch.to_f64()*0.017453292519943295)
+    let a = wire.GameShot { x: b.x, y: b.y, z: b.eye(2), vx: (64.0*std.f64.cos(pitch)*std.f64.cos(yaw)).to_f32(),
+        vy: (64.0*std.f64.cos(pitch)*std.f64.sin(yaw)).to_f32(), vz: (64.0*std.f64.sin(pitch)).to_f32() }
+    let reach = s.terrain.ray(a.x,a.y,a.z,a.vx,a.vy,a.vz)
+    let found = s.missiles.len()
+    for j in 0..s.missiles.len() {
+        let q = s.missiles[j].shot
+        if q.weapon < 17 || q.weapon > 19 || s.missiles[j].work >= 250 || q.vx != 0.0 || q.vy != 0.0 || q.vz != 0.0 { continue }
+        let (wide,tall): (f32,f32) = if q.weapon == 18 { (16.0,16.0) } else { (12.0,20.0) }
+        let near: f32 = 0.0
+        let far = reach
+        if slab(a.x,a.vx,q.x-wide,q.x+wide,mut near,mut far) && slab(a.y,a.vy,q.y-wide,q.y+wide,mut near,mut far) &&
+           slab(a.z,a.vz,q.z-1.0,q.z+tall,mut near,mut far) && near < reach { reach = near; found = j }
+    }
+    if found == s.missiles.len() { return true }
+    let m = s.missiles[found]
+    let w = m.shot.weapon
+    if w != 19 && m.armed == 0 {
+        // Nobody arms what someone else has laid.
+        if m.owner != owner { return true }
+        if w == 18 {
+            let refused: u8 = if !s.ground.soft(s.terrain,m.shot.x,m.shot.y,m.shot.z) { wire.ET_SAY_HARD } else {
+                let laid: u64 = 0
+                for q in s.missiles { if q.shot.weapon == 18 && q.owner == owner && q.armed != 0 { laid += 1 } }
+                if laid >= 10 { wire.ET_SAY_MANY } else { 0 }
+            }
+            if refused != 0 {
+                let _ = s.missiles.try_remove(found)
+                s.people[i].et_refund(18,s.now); s.people[i].et_note(refused,s.now)
+                return true
+            }
+        }
+        let deft: u16 = if s.people[i].et.skill[ET_ENGINEER] >= 2 { 2 } else { 1 }
+        m.work += (if w == 17 { 7 } else { 12 })*deft
+        s.people[i].et_note(if w == 17 { wire.ET_SAY_ARMING } else { wire.ET_SAY_BURYING },s.now)
+        if m.work >= 250 {
+            m.work = 5; m.armed = s.now; m.expires = if w == 17 { s.now+3840 } else { std.u64.MAX }
+            s.people[i].et_note(if w == 17 { wire.ET_SAY_ARMED } else { wire.ET_SAY_BURIED },s.now)
+        }
+        s.missiles[found] = m
+        return true
+    }
+    // Whoever armed it does not undo it in the same breath.
+    if s.now < m.armed+128 { return true }
+    m.work += if w != 19 && s.people[i].et.skill[ET_ENGINEER] >= 2 { 6 } else { 3 }
+    s.people[i].et_note(match w { 17 => wire.ET_SAY_DEFUSING, 18 => wire.ET_SAY_LIFTING, _ => wire.ET_SAY_DISARMING },s.now)
+    if m.work < 250 { s.missiles[found] = m; return true }
+    m.armed = 0; m.expires = s.now+8
+    if m.owner != owner { s.et_earn(owner,ET_ENGINEER,if w == 18 { 4.0 } else { 6.0 }) }
+    s.missiles[found] = m
+    if w == 18 { s.people[i].et_note(wire.ET_SAY_LIFTED,s.now) }
+    if w == 19 { s.people[i].et_note(wire.ET_SAY_DISARMED,s.now) }
+    true
+}
+
+/// The height at which a shell comes into view over a point, or nothing under a roof.
+priv fn Sim.et_sky(s: Sim, x: f32, y: f32, z: f32) -> Option<f32> {
+    let up = wire.GameShot { x, y, z, vz: 4096.0 }
+    let f = s.terrain.ray(x,y,z,0.0,0.0,4096.0)
+    if f >= 1.0 { return .Some(z+4096.0) }
+    if s.ground.struck(s.terrain,up,f)&wire.ET_VOID == 0 { return .None }
+    .Some(z+4096.0*f-0.125)
+}
+
+/// Where something let go at that height comes down. Bombs mind the walls for
+/// missiles, shells do not.
+priv fn Sim.et_falls(s: Sim, x: f32, y: f32, top: f32, bomb: bool) -> f32 {
+    top-8192.0*(if bomb { s.terrain.flight(x,y,top,0.0,0.0,-8192.0) } else { s.terrain.ray(x,y,top,0.0,0.0,-8192.0) })+0.125
+}
+
+/// weapon_callAirStrike. Four seconds after the throw the aircraft is heard, a
+/// second later ten bombs come down 150 apart, across the line of the throw.
+/// The marker goes off by itself after the last.
+fn Sim.airstrike(mut s: Sim, m: Missile) {
+    let a = m.shot
+    let id = a.id
+    s.pending.push(Missile { shot: a, owner: m.owner, damage: m.damage, resting: m.resting, trod: true, expires: s.now+250 })
+    s.pending.push(Missile { shot: wire.GameShot { weapon: wire.ET_PLANE, x: a.x, y: a.y, z: a.z }, owner: m.owner, damage: 0, expires: s.now+16 })
+    let .Some(top) = s.et_sky(a.x,a.y,a.z+1.0) else { s.et_tell(m.owner,wire.ET_SAY_AIR_ABORT); return }
+    s.et_tell(m.owner,wire.ET_SAY_AIR)
+    let (lx,ly): (f32,f32) = (1.0,0.0)
+    let planes: u64 = 1
+    for f in s.people {
+        if f.score != m.owner { continue }
+        if f.et.skill[ET_SIGNALS] >= 3 { planes = 2 }
+        let (ox,oy) = (a.x-f.b.x,a.y-f.b.y)
+        let far = std.f32.sqrt(ox*ox+oy*oy)
+        if far > 1.0 { lx = ox/far; ly = oy/far }
+    }
+    for n in 0..planes {
+        let slant = (et_random(id,s.now,60+n*64).to_f64()*2.0-1.0)*0.5235987755982988
+        let side: f32 = if et_random(id,s.now,61+n*64) < 0.5 { -1.0 } else { 1.0 }
+        let (c,k) = (std.f64.cos(slant).to_f32(),std.f64.sin(slant).to_f32())
+        let (dx,dy) = (side*(0.0-ly*c-lx*k),side*(lx*c-ly*k))
+        for j in 0..10u64 {
+            let offset = (j.to_f32()-5.0)*150.0
+            let x = a.x+dx*offset+(et_random(id,s.now,62+n*64+n*64+3*j)*2.0-1.0)*75.0
+            let y = a.y+dy*offset+(et_random(id,s.now,63+n*64+n*64+3*j)*2.0-1.0)*75.0
+            let z = s.et_falls(x,y,top,true)
+            if s.terrain.ray(a.x,a.y,top,x-a.x,y-a.y,z-top) < 1.0 { continue }
+            let launch = s.now+(128.0+256.0*n.to_f32()+12.8*j.to_f32()+(et_random(id,s.now,64+n*64+3*j)*2.0-1.0)*6.4).to_u64()
+            s.pending.push(Missile { shot: wire.GameShot { id, weapon: wire.ET_BOMB, x, y, z }, owner: m.owner, damage: 400, launch, expires: launch+6 })
+        }
+    }
+}
+
+/// Field and covert ops carry binoculars, the others earn them.
+fn Fighter.et_looks(f: Fighter) -> bool { f.p.role == 4 || f.p.role == 5 || f.et.skill[ET_SENSE] >= 1 }
+
+/// BG_PlayerMounted and PM_Weapon: binoculars come up unless the hands are full.
+fn Fighter.et_peering(f: Fighter) -> bool {
+    f.p.health > 0 && wire.et_peers(f.et_looks(),f.p.weapon,f.cmd.buttons) && f.timing.windup == 0 && (f.p.weapon != 9 || f.charge == 0)
+}
+
+/// Nothing fires through binoculars. A field officer's trigger calls the guns.
+fn Sim.et_binoculars(mut s: Sim, i: u64) -> bool {
+    if !s.people[i].et_peering() { return false }
+    s.people[i].et.aim = 255.0
+    if (s.people[i].cmd.buttons|s.people[i].pressed)&64 == 0 { return false }
+    if s.people[i].p.role != 4 || s.now < s.people[i].ready { return true }
+    s.people[i].ready = s.now+64
+    if s.people[i].b.et_lean == 0.0 && s.people[i].ability+s.people[i].et_price(wire.ET_SHELL) <= s.now+et_period(4) { s.et_artillery(i) }
+    true
+}
+
+/// Weapon_Artillery: a ranging shot after five seconds, dead on, then four
+/// shells two seconds apart within 250 units.
+priv fn Sim.et_artillery(mut s: Sim, i: u64) {
+    let c = s.people[i].cmd
+    let b = s.people[i].b
+    let id = s.people[i].p.id
+    let (yaw,pitch) = (c.yaw.to_f64()*0.017453292519943295,c.pitch.to_f64()*0.017453292519943295)
+    let a = wire.GameShot { id, x: b.x, y: b.y, z: b.eye(2), vx: (8192.0*std.f64.cos(pitch)*std.f64.cos(yaw)).to_f32(),
+        vy: (8192.0*std.f64.cos(pitch)*std.f64.sin(yaw)).to_f32(), vz: (8192.0*std.f64.sin(pitch)).to_f32() }
+    let f = s.terrain.ray(a.x,a.y,a.z,a.vx,a.vy,a.vz)
+    if f >= 1.0 || s.ground.struck(s.terrain,a,f)&wire.ET_VOID != 0 { return }
+    f = std.f32.max(0.0,f-0.0001220703125)
+    let (px,py,pz) = (a.x+a.vx*f,a.y+a.vy*f,a.z+a.vz*f)
+    let .Some(top) = s.et_sky(px,py,pz) else { s.people[i].et_note(wire.ET_SAY_GUNS_ABORT,s.now); return }
+    s.people[i].et_note(wire.ET_SAY_GUNS,s.now)
+    s.et_spent(i,wire.ET_SHELL)
+    s.people[i].ability = std.num.max(s.people[i].ability,s.now)+s.people[i].et_price(wire.ET_SHELL)
+    // Signals 3: twice as many shells.
+    let shells: u64 = if s.people[i].et.skill[ET_SIGNALS] >= 3 { 9 } else { 5 }
+    let owner = s.people[i].score
+    for j in 0..shells {
+        let spread: f32 = if j == 0 { 50.0 } else { 250.0 }
+        let x = px+(et_random(id,s.now,40+3*j)*2.0-1.0)*spread
+        let y = py+(et_random(id,s.now,41+3*j)*2.0-1.0)*spread
+        let burst = s.now+if j == 0 { 640 } else { (1145.6+256.0*j.to_f32()+(et_random(id,s.now,42+3*j)*2.0-1.0)*102.4).to_u64() }
+        let shot = wire.GameShot { id, weapon: wire.ET_SHELL, x, y, z: s.et_falls(x,y,top,false), vx: if j == 0 { wire.ET_ARMED } else { 0.0 } }
+        s.missiles.push(Missile { shot, owner, damage: if j == 0 { 90 } else { 400 }, wide: if j == 0 { 50.0 } else { 0.0 }, launch: burst-64, expires: burst+6 })
+    }
+}
+
+priv fn et_yard(flat: u8) -> Sim fails { wire.Bad } {
+    let floor = std.bytes.Bytes.new()
+    floor.push_u32_le(6)
+    let planes: [f32; 24] = [-1.0,0.0,0.0,8192.0, 1.0,0.0,0.0,8192.0, 0.0,-1.0,0.0,8192.0, 0.0,1.0,0.0,8192.0, 0.0,0.0,-1.0,64.0, 0.0,0.0,1.0,0.0]
+    for x in planes { floor.push_u32_le(x.to_bits()) }
+    let s = Sim { game: 2, now: 8192, terrain: wire.Terrain.new(floor.view_of())? }
+    s.ground = s.terrain.et_ground(floor.view_of(),[flat,flat,flat,flat,flat,flat])?
+    s.spawns.push(wire.Body { x: 0.0, y: 0.0, z: 0.0 }); s.angles.push(0.0)
+    s.join(1); s.join(2); s.spawn(0); s.spawn(1)
+    s.people[0].b = wire.Body { x: 0.0, y: 0.0, z: 0.03125, ground: true }
+    s.people[1].b = wire.Body { x: 900.0, y: 0.0, z: 0.03125, ground: true }
+    s.now += 1024
+    move s
+}
+
+priv fn Sim.et_work(mut s: Sim, until: u64) -> u64 {
+    let start = s.now
+    s.people[0].p.role = 3; s.people[0].p.weapon = 26
+    s.people[0].cmd = wire.GameInput { yaw: 0.0, pitch: -57.0, buttons: 64 }
+    while s.now < start+until {
+        let n = s.missiles.len()
+        let was = if n == 0 { 0 } else { s.missiles[0].armed }
+        let _ = s.et_pliers(0)
+        if s.missiles.len() != n || (n != 0 && s.missiles[0].armed != was) { break }
+        s.now += 1
+    }
+    s.now-start
+}
+
+test "ET dynamite is dead until pliers arm it, and four seconds of them undo it" {
+    let s = et_yard(3)?
+    s.missiles.push(Missile { shot: wire.GameShot { weapon: 17, x: 40.0, z: 0.125 }, owner: s.people[0].score, damage: 400, resting: true, expires: s.now+2125 })
+    // As the original measures: 1768 ms to arm, 30 s to burn, 4160 ms to undo.
+    let arming = s.et_work(512)
+    assert arming >= 218 && arming <= 227 && s.missiles[0].armed == s.now
+    assert s.people[0].et.notice == wire.ET_SAY_ARMED && s.missiles[0].expires == s.now+3840
+    let undoing = s.et_work(1024)
+    assert s.missiles[0].et_shown(s.now).vx == wire.ET_SPENT
+    for _ in 0..8u64 { s.now += 1; s.fly() }
+    assert s.missiles.is_empty() && undoing >= 640 && undoing <= 665
+    // Left alone it is gone after 16.6 seconds without a sound.
+    s.people[0].cmd.buttons = 0
+    s.missiles.push(Missile { shot: wire.GameShot { weapon: 17, x: 40.0, z: 0.125 }, owner: 0, damage: 400, resting: true, expires: s.now+2125 })
+    for _ in 0..2126u64 { s.now += 1; s.fly() }
+    assert s.missiles.is_empty() && s.people[0].p.health == 100
+}
+
+test "ET mine wants soft ground, wakes under a foot and bursts when it is lifted" {
+    let s = et_yard(0)?
+    let mine = Missile { shot: wire.GameShot { weapon: 18, x: 40.0, z: 0.125 }, owner: s.people[0].score, damage: 250, resting: true, expires: s.now+2125 }
+    s.missiles.push(mine)
+    let _ = s.et_work(16)
+    assert s.missiles.is_empty() && s.people[0].et.notice == wire.ET_SAY_HARD
+    s = et_yard(11)?
+    mine.expires = s.now+2125
+    s.missiles.push(mine)
+    let _ = s.et_work(512)
+    assert s.missiles[0].armed != 0 && s.missiles[0].et_shown(s.now).vx == wire.ET_ARMED
+    s.people[0].cmd.buttons = 0; s.people[0].b.x = -900.0
+    for _ in 0..512u64 { s.now += 1; s.fly() }
+    assert s.missiles.len() == 1 && !s.missiles[0].trod
+    s.people[1].b.x = 80.0
+    for _ in 0..256u64 { s.now += 1; s.fly() }
+    assert s.missiles[0].trod && s.people[1].p.health > 0
+    s.people[1].b.x = 120.0
+    for _ in 0..40u64 { s.now += 1; s.fly() }
+    assert s.missiles.is_empty() && s.people[1].p.health == 0
+}
+
+test "ET artillery ranges after five seconds and lands four shells about the point" {
+    let s = et_yard(3)?
+    s.people[0].p.role = 4; s.people[0].p.weapon = 3; s.people[0].ability = 0; s.people[0].ready = 0
+    s.people[0].cmd = wire.GameInput { yaw: 0.0, pitch: -4.0, buttons: 16384+64 }
+    let from = s.now
+    assert s.et_binoculars(0) && s.missiles.len() == 5 && s.people[0].ability == from+5120
+    assert s.missiles[0].expires == from+646 && s.missiles[0].wide == 50.0
+    for j in 1..5u64 {
+        let m = s.missiles[j]
+        assert std.f32.abs(m.shot.x-915.0) < 256.0 && std.f32.abs(m.shot.y) < 256.0 && std.f32.abs(m.shot.z) < 1.0
+        let due = from+1152+256*j
+        assert m.expires+104 >= due && m.expires <= due+104
+    }
+    // The bar is empty, and an engineer has no guns to call.
+    s.now += 128
+    assert s.et_binoculars(0) && s.missiles.len() == 5
+}
+
+test "ET air strike bombs in a row a second after the call and the marker goes last" {
+    let s = et_yard(3)?
+    s.missiles.push(Missile { shot: wire.GameShot { weapon: 23, x: 512.0, z: 0.125 }, owner: s.people[0].score, damage: 140, resting: true, expires: s.now+1 })
+    s.now += 1
+    let from = s.now
+    s.fly()
+    assert s.missiles.len() == 12 && s.missiles[0].trod && s.missiles[1].shot.weapon == wire.ET_PLANE
+    for j in 2..12u64 {
+        let m = s.missiles[j]
+        let due = from+128+(j-2)*128/10
+        assert m.launch+8 >= due && m.launch <= due+8 && std.f32.abs(m.shot.z) < 1.0
+    }
+    for _ in 0..257u64 { s.now += 1; s.fly() }
+    assert s.missiles.is_empty()
+}

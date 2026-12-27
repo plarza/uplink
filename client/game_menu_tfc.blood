@@ -1,0 +1,431 @@
+namespace uplink
+
+fn tfc_font(a: App, name: str) -> Option<MenuFont> {
+    let data = menu_data(a,3,"$name.bin")
+    if data.len() != 258 { return .None }
+    if menu_texture(a,3,"$name.png") is .Some(sheet) {
+        let glyphs: Vec<MenuGlyph> = []
+        for i in 0..256u64 {
+            glyphs.push(MenuGlyph { uv: (i.to_f32()/256.0,0.0,(i+1).to_f32()/256.0,1.0),
+                w: data[0].to_f32(), h: data[1].to_f32(), advance: data[i+2].to_f32() })
+        }
+        return .Some(MenuFont { sheet, glyphs: move glyphs })
+    }
+    .None
+}
+
+fn tfc_art(mut k: kit.Kit, a: App, name: str, b: gfx.Box) {
+    if menu_texture(a,3,name) is .Some(t) { k.c.sprite(b,t,(0.0,0.0,1.0,1.0),kit.WHITE,false,false) }
+}
+
+/// The 4:3 painting covers any window by cropping its edges.
+fn tfc_wall(mut k: kit.Kit, a: App, b: gfx.Box) {
+    let .Some(t) = menu_texture(a,3,"wall.png") else { return }
+    let shape = b.w/std.f32.max(1.0,b.h)*0.75
+    let uv = if shape > 1.0 { (0.0f32,0.5-0.5/shape,1.0f32,0.5+0.5/shape) } else { (0.5-shape*0.5,0.0f32,0.5+shape*0.5,1.0f32) }
+    k.c.sprite(b,t,uv,kit.WHITE,false,false)
+}
+
+fn tfc_panel(mut k: kit.Kit, r: gfx.Box, active: bool) {
+    let gold = gfx.ink(0xffaa00)
+    k.c.fill(r,if active { gold.fade(0.26) } else { gfx.ink(0).fade(0.36) })
+    k.c.frame(r,gold.fade(0.6),0.0)
+}
+
+/// The retail sheets hold 256 characters, enough for every Latin name. Other
+/// scripts are drawn whole from the system face at the same height.
+fn tfc_text(mut k: kit.Kit, f: MenuFont, v: MenuSpace, text: str, x: f32, y: f32, color: gfx.Ink) needs { mac.Sys } {
+    if !tfc_plain(text) {
+        let pen = x
+        let i: u64 = 0
+        let foreign = false
+        while i < text.len() {
+            let d = std.text.decode_char(text,i)
+            let c: u32 = d.c
+            if c > 255 { foreign = true; break }
+            i += d.len
+        }
+        if foreign {
+            let tall = if f.glyphs.is_empty() { 16.0f32 } else { f.glyphs[0].h }
+            let r = v.rect(x,y,1.0,tall)
+            let _ = k.text(text,r.x+1.0,r.y+r.h*0.78+1.0,gfx.Type { face: .Bold, size: r.h*0.72 },gfx.ink(0).fade(0.76))
+            let _ = k.text(text,r.x,r.y+r.h*0.78,gfx.Type { face: .Bold, size: r.h*0.72 },color)
+            return
+        }
+        i = 0
+        while i < text.len() {
+            let d = std.text.decode_char(text,i)
+            let c: u32 = d.c
+            i += d.len
+            if c.to_u64() >= f.glyphs.len() { continue }
+            let g = f.glyphs[c.to_u64()]
+            k.c.sprite(v.rect(pen+1.0,y+1.0,g.w,g.h),f.sheet,g.uv,gfx.ink(0).fade(0.76),f.nearest,f.additive)
+            k.c.sprite(v.rect(pen,y,g.w,g.h),f.sheet,g.uv,color,f.nearest,f.additive)
+            pen += g.advance
+        }
+        return
+    }
+    let _ = f.draw(mut k.c,v,text,x+1.0,y+1.0,gfx.ink(0).fade(0.76))
+    let _ = f.draw(mut k.c,v,text,x,y,color)
+}
+
+fn tfc_plain(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) >= 128 { return false } }
+    true
+}
+
+fn tfc_copy(mut k: kit.Kit, f: MenuFont, v: MenuSpace, text: str, x: f32, y: f32, w: f32, h: f32, id: str) needs { mac.Sys } {
+    let lines: Vec<str> = []
+    for line in text.lines() {
+        let s = ""
+        for word in line.split(" ") {
+            if word.is_empty() { continue }
+            if !s.is_empty() && f.width(s)+f.width(word)+4.0 > w-32.0 { lines.push(s.clone()); s = "" }
+            if !s.is_empty() { s = "$s " }
+            s = "$s$word"
+        }
+        lines.push(move s)
+    }
+    let r = v.rect(x,y,w,h)
+    let limit = std.f32.max(0.0,lines.len().to_f32()*16.0-h)
+    let key = kit.id(id)
+    let offset = k.m.scrolls.lookup(key) ?? 0.0
+    if k.over(r) && limit > 0.0 {
+        offset = std.f32.clamp(offset+k.m.input.wheel/v.sy,0.0,limit)
+        k.m.scrolls.insert(key,offset)
+        k.m.input.wheel = 0.0
+        let thumb = h*h/(h+limit)
+        k.c.fill(v.rect(x+w-4.0,y+offset*(h-thumb)/limit,2.0,thumb),gfx.ink(0xffaa00).fade(0.65))
+    }
+    k.c.push_clip(r)
+    let first = (offset/16.0).to_u64()
+    for i in first..std.num.min(lines.len(),first+(h/16.0).to_u64()+2) {
+        tfc_text(mut k,f,v,lines[i],x,y+i.to_f32()*16.0-offset,gfx.ink(0xffaa00))
+    }
+    k.c.pop_clip()
+}
+
+fn tfc_main(mut k: kit.Kit, mut a: App, v: MenuSpace, font: MenuFont, live: bool) needs { mac.Sys } {
+    let at = a.at
+    let choices: Vec<str> = []
+    if live { choices.push("ResumeGame"); choices.push("Disconnect"); choices.push("OpenPlayerListDialog") }
+    choices.push("OpenServerBrowser")
+    choices.push("Class")
+    let role = tfc_current(a.conns[at],a.skins[3])
+    let command = if role == 4 { "Set detpack" } else if role == 8 { "Disguise" } else if role == 9 { "Build" } else { "" }
+    if live && !command.is_empty() { choices.push("Special") }
+    if !live { choices.push("Quit") }
+    let focus = navigate(mut k,mut a.conns[at],choices.len(),1,choices.len())
+    let top = 738.0-choices.len().to_f32()*49.0
+    tfc_art(mut k,a,"logo_game.png",v.rect(118.0,top-64.0,768.0,48.0))
+    for i in 0..choices.len() {
+        let y = top+i.to_f32()*49.0
+        let r = v.rect(112.0,y,288.0,48.0)
+        let cmd = choices[i]
+        let label = if cmd == "Special" { command.clone() } else if cmd == "Class" { "Choose class" } else { menu_text(a,3,"$cmd.txt") }
+        let on = menu_focus(k,mut a.conns[at],r,i)
+        let big = MenuSpace { x: v.x, y: v.y, sx: v.sx*1.5, sy: v.sy*1.5 }
+        tfc_text(mut k,font,big,label,78.0,(y+8.0)/1.5,if on { gfx.ink(0xffe48a) } else { gfx.ink(0xffba00) })
+        if k.pressed(r) || (i == focus && k.take_key(kit.RETURN)) {
+            if cmd == "Disconnect" { a.up(.Play { map: wire.NO_MAP }) }
+            else if cmd == "Special" { a.conns[at].game_menu = ARMORY }
+            else if cmd == "Class" { a.conns[at].game_menu = ROSTER }
+            else if cmd == "OpenPlayerListDialog" { a.conns[at].game_menu = SCORES }
+            else if cmd == "OpenServerBrowser" { a.conns[at].game_menu = MAPS }
+            else { menu_back(mut a.conns[at]) }
+            k.wake(k.now+1)
+            return
+        }
+    }
+}
+
+fn tfc_classes(mut k: kit.Kit, mut a: App, v: MenuSpace, title: MenuFont, button: MenuFont, body: MenuFont) needs { mac.Sys } {
+    let at = a.at
+    let gold = gfx.ink(0xffaa00)
+    let focus = a.conns[at].menu_cursor
+    let count = if a.conns[at].arena == 777 { 11u64 } else { 10u64 }
+    if a.conns[at].menu_screen != 0 && focus >= count { focus = 0; a.conns[at].menu_cursor = 0 }
+    if !k.over(v.rect(281.0,128.0,678.0,499.0)) { focus = navigate(mut k,mut a.conns[at],count,1,count) }
+    let keys: [u16;10] = [18,19,20,21,23,22,26,28,25,29]
+    tfc_text(mut k,title,v,menu_text(a,3,"heading.txt"),64.0,54.0,gold)
+    for i in 0..count {
+        let y = 128.0+i.to_f32()*51.0
+        let r = v.rect(64.0,y,198.0,38.0)
+        if k.over(r) && a.conns[at].menu_moved { focus = i; a.conns[at].menu_cursor = i }
+    }
+    for i in 0..count {
+        let y = 128.0+i.to_f32()*51.0
+        let r = v.rect(64.0,y,198.0,38.0)
+        let role = tfc_row(i)
+        let ink = if i == focus { kit.WHITE } else { gold }
+        tfc_panel(mut k,r,i == focus)
+        let key = if i == 9 { "0" } else if i == 10 { "" } else { "$role" }
+        tfc_text(mut k,button,v,key,78.0,y+11.0,ink)
+        tfc_text(mut k,button,v,menu_text(a,3,"name$role.txt"),101.0,y+11.0,ink)
+        if k.pressed(r) || (i == focus && k.take_key(kit.RETURN)) || (i < 9 && k.take_key(keys[i])) || (i == 9 && k.take_key(keys[9])) {
+            a.skins[3] = if i == 9 { (1+k.now%9).to_u8() } else { role.to_u8() }
+            menu_back(mut a.conns[at])
+            k.wake(k.now+1)
+            return
+        }
+    }
+    let role = tfc_row(focus)
+    tfc_panel(mut k,v.rect(281.0,128.0,678.0,499.0),false)
+    tfc_art(mut k,a,"$role.png",v.rect(338.0,141.0,128.0,256.0))
+    tfc_text(mut k,title,v,menu_text(a,3,"title$role.txt"),522.0,144.0,gold)
+    let current = tfc_current(a.conns[at],a.skins[3])
+    let status = if current == a.skins[3] { "Selected" } else { "Next spawn" }
+    tfc_text(mut k,body,v,"$status   ${character(3,a.skins[3])}",522.0,200.0,gfx.ink(0x89a6cb))
+    let text = menu_text(a,3,"short$role.txt")
+    if role == 11 { text = "Select a random combat class for your next spawn." }
+    let details = menu_text(a,3,"long$role.txt")
+    if !details.is_empty() { text = "$text\n\n\n\n\n\n\n\n\nOriginal class manual (team objectives disabled)\n\n$details" }
+    tfc_copy(mut k,body,v,text,522.0,256.0,426.0,352.0,"tfc-role-$role")
+}
+fn menu_tfc(mut k: kit.Kit, mut a: App, b: gfx.Box) needs { mac.Sys } {
+    let at = a.at
+    let live = a.conns[at].arena != wire.NO_MAP
+    let page = a.conns[at].game_menu
+    let cursor = a.conns[at].menu_cursor
+    let .Some(title) = tfc_font(a,"title") else { menu_fallback(mut k,mut a,b,3); return }
+    let .Some(body) = tfc_font(a,"body") else { return }
+    let .Some(button) = tfc_font(a,"button") else { return }
+    let v = menu_space(b,1024.0,768.0,true)
+    if !live || page == PAUSE || page == 0 { tfc_wall(mut k,a,b) }
+    if page == ROSTER {
+        if !live { k.c.fill(b,gfx.ink(0).fade(0.64)) }
+        tfc_classes(mut k,mut a,v,title,button,body)
+    } else if page == MAPS { tfc_browser(mut k,mut a,v,title,body) }
+    else if page == ARMORY && live { tfc_commands(mut k,mut a,v,button) }
+    else if page == SCORES { tfc_scores(mut k,mut a,v,title,body) }
+    else { tfc_main(mut k,mut a,v,title,live) }
+    if a.conns[at].game_menu != page || a.conns[at].menu_screen == 0 {
+        menu_sound(mut a,"fx3_buttonclick")
+    } else if a.conns[at].menu_cursor != cursor { menu_sound(mut a,"fx3_buttonrollover") }
+}
+fn tfc_current(c: Conn, selected: u8) -> u8 {
+    if c.arena != wire.NO_MAP {
+        for p in c.snapshot.players { if p.id == c.you { return p.role } }
+    }
+    selected
+}
+
+fn tfc_choice(current: u8, selected: u8) -> str {
+    let name = wire.role_name(3,selected)
+    if current != selected { return "${wire.role_name(3,current)}    /    Next spawn    $name" }
+    "Choose class    /    $name"
+}
+
+fn tfc_summary(role: u8) -> str {
+    let (hp,armor) = wire.tfc_limits(role)
+    let speed = wire.tfc_speed(role,0,0).to_u16()
+    "${wire.role_name(3,role)}    $hp health    $armor armor    $speed speed"
+}
+
+test "TFC picker separates pending selection from active controls" {
+    assert tfc_choice(1,4).contains("Next spawn")
+    assert !tfc_choice(4,4).contains("Next spawn")
+    assert tfc_summary(1).contains("400 speed")
+}
+
+fn tfc_browser(mut k: kit.Kit, mut a: App, v: MenuSpace, title: MenuFont, body: MenuFont) needs { mac.Sys } {
+    let at = a.at
+    let maps: Vec<u16> = []
+    for m in GAME_MAPS { if m.0/256 == 3 { maps.push(m.0) } }
+    if maps.is_empty() { return }
+    let paper = gfx.ink(0x4c5844)
+    let light = gfx.ink(0x889180)
+    let dark = gfx.ink(0x282e22)
+    let amber = gfx.ink(0xffb000)
+    let frame = v.rect(112.0,96.0,800.0,576.0)
+    k.c.fill(frame,paper)
+    k.c.frame(frame,light,0.0)
+    tfc_text(mut k,title,v,menu_text(a,3,"OpenServerBrowser.txt"),132.0,108.0,kit.WHITE)
+    let close = v.rect(870.0,106.0,28.0,24.0)
+    k.c.frame(close,light,0.0)
+    tfc_text(mut k,body,v,"X",879.0,110.0,kit.WHITE)
+    if k.pressed(close) { menu_back(mut a.conns[at]); k.wake(k.now+1); return }
+    let details = v.rect(502.0,177.0,386.0,430.0)
+    if !k.over(details) { let _ = navigate(mut k,mut a.conns[at],maps.len(),1,maps.len()) }
+    k.c.fill(v.rect(132.0,177.0,350.0,430.0),dark)
+    k.c.fill(details,dark)
+    for (x,s) in [(140.0f32,"Map"),(360.0,"Players"),(510.0,"Map information")] {
+        tfc_text(mut k,body,v,s,x,152.0,kit.WHITE)
+    }
+    for i in 0..maps.len() {
+        let y = 179.0+i.to_f32()*28.0
+        let r = v.rect(134.0,y,346.0,28.0)
+        let on = a.conns[at].menu_cursor == i
+        if on { k.c.fill(r,gfx.ink(0x958831)) }
+        let count: u64 = 0
+        for p in a.conns[at].playing { if p.1 == maps[i] { count += 1 } }
+        tfc_text(mut k,body,v,map_name(maps[i]),140.0,y+6.0,kit.WHITE)
+        tfc_text(mut k,body,v,"$count / 64",360.0,y+6.0,kit.WHITE)
+        let open = count < 64 || maps[i] == a.conns[at].arena
+        if k.pressed(r) { a.conns[at].menu_cursor = i }
+        if open && ((k.over(r) && k.m.input.twice) || (on && k.take_key(kit.RETURN))) { enter_lobby(mut a,maps[i]); k.wake(k.now+1); return }
+    }
+    let id = maps[a.conns[at].menu_cursor]
+    let name = map_name(id)
+    let info = "Free for all   /   Deathmatch\n\n"
+    for p in a.conns[at].playing {
+        if p.1 == id && a.conns[at].at(p.0) is .Some(n) { info = "$info${game_spelling(a.conns[at].clients[n].nick)}\n" }
+    }
+    if !info.is_empty() { info = "$info\nOriginal map briefing (objectives disabled)\n\n" }
+    let brief = menu_text(a,3,"$name.txt")
+    tfc_copy(mut k,body,v,"$info$brief",512.0,190.0,368.0,406.0,"tfc-map-$id")
+    let seats = 0u64
+    for p in a.conns[at].playing { if p.1 == id { seats += 1 } }
+    let full = seats >= 64 && id != a.conns[at].arena
+    tfc_text(mut k,body,v,if full { "The server is full." } else { a.conns[at].denied },140.0,628.0,amber)
+    let join = v.rect(756.0,620.0,132.0,32.0)
+    k.c.frame(join,light,0.0)
+    tfc_text(mut k,body,v,if id == a.conns[at].arena { "Resume game" } else { "Connect" },768.0,628.0,if full { light } else if k.over(join) { amber } else { kit.WHITE })
+    if !full && k.pressed(join) { enter_lobby(mut a,id); k.wake(k.now+1) }
+}
+
+fn tfc_scores(mut k: kit.Kit, mut a: App, v: MenuSpace, title: MenuFont, body: MenuFont) needs { mac.Sys } {
+    let at = a.at
+    let list = a.conns[at].snapshot.players.clone()
+    list.sort_by { x,y =>
+        if x.kills != y.kills { if x.kills > y.kills { .Less } else { .Greater } }
+        else if x.deaths != y.deaths { if x.deaths < y.deaths { .Less } else { .Greater } }
+        else if x.id < y.id { .Less } else if x.id > y.id { .Greater } else { .Equal }
+    }
+    let gold = gfx.ink(0xffaa00)
+    let blue = gfx.ink(0x88b4de)
+    k.c.fill(v.rect(166.0,65.0,691.0,638.0),gfx.ink(0).fade(0.68))
+    tfc_text(mut k,title,v,"Team Fortress Classic",210.0,76.0,gold)
+    for (x,s) in [(544.0f32,"SCORE"),(608.0,"DEATHS"),(674.0,"LATENCY"),(758.0,"VOICE")] {
+        tfc_text(mut k,body,v,s,x,101.0,gold)
+    }
+    tfc_text(mut k,title,v,map_name(a.conns[at].arena),210.0,124.0,blue)
+    tfc_text(mut k,body,v,"(${list.len()} players)",340.0,126.0,blue)
+    k.c.fill(v.rect(173.0,146.0,664.0,1.0),blue)
+    let cursor = navigate(mut k,mut a.conns[at],list.len(),1,26)
+    let start = cursor/26*26
+    for i in start..std.num.min(start+26,list.len()) {
+        let p = list[i]
+        let nick = game_name(a.conns[at],p.id)
+        let y = 151.0+(i-start).to_f32()*20.0
+        if p.id == a.conns[at].you {
+            k.c.fill(v.rect(173.0,y,664.0,20.0),blue.fade(0.24))
+            tfc_text(mut k,body,v,"${a.conns[at].ping}",720.0,y+2.0,kit.WHITE)
+        }
+        k.c.push_clip(v.rect(210.0,y,216.0,20.0))
+        tfc_text(mut k,body,v,nick,210.0,y+2.0,kit.WHITE)
+        k.c.pop_clip()
+        tfc_text(mut k,body,v,menu_text(a,3,"name${p.role}.txt"),436.0,y+2.0,kit.WHITE)
+        tfc_text(mut k,body,v,"${p.kills}",576.0,y+2.0,kit.WHITE)
+        tfc_text(mut k,body,v,"${p.deaths}",650.0,y+2.0,kit.WHITE)
+        if a.conns[at].talking.contains(p.id) { tfc_text(mut k,body,v,">))",778.0,y+2.0,blue) }
+    }
+    if list.len() > 26 {
+        let track: f32 = 520.0
+        let unit = track/list.len().to_f32()
+        k.c.fill(v.rect(845.0,151.0+start.to_f32()*unit,4.0,std.f32.min(26.0,(list.len()-start).to_f32())*unit),blue.fade(0.6))
+    }
+    if k.take_key(kit.RETURN) { menu_back(mut a.conns[at]); k.wake(k.now+1) }
+}
+
+fn tfc_row(i: u64) -> u64 { if i == 9 { 11 } else if i == 10 { 10 } else { i+1 } }
+
+fn tfc_commands(mut k: kit.Kit, mut a: App, v: MenuSpace, button: MenuFont) needs { mac.Sys } {
+    let at = a.at
+    let role = tfc_current(a.conns[at],a.skins[3])
+    let rows: Vec<(u8,u8,str)> = []
+    let heading = ""
+    let owned: u64 = 0
+    let prone = false
+    for p in a.conns[at].snapshot.players {
+        if p.id == a.conns[at].you { owned = p.owned; prone = p.skin == 11 }
+    }
+    if role == 4 {
+        if owned&(1u64<<58) != 0 { heading = "STOP DETPACK" }
+        else {
+            heading = "SET DETPACK"
+            rows.push((1,32,"FOR 5 SECONDS")); rows.push((2,33,"FOR 20 SECONDS")); rows.push((3,34,"FOR 50 SECONDS"))
+        }
+    } else if role == 8 {
+        heading = "SPY"
+        if prone { rows.push((3,56,"STOP FEIGNING")) }
+        else {
+            rows.push((1,0,"DISGUISE")); rows.push((2,40,"REMOVE DISGUISE"))
+            rows.push((3,54,"FEIGN DEATH")); rows.push((4,55,"FEIGN SILENTLY"))
+            for i in 1..10u64 { rows.push((i.to_u8(),40+i.to_u8(),menu_text(a,3,"name$i.txt"))) }
+        }
+    } else if role == 9 {
+        // The rows of the retail commandmenu.txt, each shown when it applies.
+        heading = "BUILD"
+        let (sentry,dispenser,entry,exit) = (false,false,false,false)
+        for gun in a.conns[at].snapshot.shots {
+            if gun.id != a.conns[at].you { continue }
+            match gun.weapon { 17 | 29 | 30 | 31 => { sentry = true }, 28 => { dispenser = true }, 32 => { entry = true }, 33 => { exit = true }, _ => {} }
+        }
+        if owned&(1u64<<58) != 0 { heading = "STOP BUILDING" }
+        else {
+            if sentry {
+                rows.push((1,20,"ROTATE SENTRY 180")); rows.push((2,21,"ROTATE SENTRY 45"))
+                rows.push((3,52,"DISMANTLE SENTRY")); rows.push((4,22,"DETONATE SENTRY"))
+            } else if owned&(1u64<<28) != 0 { rows.push((1,50,"BUILD SENTRY GUN")) }
+            if dispenser { rows.push((5,53,"DISMANTLE DISPENSER")); rows.push((6,23,"DETONATE DISPENSER")) }
+            else if owned&(1u64<<27) != 0 { rows.push((5,51,"BUILD DISPENSER")) }
+            rows.push((7,0,"TELEPORTER"))
+            let afford = owned&(1u64<<61) != 0
+            if entry { rows.push((1,25,"DISMANTLE ENTRANCE")); rows.push((2,26,"DETONATE ENTRANCE")) }
+            else if afford { rows.push((1,24,"BUILD ENTRANCE")) }
+            if exit { rows.push((3,28,"DISMANTLE EXIT")); rows.push((4,29,"DETONATE EXIT")) }
+            else if afford { rows.push((3,27,"BUILD EXIT")) }
+        }
+    }
+    let font = if tfc_font(a,"command") is .Some(f) { f } else { button }
+    let keys: [u16;9] = [18,19,20,21,23,22,26,28,25]
+    let gold = gfx.ink(0xffaa00)
+    // Row zero of a submenu is its parent, and the rest of the list its rows.
+    let parent = rows.len()
+    for i in 0..rows.len() { if rows[i].1 == 0 { parent = i } }
+    let kids = if parent == rows.len() { parent } else if role == 8 { 4u64 } else { parent+1 }
+    if a.conns[at].menu_cursor >= kids && k.take_key(kit.LEFT) { a.conns[at].menu_cursor = parent }
+    if a.conns[at].menu_cursor == parent && kids < rows.len() && k.take_key(kit.RIGHT) { a.conns[at].menu_cursor = kids }
+    let focus = if rows.is_empty() { 0 } else { navigate(mut k,mut a.conns[at],rows.len(),1,rows.len()) }
+    // Only three classes have orders of their own under the common rows.
+    let parents = ["MAP DESCRIPTION","CHANGE CLASS","PLAYER LIST","SERVER BROWSER","CALL FOR MEDIC","DISCARD AMMO",heading.clone()]
+    for j in 0..(if heading.is_empty() { 6u64 } else { 7 }) {
+        let y = 192.0+j.to_f32()*47.0
+        let r = v.rect(0.0,y,256.0,48.0)
+        tfc_panel(mut k,r,k.over(r))
+        tfc_text(mut k,font,v,"${j+1}   ${parents[j]}",16.0,y+14.0,gold)
+        if k.pressed(r) || (rows.is_empty() && k.take_key(keys[j])) {
+            if j == 1 { a.conns[at].game_menu = ROSTER }
+            else if j == 2 { a.conns[at].game_menu = SCORES }
+            else if j == 4 || j == 5 { a.conns[at].weapon_request = if j == 4 { 57 } else { 58 }; menu_back(mut a.conns[at]) }
+            else if j == 0 || j == 3 { a.conns[at].game_menu = MAPS }
+            else if j == 5 { menu_back(mut a.conns[at]) }
+            else if heading == "STOP DETPACK" { a.conns[at].weapon_request = 35; menu_back(mut a.conns[at]) }
+            else if heading == "STOP BUILDING" { a.conns[at].weapon_request = 30; menu_back(mut a.conns[at]) }
+            else { a.conns[at].menu_cursor = 0 }
+            k.wake(k.now+1)
+            return
+        }
+    }
+    for i in 0..rows.len() {
+        let child = i >= kids
+        if child && focus != parent && focus < kids { continue }
+        // Retail lists hang from their parent and slide up to stay on screen.
+        let tall = (if child { rows.len()-kids } else { kids }).to_f32()*47.0
+        let top = std.f32.min(if child { 474.0+parent.to_f32()*47.0 } else { 474.0 },756.0-tall)
+        let y = top+(if child { i-kids } else { i }).to_f32()*47.0
+        let x = if child { 512.0f32 } else { 256.0f32 }
+        let r = v.rect(x,y,256.0,48.0)
+        let on = menu_focus(k,mut a.conns[at],r,i)
+        tfc_panel(mut k,r,on)
+        let (key,cmd,name) = rows[i]
+        tfc_text(mut k,font,v,"$key   $name",x+14.0,y+14.0,if on { kit.WHITE } else { gold })
+        if k.pressed(r) || (on && k.take_key(kit.RETURN)) || (child == (focus >= kids) && k.take_key(keys[key.to_u64()-1])) {
+            if cmd == 0 { a.conns[at].menu_cursor = kids }
+            else { a.conns[at].weapon_request = cmd; menu_back(mut a.conns[at]) }
+            k.wake(k.now+1)
+            return
+        }
+    }
+}

@@ -1,0 +1,103 @@
+namespace uplink
+
+// One onset of each sample per snapshot. The mixer restarts identical clips.
+priv fn cue(mut orders: Vec<audio.Order>, start: u64, name: str) {
+    for i in start..orders.len() {
+        if orders[i] is .Play { name: playing } && playing == name { return }
+    }
+    orders.push(.Play { name: name.clone() })
+}
+
+priv fn ear_distance(p: wire.GamePlayer, x: f32, y: f32, z: f32) -> f32 {
+    let (dx,dy,dz) = (x-p.x,y-p.y,z-p.z)
+    dx*dx+dy*dy+dz*dz
+}
+
+priv fn blast_sound(game: u8, weapon: u8) -> str {
+    match game.to_u16()*256+weapon.to_u16() {
+        8 => "plasma", 283 => "flash", 284 => "smoke",
+        788 => "conc", 790 => "fire", 791 => "emp",
+        4 | 5 | 9 | 265 |
+        774 | 775 | 776 | 781 | 787 | 789 | 792 | 793 => "boom",
+        _ => "",
+    }
+}
+
+// IDs identify shooters, not projectiles. Match each surviving missile once,
+// allowing a bounce to reverse its velocity. A full packet can evict old shots.
+priv fn blasts(mut orders: Vec<audio.Order>, start: u64, game: u8, ear: wire.GamePlayer, old: wire.GameFrame, now: wire.GameFrame) {
+    if old.shots.is_empty() || now.shots.len() >= 1024 { return }
+    let dt = now.tick.wrapping_sub(old.tick).to_f32()/128.0
+    let used = Vec.filled(now.shots.len(),false)
+    for s in old.shots {
+        let sound = blast_sound(game,s.weapon)
+        let distance = ear_distance(ear,s.x,s.y,s.z)
+        if sound.is_empty() || distance > 2048.0*2048.0 { continue }
+        let best = now.shots.len()
+        let limit = 64.0+4.0*dt*dt*(s.vx*s.vx+s.vy*s.vy+s.vz*s.vz)+640000.0*dt*dt*dt*dt
+        for i in 0..now.shots.len() {
+            let n = now.shots[i]
+            if used[i] || n.id != s.id || n.weapon != s.weapon { continue }
+            let (x,y,z) = (n.x-s.x-s.vx*dt,n.y-s.y-s.vy*dt,n.z-s.z-s.vz*dt)
+            let d = x*x+y*y+z*z
+            if d < limit { best = i; limit = d; if d == 0.0 { break } }
+        }
+        if best == now.shots.len() { cue(mut orders,start,"fx${game}_${sound}") }
+        else { used[best] = true }
+    }
+}
+
+/// Compare consecutive accepted authoritative frames, before replacing the snapshot.
+/// Do not replay stale effects after reconnects, joins, spectator changes or respawns.
+pub fn game_sounds(mut orders: Vec<audio.Order>, game: u8, you: u16, old: wire.GameFrame, now: wire.GameFrame) {
+    let delta = now.tick.wrapping_sub(old.tick)
+    if delta == 0 || delta > 32 || game > 3 { return }
+    let .Some(local) = now.players.find_index({ p => p.id == you }) else { return }
+    if !old.players.view_of().any({ p => p.id == you }) { return }
+    if game == 2 { if (try wire.Terrain.new([])).ok() is .Some(dry) { et_sounds(mut orders,you,old,now,dry) }; return }
+   
+    let ear = now.players[local]
+    let start = orders.len()
+    for p in now.players {
+        let d = ear_distance(ear,p.x,p.y,p.z)
+        if d > 2048.0*2048.0 { continue }
+        let .Some(i) = old.players.find_index({ q => q.id == p.id }) else { continue }
+        let q = old.players[i]
+        if q.health == 0 { continue }
+        if game == 0 && p.id == you && p.health != 0 { q3_feedback(mut orders,start,you,old,now,p,q) }
+        if game == 0 && p.id == you && p.health != 0 && wire.q3_hits(p) != wire.q3_hits(q) { cue(mut orders,start,"fx0_hit") }
+        if p.health == 0 {
+            if d <= 1024.0*1024.0 { cue(mut orders,start,"fx${game}_death") }
+            continue
+        }
+        // Automatic weapons can keep the muzzle flash lit across several shots.
+        if p.weapon != 0 && ((p.flags&4 != 0 && q.flags&4 == 0) || (p.weapon == q.weapon && p.ammo < q.ammo)) {
+            cue(mut orders,start,"gun${game}_${p.weapon}")
+        }
+        if d > 512.0*512.0 { continue }
+        if (p.health < q.health || p.armor < q.armor) && (game != 0 || !wire.q3_decay(q,p)) { cue(mut orders,start,"fx${game}_hurt") }
+        if p.weapon != q.weapon && p.weapon != 0 { cue(mut orders,start,"fx${game}_switch") }
+        if q.flags&1 != 0 && p.flags&1 == 0 && p.vz > 0.0 { cue(mut orders,start,"fx${game}_jump") }
+        if q.flags&1 == 0 && p.flags&1 != 0 && q.vz < -128.0 { cue(mut orders,start,"fx${game}_land") }
+        if q.flags&1 != 0 && p.flags&3 == 1 && (game != 0 || p.flags&32768 == 0) && (p.x != q.x || p.y != q.y) {
+            let speed = p.vx*p.vx+p.vy*p.vy
+            let period: u32 = if speed >= 256.0*256.0 { 32 } else { 64 }
+            let phase = p.id.to_u32().wrapping_mul(17)
+            let beat = now.tick.wrapping_add(phase)/period
+            if speed >= 128.0*128.0 && beat != old.tick.wrapping_add(phase)/period {
+                cue(mut orders,start,"fx${game}_step${1+beat%2}")
+            }
+        }
+        if p.id != you { continue }
+        if game == 0 && p.role > 1 { continue }
+        for item in old.items {
+            if ear_distance(p,item.x,item.y,item.z-24.0) > 64.0*64.0 { continue }
+            if now.items.view_of().any({ n => n.kind == item.kind && n.x == item.x && n.y == item.y && n.z == item.z }) { continue }
+            let sound = if game == 0 {
+                match item.kind { 64 | 70 => "health", 65 | 71 => "armor", 66 => "quad", _ => "pickup" }
+            } else { "pickup" }
+            cue(mut orders,start,"fx${game}_${sound}")
+        }
+    }
+    blasts(mut orders,start,game,ear,old,now)
+}

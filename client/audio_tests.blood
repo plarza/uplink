@@ -1,8 +1,8 @@
 namespace audio
 
 test "pressing a button over and over leaves one announcement, not a queue" {
-    let sounds: Map<str, Vec<f32>> = Map.new()
-    for n in ["sound_muted", "sound_resumed", "startup"] { sounds.insert(n.clone(), Vec.filled(96000, 0.5f32)) }
+    let sounds: Map<str, voice.Wave> = Map.new()
+    for n in ["sound_muted", "sound_resumed", "startup"] { sounds.insert(n.clone(), voice.wave(Vec.filled(96000, 0.5f32))) }
     let clips: Vec<Clip> = []
     let mix: Vec<f32> = Vec.filled(PIECE * 2, 0.0f32)
     for n in 0..32u64 { say(mut clips, sounds, if n % 2 == 0 { "sound_muted" } else { "sound_resumed" }); play_clips(mut clips, sounds, mut mix, 1.0) }

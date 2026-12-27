@@ -1,0 +1,146 @@
+namespace gamerender
+
+// Entities of the Arena renderer. A stage is 37 floats, see games/q3models.py.
+const Q3_SHADER: str = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct ArenaDraw {
+    float4 clip[4], world[3];
+    float4 eye, tint, ambient, direct, dir;
+    uint4 at, surf;
+};
+struct ArenaPoint { packed_float3 p; packed_float2 st; uchar4 tint; float time; };
+struct ArenaOut {
+    float4 clip [[position]];
+    float4 tint;
+    float2 uv;
+    float3 world;
+    float nearPlane [[clip_distance]];
+};
+float arenaWave(device const float *w,float t) {
+    float x=fract(w[3]+t*w[4]);
+    int f=int(w[0]);
+    float y=f==1 ? sin(2*M_PI_F*x) : f==2 ? (x<.5f?1.f:-1.f) :
+        f==3 ? (x<.25f ? 4*x : x<.75f ? 2-4*x : 4*x-4) : f==4 ? x : f==5 ? 1-x :
+        f==6 ? 2*fract(sin(floor(t*w[4]*16))*43758.5453f)-1 : 0;
+    return w[1]+w[2]*y;
+}
+float2 arenaCoords(device const float *s,float t,float3 v,float2 uv) {
+    int n=int(s[36]);
+    for (int i=0;i<n;++i) {
+        device const float *m=s+18+6*i;
+        int op=int(m[0]);
+        if (op==1) {
+            float a=-m[1]*t*M_PI_F/180;
+            float c=cos(a),n=sin(a);
+            uv=float2(uv.x*c-uv.y*n+.5f-.5f*c+.5f*n,uv.x*n+uv.y*c+.5f-.5f*n-.5f*c);
+        } else if (op==2) uv*=float2(m[1],m[2]);
+        else if (op==3) uv+=fract(t*float2(m[1],m[2]));
+        else if (op==4) uv+=m[2]*sin(2*M_PI_F*(float2(v.x+v.z,v.y)/1024+m[3]+t*m[4]));
+        else if (op==5) uv=(uv-.5f)/arenaWave(m+1,t)+.5f;
+    }
+    return uv;
+}
+float3 arenaNormal(ushort n) {
+    float lat=float(n>>8)*(2*M_PI_F/256),lng=float(n&255)*(2*M_PI_F/256);
+    return float3(cos(lat)*sin(lng),sin(lat)*sin(lng),cos(lng));
+}
+vertex ArenaOut arena_model(uint id [[vertex_id]],device const short4 *points [[buffer(0)]],
+    constant ArenaDraw &d [[buffer(1)]],device const packed_float2 *uvs [[buffer(2)]],
+    device const ushort *index [[buffer(3)]],device const float *s [[buffer(4)]],
+    device const float *shade [[buffer(5)]]) {
+    uint k=d.surf.x+index[d.surf.y+id];
+    short4 a=points[d.at.x+k],b=points[d.at.y+k];
+    float back=d.direct.w,t=d.ambient.w;
+    float3 v=mix(float3(a.xyz),float3(b.xyz),back)/64;
+    float2 st=float2(uvs[d.at.z+k]);
+    float3 n;
+    if (int(shade[2])&4) {
+        // Autosprite: the point is the centre, the last word names a corner.
+        uint corner=uint(ushort(a.w));
+        float radius=float(corner>>2)/32;
+        float2 q=float2((corner&3)==1||(corner&3)==2 ? -1 : 1,(corner&3)>1 ? -1 : 1)*radius;
+        n=normalize(d.eye.xyz-v);
+        float3 side=normalize(cross(float3(0,0,1),n));
+        v+=side*q.x+cross(n,side)*q.y;
+    } else n=normalize(mix(arenaNormal(ushort(a.w)),arenaNormal(ushort(b.w)),back));
+    if (shade[5]>0) {
+        float w[5]={shade[5],shade[6],shade[7],shade[8],shade[9]};
+        float x=fract(w[3]+(v.x+v.y+v.z)/shade[4]+t*w[4]);
+        v+=n*(w[1]+w[2]*(w[0]==1 ? sin(2*M_PI_F*x) : 0));
+    }
+    ArenaOut o;
+    float3 view=normalize(d.eye.xyz-v);
+    float3 mirror=2*dot(n,view)*n-view;
+    if (int(s[5])&2) st=float2(.5f+.5f*mirror.y,.5f-.5f*mirror.z);
+    o.uv=arenaCoords(s,t,v,st);
+    int rgb=int(s[6]),alpha=int(s[7]);
+    // The original draws at half range and doubles on output, so light runs to
+    // two while stages that scale the frame itself keep their raw colour.
+    float range=int(s[3])==1||int(s[3])==4 ? 2 : 1;
+    o.tint.rgb=rgb==1 ? min(d.ambient.rgb+max(0.f,dot(n,d.dir.xyz))*d.direct.rgb,2.f)*range*.5f :
+        rgb==2 ? saturate(d.tint.rgb)*range : rgb==5 ? saturate(d.tint.rgb)*range*.5f :
+        rgb==3 ? float3(clamp(arenaWave(s+8,t),0.f,2.f))*range*.5f : float3(rgb==4 ? range*.5f : range);
+    o.tint.a=alpha==1 ? d.tint.a : alpha==2 ? arenaWave(s+13,t) : 1;
+    if (alpha==3) {
+        float3 l=normalize(float3(-960,1980,96)-v);
+        float r=dot(2*dot(n,l)*n-l,view);
+        o.tint.a=r<0 ? 0 : r*r*r*r;
+    }
+    o.tint.a=saturate(o.tint.a);
+    float4 p=float4(v,1);
+    o.clip=float4(dot(p,d.clip[0]),dot(p,d.clip[1]),dot(p,d.clip[2]),dot(p,d.clip[3]));
+    o.world=float3(dot(p,d.world[0]),dot(p,d.world[1]),dot(p,d.world[2]));
+    o.nearPlane=o.clip.w-d.dir.w;
+    return o;
+}
+struct ArenaView { float4 eye,right,up,forward; };
+vertex ArenaOut arena_poly(uint id [[vertex_id]],device const ArenaPoint *points [[buffer(0)]],
+    constant ArenaView &c [[buffer(1)]],device const float *s [[buffer(4)]],device const float *shade [[buffer(5)]]) {
+    ArenaPoint a=points[id];
+    float3 v=a.p;
+    float4 tint=float4(a.tint)/255;
+    ArenaOut o;
+    o.uv=arenaCoords(s,a.time,v,float2(a.st));
+    int rgb=int(s[6]),alpha=int(s[7]);
+    float range=int(s[3])==1||int(s[3])==4 ? 2 : 1;
+    o.tint.rgb=rgb==2 ? tint.rgb*range : rgb==1||rgb==5 ? tint.rgb*range*.5f :
+        rgb==3 ? float3(clamp(arenaWave(s+8,a.time),0.f,2.f))*range*.5f : float3(rgb==4 ? range*.5f : range);
+    o.tint.a=alpha==1 ? tint.a : alpha==2 ? arenaWave(s+13,a.time) : 1;
+    o.tint.a=saturate(o.tint.a);
+    float3 d=v-c.eye.xyz;
+    float z=dot(d,c.forward.xyz);
+    // Marks lie on the wall itself. Pull them forward by a constant ratio.
+    o.clip=float4(dot(d,c.right.xyz),dot(d,c.up.xyz),shade[3]==4 ? .5015f : .5f,z);
+    o.world=v;
+    o.nearPlane=z-1;
+    return o;
+}
+fragment float4 arena_paint(ArenaOut o [[stage_in]],device const float *s [[buffer(4)]],
+    constant float4 &view [[buffer(1)]],device const float4 *fogs [[buffer(2)]],texture2d<float> paint [[texture(0)]]) {
+    constexpr sampler tile(address::repeat,filter::linear,mip_filter::nearest);
+    constexpr sampler edge(address::clamp_to_edge,filter::linear,mip_filter::nearest);
+    int flags=int(s[5]);
+    float4 c=(flags&1) ? paint.sample(edge,o.uv) : paint.sample(tile,o.uv);
+    if (c.a>0) c.rgb/=c.a;
+    c*=o.tint;
+    if (((flags&4) && c.a<=0) || ((flags&8) && c.a<.5f)) discard_fragment();
+    if (view.w>0) {
+        float3 ray=o.world-view.xyz;
+        float3 inv=1/select(ray,float3(1.e-6f),abs(ray)<1.e-6f);
+        uint count=as_type<uint>(fogs[1].w);
+        for (uint i=0;i<count;++i) {
+            float3 a=(fogs[3+3*i].xyz-view.xyz)*inv,b=(fogs[4+3*i].xyz-view.xyz)*inv;
+            float3 lo=min(a,b),hi=max(a,b);
+            float from=max(0.f,max(lo.x,max(lo.y,lo.z))),to=min(1.f,min(hi.x,min(hi.y,hi.z)));
+            float4 fog=fogs[5+3*i];
+            float f=saturate((to-from)*length(ray)/fog.w);
+            // Additive stages lose light in fog. Opaque ones take its colour.
+            c.rgb=s[3]==1 && s[4]==0 ? mix(c.rgb,fog.xyz,f) : c.rgb*(1-f);
+        }
+    }
+    // Doubled colour times alpha can pass one half and must not clip before it does.
+    if (int(s[3])==4) c.rgb*=saturate(c.a);
+    return saturate(c);
+}
+"#

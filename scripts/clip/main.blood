@@ -1,0 +1,31 @@
+/// Asks our terrain what scripts/test-clip.py asks the original map files.
+namespace uplinkd
+
+priv fn real(q: [u8], at: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(q,at)) }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let worlds = std.sys.Env.var("WORLDS") ?? ""
+        let asks = std.sys.Env.var("ASKS") ?? ""
+        for map in 0..1024u64 {
+            let q = std.sys.Fs.read("$asks/$map.ask") catch { _ => continue }
+            let data = std.sys.Fs.read("$worlds/$map/collision.bin") catch { _ => return 1u8 }
+            let t = wire.Terrain.new(data) catch { wire.Bad { why } => { std.sys.Stdio.eprintln("map $map: $why"); return 1u8 } }
+            let game = (map/256).to_u8()
+            let out = std.bytes.Bytes.new()
+            let n = std.bytes.load_u32_le(q,0).to_u64()
+            for i in 0..n {
+                let o = 4+i*24
+                out.push_u32_le(t.ray(real(q,o),real(q,o+4),real(q,o+8),real(q,o+12),real(q,o+16),real(q,o+20)).to_bits())
+            }
+            for i in 0..n {
+                let o = 4+n*24+i*12
+                for low in [false,true] {
+                    out.push_byte(if t.fits(wire.Body { x: real(q,o), y: real(q,o+4), z: real(q,o+8), duck: low },game) { 1 } else { 0 })
+                }
+            }
+            std.sys.Fs.write("$asks/$map.say",std.bytes.Bytes.into_vec(move out)) catch { _ => return 1u8 }
+        }
+        0u8
+    }
+}

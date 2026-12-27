@@ -1,0 +1,45 @@
+namespace wire
+
+test "snapshots deliver an older complete frame while the next is missing pieces" {
+    let s = Snapshots {}
+    let b = std.bytes.Bytes.new()
+    b.resize(GAME_CHUNK + 1, 42)
+    for i in 0..128u32 {
+        let f = i * 2
+        assert s.take(part(f, 0, b)).is_none()
+        assert s.take(part(f + 1, 1, b)).is_none()
+        let .Some((_, data)) = s.take(part(f, 1, b)) else { assert false; return }
+        assert data.len() == b.len() && data.byte(GAME_CHUNK) == 42
+        assert s.take(part(f, 0, b)).is_none()
+        assert s.take(part(f + 1, 0, b)).is_some()
+    }
+}
+
+test "snapshots reject stale frames across map changes and conflicting counts" {
+    let s = Snapshots {}
+    let b = std.bytes.Bytes.new()
+    b.resize(GAME_CHUNK + 1, 42)
+    assert s.take(part(8, 0, b)).is_none()
+    assert s.take(part(8, 0, "conflict")).is_none()
+    let other = part(9, 0, b)
+    other.put_u16_le(0, 1)
+    assert s.take(move other).is_none()
+    assert s.take(part(10, 0, b)).is_none()
+    assert s.take(part(8, 0, "old")).is_none()
+    assert s.take(part(10, 1, b)).is_some()
+    assert s.take(part(9, 0, "old")).is_none()
+}
+
+test "snapshots drop expired assemblies and malformed packets without advancing" {
+    let s = Snapshots {}
+    let b = std.bytes.Bytes.new()
+    b.resize(GAME_CHUNK + 1, 42)
+    assert s.take(part(0, 0, b)).is_none()
+    assert s.take(part(4, 1, b)).is_none()
+    assert s.take(part(0, 1, b)).is_none()
+    let bad = part(32, 0, b)
+    bad.truncate(16)
+    assert s.take(move bad).is_none()
+    assert s.take(part(4, 0, b)).is_some()
+    assert s.take(part(3, 0, "stale")).is_none()
+}

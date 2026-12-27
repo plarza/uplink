@@ -1,0 +1,135 @@
+namespace uplink
+
+test "CS selection respects ownership and ignores held key repeats" {
+    let k = CsKeys {}
+    let p = wire.GamePlayer { health: 100, weapon: 3, owned: (1u64<<27)|(1u64<<9)|(1u64<<10)|10 }
+    let input = game_host.Input { captured: true, keys: 1u64<<21 }
+    let (none,fire) = (0u16,64u16)
+    // A number marks a gun and says so. Only a click takes it, and does not fire.
+    assert k.select(input,p,mut none) == 0 && k.marked == 9 && k.click == "common/wpn_hudon"
+    assert k.select(input,p,mut none) == 0 && k.marked == 9 && k.click == ""
+    input.keys = 0
+    assert k.select(input,p,mut none) == 0
+    input.keys = 1u64<<21
+    assert k.select(input,p,mut none) == 0 && k.marked == 27 && k.click == "common/wpn_moveselect"
+    assert k.select(input,p,mut fire) == 27 && fire == 0 && k.marked == 0 && k.click == "common/wpn_select"
+    fire = 64
+    assert k.select(input,p,mut fire) == 0 && fire == 0
+    assert k.select(input,p,mut none) == 0
+    fire = 64
+    assert k.select(input,p,mut fire) == 0 && fire == 64
+    p.weapon = 27
+    input.keys = 1u64<<12
+    assert k.select(input,p,mut none) == 3
+    input.keys = 0
+    // Up is the one before, down the one after.
+    input.wheel = 1.0
+    assert k.select(input,p,mut none) == 0 && k.marked == 9
+    assert k.select(input,p,mut none) == 0 && k.marked == 1
+    input.wheel = -1.0
+    assert k.select(input,p,mut none) == 0 && k.marked == 9
+    // The fifth slot has nothing in it here.
+    input.wheel = 0.0; input.keys = 1u64<<23
+    assert k.select(input,p,mut none) == 0 && k.marked == 255
+    fire = 64
+    assert k.select(input,p,mut fire) == 0 && k.marked == 0 && fire == 0
+}
+
+test "CS weapon list remembers what each gun had and fills it when that is bought" {
+    let k = CsKeys {}
+    let p = wire.GamePlayer { health: 100, weapon: 3, ammo: 0, owned: (1u64<<3)|(1u64<<10)|2 }
+    let (input,idle) = (game_host.Input { captured: true },0u16)
+    let _ = k.select(input,p,mut idle)
+    assert cs_filled(k.stock,3) == -1.0 && cs_filled(k.stock,10) == 1.0
+    p.ammo = 30; p.owned |= 45u64<<32
+    let _ = k.select(input,p,mut idle)
+    p.weapon = 10; p.ammo = 5; p.owned = (1u64<<3)|(1u64<<10)|2|(60u64<<32)
+    let _ = k.select(input,p,mut idle)
+    assert cs_filled(k.stock,3) == 0.5 && cs_filled(k.stock,10) == 0.5
+    input.keys = 1u64<<43
+    assert k.select(input,p,mut idle) == 29 && cs_filled(k.stock,3) == 1.0
+    p.health = 0
+    let _ = k.select(input,p,mut idle)
+    assert cs_filled(k.stock,10) == 1.0
+}
+
+test "CS order keys ask once a press and an open radio menu keeps the digits" {
+    let k = CsKeys {}
+    let p = wire.GamePlayer { id: 1, health: 100, weapon: 3, skin: 3, owned: (1u64<<3)|(1u64<<10)|2 }
+    let none = game_host.Input { captured: true }
+    let idle = 0u16
+    for pair in [(3u64,32u8),(43,29),(47,30),(5,31)] {
+        let i = game_host.Input { captured: true, keys: 1u64<<pair.0 }
+        assert k.select(i,p,mut idle) == pair.1 && k.select(i,p,mut idle) == 0
+        let _ = k.select(none,p,mut idle)
+    }
+    assert k.select(game_host.Input { captured: true, high: 1u64<<58 },p,mut idle) == 3
+    let _ = k.select(game_host.Input { captured: true, keys: 1u64<<45 },p,mut idle)
+    assert k.goggles
+    p.health = 0
+    let _ = k.select(none,p,mut idle)
+    assert !k.goggles
+}
+
+test "CS scope toggles on edges and clears on reload" {
+    let k = CsKeys { active: 5 }
+    let p = wire.GamePlayer { health: 100, weapon: 5 }
+    assert k.aim(p,128) == 128
+    assert k.aim(p,128) == 128
+    assert k.aim(p,1) == 129
+    let deep = k.aim(p,128)
+    assert wire.cs_projection(5,deep) > 11.0
+    assert k.aim(p,0) == deep
+    assert k.aim(p,128) == 0
+    assert k.aim(p,0) == 0
+    assert k.aim(p,128) == 128
+    p.flags = 2048
+    assert k.aim(p,0) == 0
+}
+
+test "CS cycling a bolt preserves the selected scope level" {
+    let k = CsKeys { active: 5, zoom: 2 }
+    let p = wire.GamePlayer { health: 100, weapon: 5, flags: 1024 }
+    assert k.aim(p,64) == 64
+    p.flags = 0
+    assert k.aim(p,0) == 1152
+    p.weapon = 3
+    assert k.aim(p,0) == 0 && k.zoom == 0
+}
+
+test "CS coalescing keeps the latest movement and zoom and preserves action taps" {
+    for mask in 0..1024u16 {
+        let b = cs_motion(mask)
+        assert b&3 != 3 && b&12 != 12
+        assert b&0xfff0 == mask&0xfff0
+        assert cs_motion(b) == b
+        if mask&3 != 3 { assert b&3 == mask&3 }
+        if mask&12 != 12 { assert b&12 == mask&12 }
+    }
+    assert cs_pending(128,0,4) == 128 && cs_pending(128,0,5) == 0
+    let pending = cs_pending(0,1|4|16|32|64|128|256|512|1024,5)
+    assert (cs_pending(pending,2|8,5) | 2 | 8) == (2|8|16|64|256)
+}
+
+test "CS quick switch after a spent item finds a usable sidearm" {
+    let k = CsKeys { active: 9, previous: 4 }
+    let p = wire.GamePlayer { health: 100, weapon: 4, owned: 22 }
+    let idle = 0u16
+    assert k.select(game_host.Input { captured: true, keys: 1u64<<12 },p,mut idle) == 2
+}
+
+test "CS movement across display frames sends only the final direction" {
+    for w in 1..29u8 {
+        let k = CsKeys { active: w }
+        let p = wire.GamePlayer { weapon: w, health: 100 }
+        for first in 0..16u16 {
+            for last in 0..16u16 {
+                let early = k.aim(p,cs_motion(first|16|64))
+                let late = k.aim(p,cs_motion(last))
+                let packet = wire.pack(wire.GameInput { seq: 1, buttons: cs_pending(early,late,w)|late })
+                let decoded = wire.unpack<wire.GameInput>(packet) ?? wire.GameInput {}
+                assert decoded.buttons == (cs_motion(last)|16|64)
+            }
+        }
+    }
+}

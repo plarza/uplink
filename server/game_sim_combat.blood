@@ -1,0 +1,528 @@
+namespace uplinkd
+
+/// Intersect a movement segment with the standing or crouched hull. Wall distance
+/// bounds the search so a player behind a brush cannot intercept the shot.
+fn slab(p: f32, d: f32, lo: f32, hi: f32, mut near: f32, mut far: f32) -> bool {
+    if d == 0.0 { return p >= lo && p <= hi }
+    let (a,b) = ((lo-p)/d,(hi-p)/d)
+    near = std.f32.max(near,std.f32.min(a,b))
+    far = std.f32.min(far,std.f32.max(a,b))
+    near <= far
+}
+
+priv fn hull_width(game: u8) -> f32 {
+    if game == 0 { 15.0 } else if game == 2 { 18.0 } else { 16.0 }
+}
+
+priv fn hull_top(b: wire.Body, game: u8) -> f32 {
+    if game == 2 { return b.z+b.height(2) }
+    b.eye(game)+if game == 0 { if b.duck { 4.0 } else { 6.0 } }
+        else if b.duck { 6.0 } else { 8.0 }
+}
+
+priv fn box_entry(shot: wire.GameShot, x: f32, y: f32, z: f32, b: wire.Body,
+                  width: f32, bottom: f32, top: f32, limit: f32) -> f32 {
+    let near: f32 = 0.0
+    let far = limit
+    if slab(shot.x,x,b.x-width,b.x+width,mut near,mut far) &&
+       slab(shot.y,y,b.y-width,b.y+width,mut near,mut far) &&
+       slab(shot.z,z,bottom,top,mut near,mut far) { return near }
+    limit
+}
+
+fn Sim.trace(s: Sim, shot: wire.GameShot, owner: u64, dt: f32) -> (f32,u64) {
+    s.trace_excluding(shot,owner,dt,0)
+}
+
+fn Sim.trace_excluding(s: Sim, shot: wire.GameShot, owner: u64, dt: f32, skip: u64) -> (f32,u64) {
+    let (x,y,z) = (shot.vx*dt,shot.vy*dt,shot.vz*dt)
+    s.trace_people(shot,owner,dt,skip,s.terrain.ray(shot.x,shot.y,shot.z,x,y,z))
+}
+
+fn Sim.trace_people(s: Sim, shot: wire.GameShot, owner: u64, dt: f32, skip: u64, wall: f32) -> (f32,u64) {
+    let (x,y,z) = (shot.vx*dt,shot.vy*dt,shot.vz*dt)
+    let best = wall
+    let hit = s.people.len()
+    let midx = shot.x+x*0.5
+    let midy = shot.y+y*0.5
+    let studio = s.game == 1 && dt == 1.0 && !s.rigs.is_empty()
+    let width = if studio { 64.0 } else if s.game == 2 && dt == 1.0 { 50.0 } else { hull_width(s.game) }
+    let rx = std.f32.abs(x)*0.5+width
+    let ry = std.f32.abs(y)*0.5+width
+    let at = s.rewind_tick(owner,dt)
+    for i in 0..s.people.len() {
+        if skip & (1u64 << i) != 0 || s.people[i].score == owner || s.people[i].p.health == 0 { continue }
+        let pose = s.people[i].pose_at(at)
+        let b = pose.b
+        if std.f32.abs(b.x-midx) > rx || std.f32.abs(b.y-midy) > ry { continue }
+        let top = hull_top(b,s.game)
+        let near = best
+        if studio {
+            if box_entry(shot,x,y,z,b,width,b.z-32.0,b.z+96.0,best) >= best { continue }
+            near = s.cs_studio(shot,pose,s.people[i].p.skin,best).0
+        } else if s.game == 2 && dt == 1.0 {
+            near = et_figure(shot,pose,best)
+        } else if s.game == 1 && dt == 1.0 {
+            let neck = b.z+if b.duck { 22.0 } else { 56.0 }
+            near = cs_section(shot,b,width,b.z,neck,best)
+            near = cs_section(shot,b,8.0,neck,top,near)
+        } else if s.game != 0 && dt == 1.0 {
+            // Test the neck plane independently so a descending ray can miss
+            // the head and still enter the shoulders further down its path.
+            let neck = b.eye(s.game)-8.0
+            near = box_entry(shot,x,y,z,b,width,b.z,neck,best)
+            near = box_entry(shot,x,y,z,b,8.0,neck,top,near)
+        } else { near = box_entry(shot,x,y,z,b,width,b.z,top,best) }
+        if near < best { best = near; hit = i }
+    }
+    (best,hit)
+}
+
+fn Sim.damage(mut s: Sim, i: u64, owner: u64, raw: u16) {
+    s.apply_damage(i,owner,raw,0,false)
+}
+
+// Fraction of damage passing a full vest. A point of kevlar stops two
+// points of damage. Legs are outside vest coverage.
+priv fn vest_ratio(w: u8) -> f32 {
+    match w {
+        1 => 0.85, 3 => 0.775, 4 => 0.7, 5 => 0.975, 6 => 0.75, 7 => 0.5,
+        11 => 0.625, 12 => 0.75, 10 | 13 => 0.525, 14 => 0.475, 15 => 0.5,
+        16 => 0.75, 17 => 0.5, 19 => 0.775, 20 => 0.7, 21 => 0.85,
+        22 => 0.7, 23 => 0.7, 24 => 0.825, 25 => 0.725, 26 => 0.75,
+        _ => 0.5,
+    }
+}
+
+fn Sim.apply_damage(mut s: Sim, i: u64, owner: u64, raw: u16, w: u8, legs: bool) {
+    let amount = raw.to_u32()
+    let p = s.people[i].p
+    if p.health == 0 || amount == 0 || (s.game == 2 && s.now < s.people[i].et.shield) { return }
+    // Every wound one TFC player deals another is scaled by nine tenths.
+    if s.game == 3 { amount = std.num.max(1,amount*9/10) }
+    if s.people[i].adrenaline > s.now { amount = (amount+1)/2 }
+    if s.game == 2 && s.people[i].et_flak(w) { amount = std.num.max(1,amount/2) }
+    if s.game == 0 && s.people[i].suit > s.now { amount = std.num.max(1,amount/2) }
+    let saved: u32 = 0
+    if p.armor > 0 {
+        let armor = p.armor.to_u32()
+        if s.game == 1 {
+            if !legs { saved = std.num.min(armor*2,amount-(amount.to_f32()*vest_ratio(w)).to_u32()) }
+            p.armor -= ((saved+1)/2).to_u16()
+        } else {
+            let protection: u32 = match p.role {
+                1 | 2 | 5 | 9 => 3, 3 | 6 => 8, _ => 6,
+            }
+            let block = if s.game == 0 { (amount*66+99)/100 }
+                else if s.game == 3 { amount*protection/10 } else { amount/2 }
+            saved = std.num.min(armor,block)
+            p.armor -= saved.to_u16()
+        }
+    }
+    let harm = (amount-saved).to_u16()
+    if s.game == 2 && harm != 0 { s.et_hit(i,owner,harm >= p.health); s.et_scuffle(i,owner,harm >= p.health); s.et_count(i,owner,w,harm,harm >= p.health) }
+    if harm >= p.health {
+        if s.game == 0 { s.q3_drop(i) }
+        if s.game == 1 { s.cs_leave(i); s.cs_fall(i,owner,harm); s.cs_credit(i,owner,w) }
+        if s.game == 2 {
+            s.et_drop(i)
+            let (killer,cause) = (0u16,w)
+            for f in s.people { if f.score == owner && f.p.id != p.id { killer = f.p.id; if f.et_scoped() && f.p.weapon == w { cause = w+64 } } }
+            s.people[i].et.killer = killer; s.people[i].et.cause = cause
+            if killer != 0 { s.et_merit(owner,cause) }
+        }
+        if s.game == 3 { s.tfc_death(i,owner,w) }
+        p.health = 0
+        s.people[i].ready = s.now+if s.game == 1 { s.cs_lies(i) } else { 128 }
+        if s.people[i].score != owner { s.scores[owner].kills += 1 }
+    } else { p.health -= harm }
+    if s.game == 3 && s.people[i].score != owner { s.tfc_confirm(owner,p.health == 0) }
+    s.people[i].p = p
+}
+
+fn Sim.blast(mut s: Sim, m: Missile, direct: u64) {
+    if s.game == 0 { s.q3_blast(m,direct); return }
+    let a = m.shot
+    if s.game == 3 && a.weapon >= 19 && a.weapon <= 26 && s.tfc_banned(a.x,a.y,a.z,false) { return }
+    if s.game == 3 && s.special_grenade(m) { return }
+    if s.game == 1 && a.weapon == 9 { s.cs_explode(m); return }
+    if s.game == 1 && a.weapon == 28 { if m.canister == 0 { s.cs_smoke(m) }; return }
+    if s.game == 2 && a.weapon == 28 {
+        s.smoke.push(Smoke { center: wire.Body { x: a.x, y: a.y, z: a.z }, vent: wire.Body { x: a.x, y: a.y, z: a.z }, expires: s.now+2048 })
+        return
+    }
+    if s.game == 2 && a.weapon == 23 && !m.trod { s.airstrike(m); return }
+    if s.game == 3 {
+        if a.weapon == 21 { s.split_grenade(m) }
+        s.tfc_blast(m,direct)
+        return
+    }
+    if s.game == 2 { s.et_blast(m,direct); return }
+    let radius = gun(s.game,a.weapon).radius
+    if direct < s.people.len() {
+        if s.game >= 2 { s.apply_damage(direct,m.owner,m.damage,a.weapon,false) } else { s.damage(direct,m.owner,m.damage) }
+        if s.game == 3 && a.weapon == 14 { s.people[direct].slow = s.now+512 }
+    }
+    for gun in mut s.sentries {
+        if gun.owner == m.owner { continue }
+        let p = gun.pos
+        let (x,y,z) = (p.x-a.x,p.y-a.y,p.z-a.z)
+        let d = std.f32.sqrt(x*x+y*y+z*z)
+        if d > std.f32.max(radius,16.0) || s.terrain.ray(a.x,a.y,a.z,x,y,z) < 1.0 { continue }
+        let harm = if d <= 16.0 { m.damage } else { (m.damage.to_f32()*(1.0-d/radius)).to_u16() }
+        gun.hp -= std.num.min(gun.hp,harm)
+    }
+    if radius == 0.0 { return }
+    for i in 0..s.people.len() {
+        if s.people[i].p.health == 0 || s.people[i].suit > s.now { continue }
+        let b = s.people[i].b
+        let (x,y,z) = (b.x-a.x,b.y-a.y,(b.z+hull_top(b,s.game))*0.5-a.z)
+        if s.game == 1 && a.weapon == 27 {
+            // It lifts itself off the floor, then goes off a unit higher.
+            a = m.shot
+            if s.terrain.cs_charge(a,6.6) is .Some(floor) { a.x = floor.x; a.y = floor.y; a.z = floor.z }
+            a.z += 1.0
+            x = b.x-a.x; y = b.y-a.y
+            let eye = b.eye(1)-a.z
+            let distance = std.f32.sqrt(x*x+y*y+eye*eye)
+            if distance < radius && s.terrain.ray(a.x,a.y,a.z,x,y,eye) == 1.0 {
+                s.people[i].cs_flash(a,1.0-distance/radius,s.now)
+            }
+            continue
+        }
+        let width = hull_width(s.game)
+        let dx = std.f32.max(0.0,std.f32.abs(x)-width)
+        let dy = std.f32.max(0.0,std.f32.abs(y)-width)
+        let dz = std.f32.max(0.0,std.f32.abs(z)-(hull_top(b,s.game)-b.z)*0.5)
+        let dist = std.f32.sqrt(dx*dx+dy*dy+dz*dz)
+        if dist >= radius || s.terrain.ray(a.x,a.y,a.z,x,y,z) < 1.0 { continue }
+        let strength = 1.0-dist/radius
+        if s.game == 3 && a.weapon == 20 { s.people[i].tf.concussion = s.now+512 }
+        let force = if s.game == 3 && s.people[i].p.role == 6 { 0.0 } else if s.game == 3 && a.weapon == 20 { 1024.0 } else { std.f32.min(1600.0,m.damage.to_f32()*6.0) }
+        // Impulse uses the direction to the body, independent of armor,
+        // self-damage discount and distance to the nearest hull surface.
+        if s.game == 3 && a.weapon == 20 && s.people[i].score == m.owner && x*x+y*y < 1.0 {
+            s.people[i].b.vx += b.vx; s.people[i].b.vy += b.vy
+        }
+        let lift = if s.game == 0 { z+24.0 } else { z }
+        let push = force*strength/std.f32.max(std.f32.sqrt(x*x+y*y+lift*lift),1.0)
+        s.people[i].b.vx += x*push; s.people[i].b.vy += y*push; s.people[i].b.vz += lift*push
+        if s.people[i].b.vz > 0.0 { s.people[i].b.ground = false }
+        if s.game == 3 && s.people[i].p.role != 7 && (a.weapon == 13 || a.weapon == 22) {
+            s.people[i].burn = s.now+512; s.people[i].burner = m.owner
+        }
+        if i == direct { continue }
+        let scale: f32 = if s.people[i].score == m.owner { 0.5 } else { 1.0 }
+        let splash = (m.damage.to_f32()*strength*scale).to_u16()
+        if s.game >= 2 { s.apply_damage(i,m.owner,splash,a.weapon,false) } else { s.damage(i,m.owner,splash) }
+    }
+}
+
+priv fn Sim.detonate(s: Sim, m: Missile) -> bool {
+    for f in s.people {
+        if f.score != m.owner || f.p.health == 0 { continue }
+        return (f.cmd.buttons | f.pressed)&128 != 0 && (s.game == 3 || f.p.weapon == m.shot.weapon)
+    }
+    true
+}
+
+fn Sim.fly(mut s: Sim) {
+    let kept: u64 = 0
+    for j in 0..s.missiles.len() {
+        let m = s.missiles[j]
+        if s.now < m.launch { s.missiles[kept] = m; kept += 1; continue }
+        if s.game == 0 { if s.q3_fly(mut m) { s.missiles[kept] = m; kept += 1 }; continue }
+        if s.game == 3 && (s.tfc_device(mut m) || s.field_tick(m)) {
+            if s.now < m.expires { s.missiles[kept] = m; kept += 1 }
+            continue
+        }
+        let w = m.shot.weapon
+        let remote = (s.game == 3 && w == 8) || (s.game == 2 && w == 19)
+        let mine = s.game == 2 && w == 18
+        let g = gun(s.game,w)
+        if m.canister != 0 { s.cs_vent(m) }
+        // A smoke grenade waits for the floor before it opens.
+        if s.game == 1 && w == 28 && m.canister == 0 && s.now >= m.expires && !m.floor { m.expires = s.now+1 }
+        if s.game == 2 && (w == 21 || w == 22) {
+            if s.now >= m.expires { continue }
+            // The same steps as in et_support, a half at a time.
+            let a = m.shot
+            let f = s.terrain.ray(a.x,a.y,a.z,a.vx/128.0,a.vy/128.0,(a.vz-3.125)/128.0)
+            if f < 1.0 { m.shot.vx = 0.0; m.shot.vy = 0.0 }
+            else { m.shot.x += a.vx/128.0; m.shot.y += a.vy/128.0; m.shot.z += (a.vz-3.125)/128.0 }
+            m.shot.vz -= 6.25
+            s.missiles[kept] = m; kept += 1
+            continue
+        }
+        if s.game == 2 && w >= 17 && w <= 19 {
+            let gone = s.et_device(mut m)
+            if gone == 2 { s.missiles[kept] = m; kept += 1 }
+            if gone != 0 { continue }
+        }
+        if remote && s.detonate(m) { s.blast(m,s.people.len()); continue }
+        if s.game == 2 && (w == wire.ET_BOMB || w == wire.ET_SHELL || w == wire.ET_PLANE) {
+            if s.now < m.expires { s.missiles[kept] = m; kept += 1 } else if w != wire.ET_PLANE { s.blast(m,s.people.len()) }
+            continue
+        }
+        if (remote || mine || m.resting) && m.shot.vx == 0.0 && m.shot.vy == 0.0 && m.shot.vz == 0.0 {
+            if s.now >= m.expires { s.blast(m,s.people.len()) }
+            else { s.missiles[kept] = m; kept += 1 }
+            continue
+        }
+        // Integrate at midpoint velocity, then restore instantaneous impact
+        // velocity before bouncing. Timed throws fuse even on player contact.
+        let timed = s.game == 1 || (s.game == 2 && (w == 9 || w == 28 || w == 17 || w == 23 || w == 24)) || (s.game == 3 && w >= 19)
+        m.shot.vz -= g.gravity/256.0
+        if s.game == 2 && w == 8 && s.et_aloft(mut m) { if s.now < m.expires { s.missiles[kept] = m; kept += 1 }; continue }
+        let (frac,hit) = if mine || remote {
+            let a = m.shot
+            (s.terrain.flight(a.x,a.y,a.z,a.vx/128.0,a.vy/128.0,a.vz/128.0),s.people.len())
+        } else {
+            let a = m.shot
+            s.trace_people(a,m.owner,1.0/128.0,0,s.terrain.flight(a.x,a.y,a.z,a.vx/128.0,a.vy/128.0,a.vz/128.0))
+        }
+        if s.game == 3 && !timed && !remote && !s.sentries.is_empty() && s.tfc_intercept(m,frac) { continue }
+        // Leave the blast on the airborne side of the contact plane.
+        let dt = if frac < 1.0 { std.f32.max(frac-0.015625,0.0)/128.0 } else { 1.0/128.0 }
+        m.shot.x += m.shot.vx*dt; m.shot.y += m.shot.vy*dt; m.shot.z += m.shot.vz*dt
+        m.shot.vz += (0.5-frac)*g.gravity/128.0
+        // The sky of a GoldSrc map lets a missile out, and the original forgets it there.
+        if (s.game == 1 || s.game == 3) && frac == 1.0 && hit == s.people.len() && s.terrain.beyond(m.shot.x,m.shot.y,m.shot.z) { continue }
+        // A rifle grenade is safe for 750 ms, then goes off at the next touch.
+        let impact = s.game == 2 && (w == 8 || (w == 24 && s.now+416 >= m.expires))
+        if timed && hit < s.people.len() && s.now < m.expires {
+            // Reflect about the face of the struck hull, keeping the fuse.
+            let b = s.people[hit].b
+            let dx = std.f32.abs(m.shot.x-b.x)
+            let dy = std.f32.abs(m.shot.y-b.y)
+            if m.shot.z >= hull_top(b,s.game) || m.shot.z <= b.z { m.shot.vz *= -0.5 }
+            else if dx >= dy { m.shot.vx *= -0.5 } else { m.shot.vy *= -0.5 }
+            s.missiles[kept] = m; kept += 1
+        } else if s.now >= m.expires || hit < s.people.len() || (frac < 1.0 && (g.gravity == 0.0 || impact)) {
+            if frac < 1.0 && hit == s.people.len() && !s.terrain.movers.is_empty() {
+                // trace() received one tick of midpoint velocity. Keep the
+                // same segment so a wall cannot break a brush behind it.
+                let ray = s.missiles[j].shot
+                ray.vx /= 128.0; ray.vy /= 128.0; ray.vz = (ray.vz-g.gravity/256.0)/128.0
+                s.strike_brush(ray,frac,m.damage)
+            }
+            s.blast(m,if timed { s.people.len() } else { hit })
+        } else {
+            if frac < 1.0 && s.game == 1 {
+                let start = s.missiles[j].shot
+                start.vz -= g.gravity/256.0
+                let (floor,rest) = s.terrain.cs_bounce(mut m.shot,start,if w == 9 { 1.3 } else { 1.2 },m.floor)
+                m.floor = floor; m.resting = rest
+            } else if frac < 1.0 && s.game == 3 {
+                let start = s.missiles[j].shot
+                start.vz -= g.gravity/256.0
+                s.terrain.tfc_bounce(mut m.shot,start)
+            } else if frac < 1.0 && s.game == 2 {
+                let start = s.missiles[j].shot
+                start.vz -= g.gravity/256.0
+                s.terrain.et_bounce(mut m.shot,start)
+                m.resting = m.shot.vx == 0.0 && m.shot.vy == 0.0 && m.shot.vz == 0.0
+                if m.resting && w == 24 { m.expires = std.num.max(s.now+1,m.expires-416) }
+            } else if frac < 1.0 && (remote || mine) {
+                m.shot.vx = 0.0; m.shot.vy = 0.0; m.shot.vz = 0.0
+            } else if frac < 1.0 {
+                let a = m.shot
+                if s.terrain.flight(a.x,a.y,a.z,0.0,0.0,a.vz/128.0) < 1.0 {
+                    m.shot.vz *= -0.5; m.shot.vx *= 0.75; m.shot.vy *= 0.75
+                } else if s.terrain.flight(a.x,a.y,a.z,a.vx/128.0,0.0,0.0) < 1.0 {
+                    m.shot.vx *= -0.5; m.shot.vy *= 0.75; m.shot.vz *= 0.75
+                } else { m.shot.vy *= -0.5; m.shot.vx *= 0.75; m.shot.vz *= 0.75 }
+            }
+            s.missiles[kept] = m; kept += 1
+        }
+    }
+    s.missiles.truncate(kept)
+    for child in s.pending { s.missiles.push(child) }
+    s.pending.clear()
+}
+
+fn Fighter.trigger(mut f: Fighter, game: u8, now: u64) -> bool {
+    let w = f.requested
+    let buttons = f.cmd.buttons | f.pressed
+    if game == 1 { return f.cs_trigger(now,buttons) }
+    if game == 2 { f.et_quicken(now,buttons) }
+    // PM_BeginWeaponChange: a quarter of a second down, then as long up.
+    if game == 2 && f.et.next != 0 {
+        if now >= f.et.lower {
+            // PM_FinishWeaponChange brings up whatever was chosen last.
+            let last = f.requested
+            if last > 0 && last < 32 && last != 24 && f.et.next != 24 && f.p.owned&(1u64<<last.to_u64()) != 0 { f.et.next = last; f.requested = 0 }
+            f.p.weapon = f.et.next; f.et.next = 0; f.ready = now+32
+        }
+        return false
+    }
+    if f.reloading(game,now,buttons) { return false }
+    if now < f.ready { return false }
+    if game == 2 && f.et_committed() { return f.et_attack(now,buttons,gun(2,f.p.weapon)) }
+    f.requested = 0
+    if w > 0 && w < 32 && w != f.p.weapon {
+        if f.p.owned & (1u64 << w.to_u64()) != 0 {
+            f.charge = 0; f.burst = 0; f.recoil = 0; f.spin = 0
+            if game == 3 { f.tf.previous = f.p.weapon; f.modes = 0 }
+            f.ready = now+32; f.reload = 0; f.et.hot = false
+            if game != 2 { f.p.weapon = w }
+            else if w == 24 || f.p.weapon == 24 {
+                // Screwing the launcher on takes 2350 ms. Off again 1347, unless it is spent.
+                if w == 24 { f.ready = now+301 } else if f.rounds[24] != 0 { f.ready = now+172 } else { f.ready = now }
+                f.p.weapon = w
+            } else { f.et.next = w; f.et.lower = now+32 }
+            return false
+        }
+    }
+    let spec = gun(game,f.p.weapon)
+    let index = f.p.weapon.to_u64()
+    if game == 2 && f.et.reserve[index] == 0 { return f.et_attack(now,buttons,spec) }
+    if spec.clip > 0 && f.rounds[index] < spec.clip && (buttons&256 != 0 || f.rounds[index] == 0 || f.et.refill) {
+        if game == 2 { f.start_reload(2,now); if f.reload == 0 { return f.et_attack(now,buttons,spec) }; return false }
+        if game != 0 && f.burst == 0 { f.start_reload(game,now); return false }
+        if f.rounds[index] == 0 { f.p.weapon = 1; return false }
+    }
+    if game == 2 { return f.et_attack(now,buttons,spec) }
+    f.discharge(game,now,buttons,spec)
+}
+
+fn Sim.fire(mut s: Sim, i: u64) {
+    if s.game == 0 { s.q3_fire(i); return }
+    if s.game == 3 && s.people[i].p.role == 8 && s.people[i].invis > s.now { s.tfc_reveal(i) }
+    if s.game == 3 && s.tfc_fire(i) { return }
+    if s.game == 2 && s.et_mount(i) { return }
+    if s.game == 2 { s.et_undress(i) }
+    if s.game == 2 && (s.et_binoculars(i) || s.et_pliers(i)) { return }
+    if s.game == 3 && s.people[i].p.weapon == 17 && s.people[i].pressed&128 != 0 { s.build_sentry(i); return }
+    let before = s.people[i].p.weapon
+    let fired = s.people[i].trigger(s.game,s.now)
+    if s.game == 3 && (before == 7 || before == 8) { s.people[i].rounds[15-before.to_u64()] = s.people[i].rounds[before.to_u64()] }
+    if !fired { return }
+    if s.game == 3 { s.people[i].tfc_spent_round(before) }
+    if s.game == 2 { s.et_unmask(i,before); s.et_spent(i,before) }
+    let p = s.people[i].p
+    let cmd = s.people[i].cmd
+    // A concussion only swings the view. Shots go where the hand points.
+    let owner = s.people[i].score
+    let b = s.people[i].b
+    if s.game == 2 && b.et_lean != 0.0 {
+        let (dx,dy) = wire.et_offset(cmd.yaw,b.et_lean)
+        b.x += dx; b.y += dy
+    }
+    let spec = firing_gun(s.game,p.weapon,if s.game == 2 { if s.people[i].et.glass { 128 } else { 0 } } else { cmd.buttons | s.people[i].pressed })
+    let damage = spec.damage
+    if s.game == 1 && p.weapon != 1 {
+        spec.reach = match p.weapon { 2 | 6 | 11 | 12 => 4096.0, 8 => 3000.0, 18 => 3048.0, _ => 8192.0 }
+    }
+    if s.game == 3 && p.weapon == 10 { damage = s.people[i].power }
+    // A rocket carries 92 to 112.
+    if s.game == 3 && p.weapon == 6 { damage = 92+((s.now*7919+owner*31)%21).to_u16() }
+    if s.game == 1 && p.weapon == 1 && damage != 65 {
+        // The first slash after a rest is the strong one.
+        if s.now < s.people[i].cs.slash+102 { damage = 15 }
+        s.people[i].cs.slash = s.now
+    }
+    if s.game == 1 && s.people[i].alternate() {
+        if p.weapon == 2 { damage = 30 }
+        if p.weapon == 4 { damage = 33 }
+        if p.weapon == 20 { damage = if s.people[i].cs.follow { 30 } else { 34 } }
+        if p.weapon == 10 && s.people[i].cs.follow { damage = 18 }
+    }
+    if s.people[i].quad > s.now { damage *= 3 }
+    if s.game == 2 && s.et_support(i) { return }
+    if s.game == 2 && p.weapon == 7 { s.et_spout(i); return }
+    if s.game == 1 {
+        cmd.yaw += s.people[i].cs.aim_side
+        cmd.pitch += s.people[i].cs.aim_up
+        if spec.speed > 0.0 {
+            cmd.pitch = cs_throw_pitch(cmd.pitch)
+            spec.speed = std.f32.clamp((90.0+cmd.pitch)*6.0,1.0,750.0)
+        }
+    }
+    let yaw = cmd.yaw.to_f64()*0.017453292519943295
+    let pitch = cmd.pitch.to_f64()*0.017453292519943295
+    let (cy,sy) = (std.f64.cos(yaw).to_f32(),std.f64.sin(yaw).to_f32())
+    let (cp,sp) = (std.f64.cos(pitch).to_f32(),std.f64.sin(pitch).to_f32())
+    let length = if spec.speed == 0.0 { spec.reach } else { spec.speed }
+    defer { if s.game == 2 && i < s.people.len() { s.people[i].et_recoil(s.now) } }
+    for pellet in 0..spec.pellets.to_u64() {
+        let (u,v) = if s.game == 1 {
+            cs_pattern(s.now*65536+owner*256+pellet,s.people[i].cs.spread)
+        } else if s.game == 2 {
+            s.people[i].et_pattern(spec,s.now)
+        } else {
+            let phase = (s.now%1024+owner*32+pellet).to_f64()*2.399963229728653
+            let spread = spec.spread*std.f32.sqrt((pellet+1).to_f32()/spec.pellets.to_f32())
+            (spread*std.f64.cos(phase).to_f32(),spread*std.f64.sin(phase).to_f32())
+        }
+        let shot = wire.GameShot { id: p.id, weapon: p.weapon, x: b.x, y: b.y, z: b.eye(s.game),
+            vx: length*((cp-sp*v)*cy-u*sy), vy: length*((cp-sp*v)*sy+u*cy), vz: length*(sp+cp*v) }
+        if spec.speed > 0.0 {
+            let life: u64 = if spec.gravity > 0.0 { if s.game == 0 { 320 } else { 192 } } else { 1280 }
+            if s.game == 3 && (p.weapon == 7 || p.weapon == 8) { shot.vz += 200.0; life = 320 }
+            if s.game == 2 { life = s.people[i].et_launch(mut shot,life) }
+            if s.game == 3 && p.weapon == 8 { s.tfc_pipe(owner); life = 16384 }
+            if s.game == 1 { shot.vx += b.vx; shot.vy += b.vy; shot.vz += b.vz }
+            s.missiles.push(Missile { shot, owner, expires: s.now+life, damage })
+        } else if s.game == 1 && p.weapon != 1 && p.weapon != 8 && p.weapon != 18 {
+            let modifier = cs_range(p.weapon,s.people[i].alternate(),s.people[i].cs.follow)
+            let view = s.people[i].rewind.at(s.now)
+            for a in s.cs_round(shot,length,owner,damage,modifier) {
+                if s.people[a.person].p.health == 0 { continue }
+                let part = s.cs_part(a.shot,a.person,view,a.frac)
+                s.cs_wound(a.person,owner,(a.damage.to_f32()*cs_group(part)).to_u16(),part,a.shot,p.weapon)
+            }
+        } else {
+            let (frac,hit) = s.trace(shot,owner,1.0)
+            // Hitting anything holds the next swing back a little longer.
+            if s.game == 1 && p.weapon == 1 && frac < 1.0 { s.people[i].ready += if damage == 65 { 13 } else { 6 } }
+            if s.game == 2 && wire.et_magazine(p.weapon) {
+                let face = if hit < s.people.len() || frac >= 1.0 { 0 } else { s.ground.struck(s.terrain,shot,frac) }
+                // A round that crosses water on its way marks the water, not the bed.
+                let splash = if hit < s.people.len() || frac >= 1.0 || face&wire.ET_VOID != 0 { 1.0 } else { s.terrain.et_plunge(shot) }
+                s.people[i].et.impact = if splash < frac { et_impact(shot,splash,false,9) } else { et_impact(shot,frac,hit < s.people.len(),face) }
+                s.people[i].et.impact_until = s.now+8
+            }
+            if !s.sentries.is_empty() && s.hit_sentry(shot,owner,frac,damage) { continue }
+            if hit == s.people.len() && frac < 1.0 { s.strike_brush(shot,frac,damage) }
+            let dealt = damage
+            if hit == s.people.len() { continue }
+            let pose = s.people[hit].pose_at(s.people[i].rewind.at(s.now))
+            let target = pose.b
+            let height = shot.z+frac*shot.vz-target.z
+            let eye = target.eye(s.game)-target.z
+            let head = if s.game == 2 { et_headshot(shot,pose,frac) } else { height > eye-8.0 }
+            let legs = height < eye*0.5
+            if s.game == 3 && p.weapon == 10 {
+                if head { dealt *= 2; s.tfc_say(owner,56,0,0,0) }
+                else if legs { dealt /= 2; s.people[hit].tfc_lame(1.0); s.tfc_say(s.people[hit].score,57,0,0,0); s.tfc_say(owner,58,0,0,0) }
+            }
+            if s.game == 3 && p.weapon == 18 && s.people[hit].p.role != 5 && !s.people[hit].infected {
+                s.people[hit].infected = true; s.people[hit].infector = owner; s.people[hit].fever = s.now+256
+            }
+            if s.game == 2 && p.weapon == 1 {
+                // Weapon_Knife: the same blow from behind drops anyone at full health.
+                let facing = pose.yaw.to_f64()*0.017453292519943295
+                let behind = std.f64.cos(facing-yaw) > 0.6
+                dealt = (if behind && s.people[i].et.skill[ET_COVERT] >= 4 { s.people[hit].p.health } else if behind { 100 } else if p.role == 5 { 20 } else { 10 })+(s.now%5).to_u16()
+            }
+            if s.game == 3 && p.weapon == 15 {
+                let facing = pose.yaw.to_f64()*0.017453292519943295
+                if std.f64.cos(facing-yaw) > 0.0 { dealt = 120 }
+            }
+            if s.game == 1 && p.weapon == 1 && damage == 65 && std.f64.cos(pose.yaw.to_f64()*0.017453292519943295-yaw) > 0.8 { dealt *= 3 }
+            if s.game == 1 {
+                // A knife, or buckshot, which fades in a straight line to
+                // nothing at its full reach and stops in whatever it meets.
+                let part = s.cs_part(shot,hit,s.people[i].rewind.at(s.now),frac)
+                if p.weapon != 1 { dealt = (dealt.to_f32()*std.f32.max(0.0,1.0-frac)).to_u16() }
+                s.cs_wound(hit,owner,(dealt.to_f32()*cs_group(part)).to_u16(),part,shot,p.weapon)
+                continue
+            }
+            if s.game == 2 && wire.et_magazine(p.weapon) { s.et_shove(hit,owner,shot.vx,shot.vy,shot.vz,dealt,false); dealt = s.et_wound(i,hit,dealt,frac*length,head) }
+            if s.game == 3 && p.weapon == 12 && s.people[hit].p.role != 7 { s.people[hit].tfc_ignite(owner,s.now) }
+            if s.game == 3 { s.tfc_push(hit,owner,b.x,b.y,b.z+36.0,dealt) }
+            s.apply_damage(hit,owner,dealt,p.weapon,legs)
+        }
+    }
+}

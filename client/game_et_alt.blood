@@ -1,0 +1,88 @@
+namespace uplink
+
+// CG_AltWeapon_f: the right button is a switch. It raises a scope or plants a
+// heavy weapon, and the next press, or anything else that ends it, undoes that.
+@derive(Copy)
+struct EtAlt { on: bool = false, down: bool = false, weapon: u8 = 0, yaw: f32 = 0.0, pitch: f32 = 0.0
+    // Where the view was, and when, for what turns no faster than it can.
+    was_yaw: f32 = 0.0, was_pitch: f32 = 0.0, then: u64 = 0 }
+
+// PM_UpdateViewAngles: 60 degrees a second for a planted mortar, 300 across
+// for a gun on the map.
+priv fn et_slew(was: f32, to: f32, most: f32) -> f32 {
+    let off = to-was
+    while off > 180.0 { off -= 360.0 }
+    while off < -180.0 { off += 360.0 }
+    if std.f32.abs(off) <= most { to } else { was+std.f32.clamp(off,-most,most) }
+}
+
+priv fn et_switched(w: u8) -> bool { w == 6 || w == 8 || wire.et_zoom(w) > 1.0 }
+
+/// The buttons to send, given whether the right one is down.
+fn EtAlt.press(mut a: EtAlt, p: wire.GamePlayer, buttons: u16, yaw: f32, pitch: f32) -> u16 {
+    let fresh = buttons&128 != 0 && !a.down
+    a.down = buttons&128 != 0
+    let w = p.weapon
+    if w != a.weapon || p.health == 0 || p.flags&2048 != 0 { a.on = false }
+    a.weapon = w
+    if !et_switched(w) { return buttons }
+    let prone = p.armor&1 != 0
+    let fast = p.vx*p.vx+p.vy*p.vy+p.vz*p.vz
+    if fresh && p.flags&2048 == 0 && p.health > 0 {
+        if a.on { a.on = false }
+        else if (w != 6 || prone) && (w != 8 || (!prone && p.flags&1 != 0 && fast < 1.0)) { a.on = true; a.yaw = yaw; a.pitch = pitch }
+    }
+    if a.on && ((w == 6 && !prone) || (wire.et_zoom(w) > 1.0 && (fast > 16129.0 || buttons&256 != 0))) { a.on = false }
+    if a.on { buttons|128 } else { buttons&0xff7f }
+}
+
+/// PM_UpdateViewAngles: how far a planted weapon turns, and a neck on the ground.
+fn EtAlt.reach(mut a: EtAlt, p: wire.GamePlayer, from: f32, tilt: f32, now: u64) -> (f32,f32) {
+    let (yaw,pitch) = (from,tilt)
+    let most = (now-std.num.min(now,a.then)).to_f32()*0.00000006
+    if a.then != 0 && most < 15.0 {
+        if a.on && a.weapon == 8 { yaw = et_slew(a.was_yaw,yaw,most); pitch = et_slew(a.was_pitch,pitch,most) }
+        if p.weapon == wire.ET_MOUNTED && p.health > 0 { yaw = et_slew(a.was_yaw,yaw,most*5.0) }
+    }
+    let (side,up) = a.bounds(p,yaw,pitch)
+    a.was_yaw = side; a.was_pitch = up; a.then = now
+    (side,up)
+}
+
+priv fn EtAlt.bounds(a: EtAlt, p: wire.GamePlayer, yaw: f32, pitch: f32) -> (f32,f32) {
+    let prone = p.armor&1 != 0
+    let (side,up,down): (f32,f32,f32) = if a.on && a.weapon == 8 { (30.0,30.0,20.0) } else if a.on && a.weapon == 6 { (20.0,20.0,20.0) }
+        else if prone { return (yaw,std.f32.clamp(pitch,-40.0,40.0)) } else { return (yaw,pitch) }
+    let off = yaw-a.yaw
+    while off > 180.0 { off -= 360.0 }
+    while off < -180.0 { off += 360.0 }
+    (yaw-off+std.f32.clamp(off,-side,side),std.f32.clamp(pitch,a.pitch-down,a.pitch+up))
+}
+
+test "ET right button is a switch that running, reloading and standing up undo" {
+    let a = EtAlt {}
+    let p = wire.GamePlayer { id: 1, health: 100, weapon: 10, flags: 1 }
+    assert a.press(p,128,0.0,0.0) == 128 && a.press(p,128,0.0,0.0) == 128 && a.press(p,1,0.0,0.0) == 129
+    p.vx = 200.0
+    assert a.press(p,1,0.0,0.0) == 1
+    p.vx = 0.0
+    assert a.press(p,128,0.0,0.0) == 128 && a.press(p,0,0.0,0.0) == 128 && a.press(p,128,0.0,0.0) == 0
+    // An MG42 needs the ground under its owner.
+    p.weapon = 6
+    assert a.press(p,0,0.0,0.0) == 0 && a.press(p,128,0.0,0.0) == 0 && a.press(p,0,0.0,0.0) == 0
+    p.armor = 1
+    assert a.press(p,1152,90.0,5.0) == 1152
+    assert a.reach(p,150.0,-60.0,0) == (110.0,-15.0)
+    p.armor = 0
+    assert a.press(p,0,0.0,0.0) == 0
+    // A mortar's view comes round at 60 degrees a second.
+    p.weapon = 8; p.flags = 1
+    assert a.press(p,0,0.0,0.0) == 0 && a.press(p,128,0.0,0.0) == 128
+    a.then = 0
+    let _ = a.reach(p,0.0,0.0,1000000000)
+    let (side,up) = a.reach(p,20.0,-10.0,1100000000)
+    assert std.f32.abs(side-6.0) < 0.01 && std.f32.abs(up+6.0) < 0.01
+    // Everything else keeps the button as it is.
+    p.weapon = 20
+    assert a.press(p,128,0.0,0.0) == 128 && a.press(p,0,0.0,0.0) == 0
+}

@@ -1,0 +1,59 @@
+namespace uplink
+
+priv fn heard_fx(orders: Vec<audio.Order>, key: str) -> bool {
+    for order in orders { if order is .Play { name } && name == key { return true } }
+    false
+}
+
+test "game sounds detect automatic fire, movement and pickup without replay" {
+    let p = wire.GamePlayer { id: 1, health: 100, weapon: 2, ammo: 8, flags: 5 }
+    let old = wire.GameFrame { tick: 12, players: [p], items: [wire.GameItem { kind: 64, z: 24.0 }] }
+    p.ammo = 7; p.flags = 4; p.vz = 256.0
+    let now = wire.GameFrame { tick: 16, players: [p] }
+    let orders: Vec<audio.Order> = []
+    game_sounds(mut orders,0,1,old,now)
+    assert orders.len() == 3 && heard_fx(orders,"gun0_2") && heard_fx(orders,"fx0_jump") && heard_fx(orders,"fx0_health")
+    game_sounds(mut orders,0,1,now,now)
+    game_sounds(mut orders,0,1,now,old)
+    assert orders.len() == 3
+    p.vz = -256.0; p.flags = 0
+    let fall = wire.GameFrame { tick: 20, players: [p] }
+    p.flags = 1; p.weapon = 3; p.health = 64
+    let land = wire.GameFrame { tick: 24, players: [p] }
+    game_sounds(mut orders,1,1,fall,land)
+    assert orders.len() == 6 && heard_fx(orders,"fx1_hurt") && heard_fx(orders,"fx1_switch") && heard_fx(orders,"fx1_land")
+}
+
+test "game sounds suppress repeated death, respawn and crouching" {
+    let p = wire.GamePlayer { id: 1, health: 100, flags: 1, vx: 320.0 }
+    let a = wire.GameFrame { tick: 12, players: [p] }
+    p.x = 10.0
+    let b = wire.GameFrame { tick: 16, players: [p], shots: [wire.GameShot { id: 1, weapon: wire.ET_STEP }] }
+    let orders: Vec<audio.Order> = []
+    game_sounds(mut orders,2,1,a,b)
+    assert orders.len() == 1 && orders[0] is .PlayAt { name, .. } && name == "et/sound/player/footsteps/stone4"
+    // Crouched, killed and born again without a sound: ET's voices are blank.
+    b.players[0].flags = 3; b.shots.clear()
+    game_sounds(mut orders,2,1,a,b)
+    b.players[0].health = 0
+    game_sounds(mut orders,2,1,a,b)
+    let c = wire.GameFrame { tick: 20, players: [wire.GamePlayer { id: 1 }] }
+    game_sounds(mut orders,2,1,b,c)
+    b.tick = 24; b.players[0].health = 100; b.players[0].weapon = 4
+    game_sounds(mut orders,2,1,c,b)
+    assert orders.len() == 1
+}
+
+test "game sounds track overlapping rockets and ignore sentries" {
+    let p = wire.GamePlayer { id: 1, health: 100 }
+    let s = wire.GameShot { id: 1, weapon: 6, vx: 1024.0 }
+    let a = wire.GameFrame { tick: 4, players: [p], shots: [s,s,wire.GameShot { weapon: 17 }] }
+    s.x = 32.0
+    let b = wire.GameFrame { tick: 8, players: [p], shots: [s,s] }
+    let orders: Vec<audio.Order> = []
+    game_sounds(mut orders,3,1,a,b)
+    assert orders.is_empty()
+    b.shots.truncate(1)
+    game_sounds(mut orders,3,1,a,b)
+    assert orders.len() == 1 && heard_fx(orders,"fx3_boom")
+}

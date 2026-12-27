@@ -1,0 +1,23 @@
+namespace uplink
+
+// A call lasts longer than a snapshot. Play it when it first appears, for
+// everyone in the lobby and at full strength, like any radio.
+fn cs_radio_cues(mut orders: Vec<audio.Order>, old: wire.GameFrame, now: wire.GameFrame) {
+    for a in now.shots {
+        if !wire.cs_radio(a.weapon) || old.shots.view_of().any({ b => b.id == a.id && b.weapon == a.weapon }) { continue }
+        orders.push(.Play { name: "fx1_${wire.cs_radio_clip(a.weapon)}" })
+    }
+}
+
+test "CS radio plays once however many snapshots repeat it" {
+    let p = wire.GamePlayer { id: 1, health: 100, weapon: 3, ammo: 30, flags: 1 }
+    let a = wire.GameFrame { tick: 4, players: [p] }
+    let b = wire.GameFrame { tick: 8, players: [p], shots: [wire.GameShot { id: 2, weapon: 70 }] }
+    let c = wire.GameFrame { tick: 12, players: [p], shots: [wire.GameShot { id: 2, weapon: 70 }] }
+    let orders: Vec<audio.Order> = []
+    cs_radio_cues(mut orders,a,b)
+    cs_radio_cues(mut orders,b,c)
+    cs_radio_cues(mut orders,c,a)
+    assert orders.len() == 1
+    assert orders[0] is .Play { name } && name == "fx1_fireassis"
+}

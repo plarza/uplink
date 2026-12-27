@@ -4,5 +4,5 @@ Package {
     entry: "uplinkd.main"
     deps: [Dep { name: "wire", caps: [.Random] }]
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
-    ffi: Ffi {}
+    ffi: Ffi { symbols: ["socketpair", "close", "send", "recv", "posix_spawn*", "waitpid", "setpriority", "sched_getaffinity", "sched_setaffinity"] }
 }

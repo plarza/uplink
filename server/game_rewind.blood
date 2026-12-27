@@ -1,0 +1,82 @@
+namespace uplinkd
+
+// One life owns one history. Fighter replacement on spawn also clears the
+// shooter's acknowledged view, even if the last input survives the spawn.
+@derive(Copy)
+struct AimPose {
+    tick: u64 = 0
+    b: wire.Body = wire.Body { x: 0.0, y: 0.0, z: 0.0 }
+    yaw: f32 = 0.0, pitch: f32 = 0.0, cs: wire.CsPose = wire.CsPose {}
+}
+
+// The last sixteen ticks whole, and before them half a second of the ticks that
+// were sent out: between two of those everybody saw a straight line.
+priv const REACH: u64 = 64
+
+struct Rewind {
+    poses: [AimPose; 16] = [AimPose {}; 16]
+    sent: [AimPose; 17] = [AimPose {}; 17]
+    newest: u64 = 0
+    view: u64 = 0
+}
+
+// Called only for commands that are run. Resolve the wire clock against
+// the current server epoch before comparing it to the monotonic watermark.
+fn Rewind.observe(mut r: Rewind, now: u64, seen: u32) {
+    r.view = 0
+    if seen == 0 { return }
+    let age = now.to_u32().wrapping_sub(seen).to_u64()
+    if age >= REACH || age > now { return }
+    let tick = now-age
+    if tick < r.newest || r.find(tick).tick == 0 { return }
+    r.newest = tick
+    r.view = tick
+}
+
+// Recheck on every shot, including automatic fire with no new input.
+// Tick N is recorded after combat, so the oldest remains available during N.
+fn Rewind.at(r: Rewind, now: u64) -> u64 {
+    if r.view == 0 || r.view >= now || now-r.view > REACH { return 0 }
+    r.view
+}
+
+fn Rewind.find(r: Rewind, tick: u64) -> AimPose {
+    let near = r.poses[tick%16]
+    if near.tick == tick { return near }
+    let old = r.sent[tick/4%17]
+    if old.tick == tick { return old }
+    // The two that were sent around it.
+    let (a,b) = if old.tick < tick { (old,r.sent[(tick/4+1)%17]) } else { (r.sent[(tick/4+16)%17],old) }
+    if a.tick == 0 || a.tick+4 != b.tick || tick < a.tick || tick > b.tick { return AimPose {} }
+    let f = (tick-a.tick).to_f32()*0.25
+    let pose = if f < 0.5 { a } else { b }
+    pose.tick = tick
+    pose.b.x = a.b.x+(b.b.x-a.b.x)*f; pose.b.y = a.b.y+(b.b.y-a.b.y)*f; pose.b.z = a.b.z+(b.b.z-a.b.z)*f
+    pose
+}
+
+fn Fighter.record_pose(mut f: Fighter, now: u64, sent: bool = false) {
+    if f.p.health == 0 { return }
+    let pose = AimPose { tick: now, b: f.b, yaw: f.cmd.yaw, pitch: f.cmd.pitch, cs: f.cs.pose }
+    f.rewind.poses[now%16] = pose
+    if sent { f.rewind.sent[now/4%17] = pose }
+}
+
+fn Fighter.pose_at(f: Fighter, tick: u64) -> AimPose {
+    if tick != 0 {
+        let pose = f.rewind.find(tick)
+        if pose.tick == tick { return pose }
+    }
+    AimPose { b: f.b, yaw: f.cmd.yaw, pitch: f.cmd.pitch, cs: f.cs.pose }
+}
+
+// Trace owners are stable account score slots, not indices into people.
+// Only instantaneous weapon traces sample history. World geometry, shooter,
+// health, sentries and all projectile simulation remain on the live tick.
+fn Sim.rewind_tick(s: Sim, owner: u64, dt: f32) -> u64 {
+    if dt != 1.0 { return 0 }
+    for f in s.people {
+        if f.score == owner { return f.rewind.at(s.now) }
+    }
+    0
+}

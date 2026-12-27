@@ -1,0 +1,85 @@
+namespace gamerender
+
+// What lights a GoldSrc wall for a moment: explosions, flashlights and the
+// goggles. Each is a place, a reach in units and a colour, and the shader adds
+// it the way the engine adds it to a light map.
+
+/// CL_LinkPlayers puts a light of 80 units where a flashlight's beam lands,
+/// full to 500 units and falling with the square beyond. R_Explosion makes one
+/// yellow frame of 200 and an orange glow of 150 that shrinks by 200 a second.
+fn cs_lights(scene: game_host.Scene, fx: Option<Effects>) -> Vec<[f32;7]> {
+    let out: Vec<[f32;7]> = []
+    let .Some(f) = fx else { return out }
+    let e = scene.eye
+    for a in scene.snapshot.shots {
+        if a.weapon != wire.CS_LAMP || out.len() >= 16 { continue }
+        let from = e
+        if a.id != scene.player.id {
+            let seen = false
+            for p in scene.snapshot.players {
+                if p.id != a.id || p.health == 0 { continue }
+                from = Pose { x: p.x, y: p.y, z: p.z+if p.flags&2 != 0 { 30.0 } else { 53.0 }, yaw: p.yaw, pitch: p.pitch }
+                for q in scene.players { if q.kind == 0 && q.id == p.id { from.x = q.x; from.y = q.y; from.z += q.z-p.z; from.yaw = q.yaw; from.pitch = q.pitch; break } }
+                seen = true
+            }
+            if !seen { continue }
+        }
+        let way = cs_along(from)
+        let reach: f32 = 2000.0
+        if f.history.cs_world is .Some(t) { reach *= t.ray(from.x,from.y,from.z,way.0*2000.0,way.1*2000.0,way.2*2000.0) }
+        for p in scene.snapshot.players {
+            if p.id == a.id || p.health == 0 { continue }
+            reach = std.f32.min(reach,tfc_pierce((p.x-from.x,p.y-from.y,p.z-from.z),way,if p.flags&2 != 0 { 36.0 } else { 72.0 }))
+        }
+        let k = std.f32.min(1.0,500.0/std.f32.max(1.0,reach))
+        out.push([from.x+way.0*reach,from.y+way.1*reach,from.z+way.2*reach,80.0,k*k,k*k,k*k])
+    }
+    let now = std.perf.now_ns()
+    for b in f.history.events {
+        if (b.kind != 13 && b.kind != 14) || now < b.born || out.len() >= 24 { continue }
+        let t = (now-b.born).to_f32()/1000000000.0
+        if t < 0.01 { out.push([b.shot.x,b.shot.y,b.shot.z,200.0,0.98,0.98,0.588]) }
+        if t < 0.75 { out.push([b.shot.x,b.shot.y,b.shot.z,150.0-200.0*t,1.0,0.745,0.157]) }
+    }
+    if scene.cs_goggles { out.push([e.x,e.y,e.z,750.0+(now/16000000*7919%51).to_f32(),0.004,0.078,0.004]) }
+    move out
+}
+
+/// The way a view points.
+fn cs_along(e: Pose) -> (f32,f32,f32) {
+    let (yaw,pitch) = (e.yaw.to_f64()*0.017453292519943295,e.pitch.to_f64()*0.017453292519943295)
+    ((std.f64.cos(yaw)*std.f64.cos(pitch)).to_f32(),(std.f64.sin(yaw)*std.f64.cos(pitch)).to_f32(),std.f64.sin(pitch).to_f32())
+}
+
+/// CBasePlayer::UpdateStatusBar: the name of an enemy in the crosshair, to
+/// 2048 units, or 8192 through a scope. Never through a wall or a cloud, and
+/// not while blind.
+fn cs_aimed(scene: game_host.Scene, fx: Option<Effects>) -> (str,bool) {
+    let e = scene.eye
+    let me = scene.player
+    if me.health == 0 || me.flags&64 != 0 { return ("",false) }
+    let near: f32 = if wire.cs_scope(me.weapon) != 0 && me.flags&4096 != 0 { 8192.0 } else { 2048.0 }
+    let way = cs_along(e)
+    let (name,blue) = ("",false)
+    for p in scene.snapshot.players {
+        if p.id == me.id || p.health == 0 || p.flags&32 != 0 { continue }
+        let d = tfc_pierce((p.x-e.x,p.y-e.y,p.z-e.z),way,if p.flags&2 != 0 { 36.0 } else { 72.0 })
+        if d >= near { continue }
+        near = d; name = tfc_called(scene,p.id); blue = (if p.skin != 0 { p.skin } else { p.role })%2 == 0
+    }
+    if name.is_empty() { return ("",false) }
+    if fx is .Some(f) { if f.history.cs_world is .Some(t) { if t.ray(e.x,e.y,e.z,way.0*near,way.1*near,way.2*near) < 1.0 { return ("",false) } } }
+    ("Enemy: $name",blue)
+}
+
+test "a CS flashlight lands where its owner looks and is nobody else's" {
+    let p = wire.GamePlayer { id: 1, health: 100 }
+    let way = cs_along(Pose { x: 0.0, y: 0.0, z: 0.0, yaw: 90.0, pitch: 0.0 })
+    assert std.f32.abs(way.0) < 0.001 && way.1 > 0.999 && way.2 == 0.0
+    let scene = game_host.Scene { tick: 1, player: p, cmd: wire.GameInput {}, game: 1, dir: "", eye: Pose { x: 0.0, y: 0.0, z: 53.0, yaw: 0.0, pitch: 0.0 }, players: [], weapon: 3,
+        snapshot: wire.GameFrame { players: [p,wire.GamePlayer { id: 2, health: 100, x: 256.0, skin: 2 }] }, q3_names: [(2u16,"Beta",0u32)] }
+    let (name,blue) = cs_aimed(scene,.None)
+    assert name == "Enemy: Beta" && blue
+    scene.snapshot.players[1].flags = 32
+    assert cs_aimed(scene,.None).0 == ""
+}

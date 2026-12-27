@@ -1,0 +1,146 @@
+namespace uplink
+
+@derive(Copy) struct MenuSpace { x: f32, y: f32, sx: f32, sy: f32 }
+
+// Decode to the exact pixel grid. The avatar loader crops to a square.
+fn menu_image(device: mac.Obj, bytes: [u8]) -> Option<mac.Obj> needs { mac.Sys, mac.Kit, photo.Img } {
+    let pool = mac.Sys.pool_push()
+    defer mac.Sys.pool_pop(pool)
+    let .Some(rep) = photo.Img.rep(mac.Kit.c_bitmap(),photo.Img.data(photo.Img.c_data(),bytes,bytes.len())) else { return .None }
+    let .Some(image) = photo.Img.image(rep) else { return .None }
+    let (w,h) = (photo.Img.wide(image).to_u64(),photo.Img.tall(image).to_u64())
+    if w == 0 || h == 0 || w > 16384 || h > 16384 { return .None }
+    let space = mac.Sys.space_named(mac.text("kCGColorSpaceSRGB"))
+    defer mac.Sys.release(space)
+    let .Some(ctx) = mac.Sys.bitmap(.None,mac.size(w),mac.size(h),mac.size(8),mac.size(w*4),.Some(space),1) else { return .None }
+    defer mac.Sys.release(ctx)
+    photo.Img.draw(ctx,mac.Rect { x: 0.0,y: 0.0,w: w.to_f64(),h: h.to_f64() },image)
+    let px = Vec.filled(w*h*4,0u8)
+    let _ = mac.Sys.copy_out(mut px,mac.Sys.pixels(ctx),mac.size(w*h*4))
+    let d = mac.Sys.describe_texture(mac.Sys.c_texture(),70,w,h,false)
+    let .Some(t) = mac.Sys.texture(device,d) else { return .None }
+    mac.Sys.fill(t,mac.Region { x: 0,y: 0,z: 0,w,h,d: 1 },0,px,w*4)
+    .Some(t)
+}
+
+struct MenuFiles {
+    device: Option<mac.Obj> = .None
+    root: str = ""
+    target: Option<mac.Obj> = .None
+    target_w: u64 = 0, target_h: u64 = 0
+    music: str = ""
+    images: Map<str,mac.Obj> = Map.new()
+    data: Map<str,Vec<u8>> = Map.new()
+    text: Map<str,str> = Map.new()
+}
+
+fn load_menu_files(mut a: App, device: mac.Obj, res: str, game: u64) needs { mac.Sys, mac.Kit, photo.Img, std.sys.Fs } {
+    a.menu_files.device = .Some(device)
+    a.menu_files.root = "$res/Games"
+    let root = "$res/Games/menu/$game"
+    let index = std.sys.Fs.read_text("$root/index.txt") catch { _ => return }
+    let tables = image_tables(a.menu_files.root)
+    for line in index.lines() {
+        let name = line.trim()
+        if name.is_empty() || name.starts_with("/") || name.contains("..") { continue }
+        let key = "$game/$name"
+        if a.menu_files.images.contains(key) || a.menu_files.data.contains(key) { continue }
+        let bytes = std.sys.Fs.read("$root/$name") catch { _ => continue }
+        let lower = name.lower()
+        if lower.ends_with(".jpg") || lower.ends_with(".jpeg") || lower.ends_with(".png") {
+            let packed = packed_texture(device,tables,bytes)
+            if packed is .None { packed = menu_image(device,bytes) }
+            if packed is .Some(t) { a.menu_files.images.insert(key,t) }
+        } else {
+            if lower.ends_with(".txt") { a.menu_files.text.insert(key.clone(),std.text.from_utf8_lossy(bytes)) }
+            a.menu_files.data.insert(key,move bytes)
+        }
+    }
+}
+
+fn menu_texture(a: App, game: u64, name: str) -> Option<mac.Obj> { a.menu_files.images.lookup("$game/$name") }
+fn menu_data(a: App, game: u64, name: str) -> Vec<u8> {
+    if a.menu_files.data.get_view("$game/$name") is .Some(v) { return v.to_owned() }
+    []
+}
+fn menu_text(a: App, game: u64, name: str) -> str {
+    if a.menu_files.text.get_view("$game/$name") is .Some(v) { return v.to_owned() }
+    ""
+}
+
+fn menu_space(b: gfx.Box, w: f32, h: f32, fit: bool) -> MenuSpace {
+    let sx = b.w/w
+    let sy = b.h/h
+    if fit { sx = std.f32.min(sx,sy); sy = sx }
+    MenuSpace { x: b.x+(b.w-w*sx)*0.5, y: b.y+(b.h-h*sy)*0.5, sx, sy }
+}
+
+fn MenuSpace.rect(v: MenuSpace, x: f32, y: f32, w: f32, h: f32) -> gfx.Box {
+    gfx.box(v.x+x*v.sx,v.y+y*v.sy,w*v.sx,h*v.sy)
+}
+
+fn MenuSpace.point(v: MenuSpace, x: f32, y: f32) -> (f32,f32) {
+    ((x-v.x)/v.sx,(y-v.y)/v.sy)
+}
+
+struct MenuGlyph {
+    uv: (f32,f32,f32,f32)
+    left: f32 = 0.0, top: f32 = 0.0, w: f32, h: f32, advance: f32
+}
+
+struct MenuFont {
+    sheet: mac.Obj, glyphs: Vec<MenuGlyph>, nearest: bool = true, additive: bool = false
+}
+
+fn MenuFont.width(f: MenuFont, s: str) -> f32 {
+    let x: f32 = 0.0
+    for i in 0..s.len() {
+        let n = s.byte(i).to_u64()
+        if n < f.glyphs.len() { x += f.glyphs[n].advance }
+    }
+    x
+}
+
+fn MenuFont.draw(f: MenuFont, mut c: gfx.Canvas, v: MenuSpace, s: str, x: f32, y: f32, tint: gfx.Ink) -> f32 {
+    let pen = x
+    for i in 0..s.len() {
+        let n = s.byte(i).to_u64()
+        if n >= f.glyphs.len() { continue }
+        let g = f.glyphs[n]
+        c.sprite(v.rect(pen+g.left,y+g.top,g.w,g.h),f.sheet,g.uv,tint,f.nearest,f.additive)
+        pen += g.advance
+    }
+    pen
+}
+
+fn menu_sound(mut a: App, name: str) {
+    a.sounds.push(.Play { name: name.clone() })
+}
+
+// One model on screen. Reuse the color texture until the viewport changes.
+// Multi-model menus can supply independent targets to Canvas.model directly.
+fn menu_model(mut k: kit.Kit, mut a: App, b: gfx.Box, map: u16, role: u64, yaw: f32) needs { mac.Sys } {
+    if !k.c.shows(b) || b.w <= 0.0 || b.h <= 0.0 { return }
+    let .Some(device) = a.menu_files.device else { return }
+    let w = std.f32.round(b.w*k.c.scale).to_u64()
+    let h = std.f32.round(b.h*k.c.scale).to_u64()
+    if w != a.menu_files.target_w || h != a.menu_files.target_h {
+        let .Some(t) = gamerender.preview_target(device,w,h) else { return }
+        if a.menu_files.target is .Some(old) { mac.Sys.release(old) }
+        a.menu_files.target = .Some(t)
+        a.menu_files.target_w = w
+        a.menu_files.target_h = h
+    }
+    if a.menu_files.target is .Some(t) {
+        k.c.model(b,"${a.menu_files.root}/$map",t,role,yaw,(k.now%64000000000).to_f32()*0.000000001)
+        // Keep an animated view off the event loop’s immediate-redraw path.
+        k.wake(k.now+8388608)
+    }
+}
+
+// For non-grid controls. Uniform lists can resolve the whole row range
+// before drawing with menu_hover.
+fn menu_focus(k: kit.Kit, mut c: Conn, r: gfx.Box, i: u64) -> bool {
+    if c.menu_moved && k.over(r) { c.menu_cursor = i }
+    c.menu_cursor == i
+}

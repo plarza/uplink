@@ -1,0 +1,46 @@
+namespace uplink
+
+// Every UTX image under Games shares the probability tables at the front of textures.bin.
+fn image_tables(games: str) -> Option<utx.Tables> needs { std.sys.Fs } {
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str("$games/textures.bin")) catch { _ => return .None }
+    let out = utx.tables(map.view_of())
+    let _ = try std.ReadMap.close(move map)
+    move out
+}
+
+fn image_file(path: str, bank: str) -> Option<utx.Image> needs { mac.Sys, gamerender.Metal } {
+    let .Some(file) = gamerender.Metal.data(gamerender.Metal.data_class(),mac.text(path)) else { return .None }
+    let size = mac.Sys.length(file)
+    if size < 16 { return .None }
+    let bytes = Vec.filled(size,0u8)
+    let _ = mac.Sys.copy_out(mut bytes,gamerender.Metal.bytes(file),mac.size(size))
+    if !utx.tagged(bytes) { return .None }
+    let .Some(data) = gamerender.Metal.mapped(gamerender.Metal.data_class(),mac.text(bank),8,0) else { return .None }
+    let .Some(t) = gamerender.bank_tables(data) else { return .None }
+    utx.decode(t,bytes[4..])
+}
+
+/// PATH.utx, one folder below Games.
+pub fn packed_image(path: str) -> Option<utx.Image> needs { mac.Sys, gamerender.Metal } {
+    let folder = std.path.parent(path) catch { _ => return .None }
+    image_file("$path.utx","$folder/../textures.bin")
+}
+
+/// Menu art keeps its own file name and sits two folders below Games.
+pub fn packed_menu(path: str) -> Option<utx.Image> needs { mac.Sys, gamerender.Metal } {
+    let folder = std.path.parent(path) catch { _ => return .None }
+    image_file(path,"$folder/../../textures.bin")
+}
+
+// A menu picture or portrait straight to a texture, if it is UTX.
+fn packed_texture(device: mac.Obj, tables: Option<utx.Tables>, bytes: [u8]) -> Option<mac.Obj> needs { mac.Sys } {
+    if !utx.tagged(bytes) { return .None }
+    if tables is .Some(t) {
+        let .Some(img) = utx.decode(t,bytes[4..]) else { return .None }
+        let d = mac.Sys.describe_texture(mac.Sys.c_texture(),70,img.w,img.h,false)
+        let .Some(out) = mac.Sys.texture(device,d) else { return .None }
+        mac.Sys.fill(out,mac.Region { x: 0,y: 0,z: 0,w: img.w,h: img.h,d: 1 },0,img.pixels,img.w*4)
+        return .Some(out)
+    }
+    .None
+}

@@ -1,0 +1,89 @@
+namespace uplinkd
+
+// CBasePlayer::SetAnimation and Killed: which way a body goes down, and how it
+// is thrown. The sequence travels in the dead player's ammunition field, so
+// every client shows the same fall.
+priv const SIMPLE: u16 = 0
+priv const CHEST: u16 = 11
+priv const BACKSHOT: u16 = 13
+priv const HEAD: u16 = 14
+priv const GUT: u16 = 15
+priv const LEFT: u16 = 16
+priv const BACKWARD: u16 = 17
+priv const RIGHT: u16 = 18
+priv const FORWARD: u16 = 19
+priv const CROUCHED: u16 = 20
+
+@derive(Copy) enum Throw { None, Forward, Backward, Shot, Level, Grenade }
+
+/// Sequence and throw for a hit group. Part 9 is a grenade.
+fn cs_death(part: u32, heavy: bool, duck: bool, facing: bool, random: u64) -> (u16,Throw) {
+    let k = random%9
+    let (seq,throw): (u16,Throw) = match part {
+        1 => (HEAD,match k+if heavy { 1 } else { 0 } { 1 | 2 => .Backward, 3 | 4 => .Forward, 5 | 6 => .Shot, _ => .None }),
+        2 => (CHEST,.None), 3 => (GUT,.None), 4 => (LEFT,.None),
+        5 => (RIGHT,if random&16 != 0 { .Shot } else { .Level }),
+        6 | 7 => (SIMPLE,.None),
+        _ => match k {
+            0 => (HEAD,.Backward), 1 | 7 => (GUT,.None), 2 => (BACKSHOT,.Shot),
+            4 => (BACKWARD,.Shot), 5 => (FORWARD,.Forward), 6 => (CHEST,.None), 8 => (HEAD,.None),
+            _ => (SIMPLE,.None),
+        },
+    }
+    if duck { return (CROUCHED,.Backward) }
+    if part == 9 { return (if facing { LEFT } else if random&32 != 0 { CROUCHED } else { HEAD },.Grenade) }
+    // death2 has twice the weight of left and right.
+    if seq == SIMPLE { seq = match random/9%4 { 0 => LEFT, 1 => RIGHT, _ => 12 } }
+    (seq,throw)
+}
+
+fn Sim.cs_fall(mut s: Sim, i: u64, owner: u64, harm: u16) {
+    let seed = cs_random(s.now+s.people[i].score*256)
+    let turn = s.people[i].cmd.yaw.to_f64()*0.017453292519943295
+    let (cx,sy) = (std.f64.cos(turn).to_f32(),std.f64.sin(turn).to_f32())
+    let blast = s.people[i].cs.blast
+    let (seq,throw) = cs_death(s.people[i].cs.part,harm > 60,s.people[i].b.duck,cx*blast.vx+sy*blast.vy > 0.0,seed)
+    s.people[i].cs.fall = seq
+    s.people[i].cs.part = 0
+    let near = (seed>>8&255).to_f32()/255.0
+    let rise = (seed>>16&255).to_f32()/255.0
+    let v = s.people[i].b
+    match throw {
+        .Forward => { let k = 100.0+100.0*near; v.vx = cx*k; v.vy = sy*k; v.vz = 50.0+50.0*rise }
+        .Backward => { let k = -100.0-100.0*near; v.vx = cx*k; v.vy = sy*k; v.vz = 50.0+50.0*rise }
+        .Shot | .Level => {
+            for f in s.people {
+                if f.score != owner { continue }
+                let aim = f.cmd.yaw.to_f64()*0.017453292519943295
+                let k = 200.0+100.0*near
+                v.vx = std.f64.cos(aim).to_f32()*k; v.vy = std.f64.sin(aim).to_f32()*k
+                if throw is .Shot { v.vz = 200.0+100.0*rise }
+                break
+            }
+        }
+        .Grenade => {
+            let far = std.f32.max(1.0,std.f32.sqrt(blast.vx*blast.vx+blast.vy*blast.vy+blast.vz*blast.vz))
+            let k = std.f32.max(0.0,500.0-far)/far
+            v.vx = blast.vx*k; v.vy = blast.vy*k; v.vz = std.f32.max(0.0,350.0-far)*1.5
+        }
+        .None => {}
+    }
+    if v.vz > 0.0 { v.ground = false }
+    s.people[i].b = v
+}
+
+/// PlayerDeathThink: nobody rises before the fall has been seen to its end,
+/// and a tenth of a second.
+fn Sim.cs_lies(s: Sim, i: u64) -> u64 {
+    let f = s.people[i]
+    if s.rigs.is_empty() { 128 } else { s.rigs[cs_model(f.p.skin)].lasts(f.cs.fall.to_u64())+13 }
+}
+
+/// A thrown body flies until it lands, and stays where it lands.
+fn Sim.cs_tumble(mut s: Sim, i: u64) {
+    let b = s.people[i].b
+    if b.ground { b.vx = 0.0; b.vy = 0.0 }
+    s.terrain.cs_move(mut b,0.0,0.0,if b.duck { 32 } else { 0 },250.0)
+    if b.ground { b.vx = 0.0; b.vy = 0.0 }
+    s.people[i].b = b
+}

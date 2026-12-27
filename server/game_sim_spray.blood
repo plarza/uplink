@@ -1,0 +1,24 @@
+namespace uplinkd
+
+/// Impulse 201 of both GoldSrc games. A wall within 128 units of the eye takes
+/// the can out. A tenth of a second later it paints where the same view meets
+/// a wall from the can, which hangs 32 above the middle of its owner.
+fn Sim.spray(mut s: Sim, i: u64, choice: u32) {
+    let f = s.people[i]
+    if f.p.health == 0 || s.now < f.painted { return }
+    let look = {
+        let (yaw,pitch) = (f.cmd.yaw*0.01745329252,f.cmd.pitch*0.01745329252)
+        (128.0*std.f32.cos(yaw)*std.f32.cos(pitch),128.0*std.f32.sin(yaw)*std.f32.cos(pitch),128.0*std.f32.sin(pitch))
+    }
+    let ray = wire.GameShot { x: f.b.x, y: f.b.y, z: f.b.eye(s.game), vx: look.0, vy: look.1, vz: look.2 }
+    if s.terrain.cs_surface(ray).is_none() { return }
+    // decalfrequency. A new life may paint at once.
+    s.people[i].painted = s.now+3840
+    ray.z = f.b.z+if f.b.duck { 50.0 } else { 68.0 }
+    let mark = s.terrain.cs_surface(ray) ?? wire.GameShot { x: ray.x, y: ray.y, z: ray.z }
+    mark.id = f.p.id; mark.weapon = wire.GOLD_SPRAY
+    mark.sprayed(wire.spray_known(choice))
+    let now = s.now
+    s.sprays.retain { a => a.0+128 > now && a.1.id != mark.id }
+    s.sprays.push((now,mark))
+}

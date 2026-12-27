@@ -1,0 +1,198 @@
+namespace gamerender
+
+fn cs_fx_texture(device: mac.Obj, dir: str) -> Option<mac.Obj> needs { mac.Sys, Metal } {
+    let .Some(data) = uplink.atlas_bytes("$dir/../hud/cs_fx.rgba",4194304) else { return .None }
+    let desc = mac.Sys.describe_texture(mac.Sys.c_texture(),70,1024,1024,false)
+    let .Some(t) = mac.Sys.texture(device,desc) else { return .None }
+    mac.Sys.fill(t,mac.Region { x: 0,y: 0,z: 0,w: 1024,h: 1024,d: 1 },0,data,4096)
+    .Some(t)
+}
+
+// CGrenade::Explode3 as the engine draws it. The charge lifts itself 45.6
+// units off the floor, then two fireballs, thirty glowing specks and, half a
+// second later, one low column of dark smoke. It and the flashbang both
+// scorch the floor.
+fn History.cs_blast(mut h: History, a: wire.GameShot, now: u64) {
+    if a.weapon != 9 && a.weapon != 27 { return }
+    let ball = a
+    let k = now/1000
+    if h.cs_world is .Some(t) {
+        if t.cs_charge(a,0.0) is .Some(floor) {
+            let burn = floor
+            burn.weapon = (6+k%2).to_u8()
+            h.cs_mark(Burst { shot: burn,kind: 12,color: 0xffffff,size: 48.0,born: now,life: 1 })
+            ball.x = floor.x+floor.vx*45.6; ball.y = floor.y+floor.vy*45.6; ball.z = floor.z+floor.vz*45.6
+        }
+    }
+    if a.weapon != 9 { return }
+    ball.z += 30.0
+    ball.vx = 0.0; ball.vy = 0.0; ball.vz = 8.0
+    h.events.push(Burst { shot: ball,kind: 13,color: 0xffffff,size: 100.0,born: now,life: 1000000000 })
+    let second = ball
+    second.x += (k%129).to_f32()-64.0
+    second.y += (k/129%129).to_f32()-64.0
+    second.z += 10.0+(k/16641%6).to_f32()
+    second.vz = 6.7
+    h.events.push(Burst { shot: second,kind: 14,color: 0xffffff,size: 120.0,born: now,life: 833000000 })
+    let r = k&0x7fffffff
+    for i in 0..30u64 {
+        r = (r*1103515245+12345)&0x7fffffff
+        let speck = if i < 15 { ball } else { second }
+        speck.vx = (r>>4&63).to_f32()-31.5
+        speck.vy = (r>>10&63).to_f32()-31.5
+        speck.vz = 80.0+(r>>16&63).to_f32()
+        h.events.push(Burst { shot: speck,kind: 19,color: 0xffffff,size: 0.75,born: now,life: 2000000000 })
+    }
+    let puff = ball
+    puff.z -= 15.0
+    puff.vz = 96.0
+    let shade = (20+k%16).to_u32()
+    h.events.push(Burst { shot: puff,kind: 17,color: shade*0x010101,size: 56.0+(k%17).to_f32(),born: now+550000000,life: 3200000000 })
+}
+
+// env_rain, which only de_aztec has. Drops fall at 900 units a second within
+// 400 of the eye, wherever the sky is overhead, and splash where they land.
+fn History.cs_rain(mut h: History, eye: Pose, now: u64) {
+    if !h.rain { return }
+    if now-std.num.min(now,h.rained) > 250000000 { h.rained = now }
+    while h.rained < now {
+        h.rained += 7812500
+        let .Some(t) = h.cs_world else { return }
+        let r = (h.rained/7812500*1103515245+12345)&0x7fffffff
+        r = (r*1103515245+12345)&0x7fffffff
+        let x = eye.x+(r>>4&1023).to_f32()*0.78125-400.0
+        let y = eye.y+(r>>14&1023).to_f32()*0.78125-400.0
+        let start = eye.z+64.0+(r>>24&127).to_f32()*2.0
+        // Its sky hangs above 700 and nothing else reaches 512.
+        let top = eye.z+4096.0*t.ray(x,y,eye.z,0.0,0.0,4096.0)
+        if top < 512.0 || start > top { continue }
+        let fall = 2048.0*t.ray(x,y,start,0.0,0.0,-2048.0)
+        if fall < 1.0 || fall >= 2048.0 { continue }
+        let life = (fall/900.0*1000000000.0).to_u64()
+        h.events.push(Burst { shot: wire.GameShot { x,y,z: start,vz: -fall },kind: 20,color: 0xffffff,size: 48.0,born: h.rained,life })
+        h.events.push(Burst { shot: wire.GameShot { x,y,z: start-fall+5.0 },kind: 21,color: 0xffffff,size: 6.0,born: h.rained+life,life: 400000000 })
+    }
+}
+
+// Marks stay until 256 newer ones push them out.
+fn History.cs_mark(mut h: History, mark: Burst) {
+    if h.marks.len() < 256 { h.marks.push(mark) }
+    else { h.marks[h.oldest%256] = mark; h.oldest += 1 }
+}
+
+// Where the server says rounds struck: a hole, and a puff off the wall.
+fn History.cs_holes(mut h: History, frame: wire.GameFrame, now: u64) {
+    for a in frame.shots {
+        if a.weapon != wire.CS_HOLE { continue }
+        let hole = a
+        hole.weapon = a.id.to_u8()
+        h.cs_mark(Burst { shot: hole,kind: 12,color: 0xffffff,size: 8.0,born: now,life: 1 })
+        let puff = a
+        puff.vx *= 25.0; puff.vy *= 25.0; puff.vz *= 25.0
+        // Grey 40 at some half of its strength, added to the wall.
+        let shade = (16+(now/1000+a.id.to_u64()*5)%13).to_u32()
+        h.events.push(Burst { shot: puff,kind: 16,color: shade*0x010101,size: 18.0,born: now,life: 857000000 })
+    }
+}
+
+// The wire carries eight levels of white. The fade is linear, so the time
+// one level took gives the slope through the next, and nothing steps.
+fn History.cs_fade(mut h: History, level: u16, now: u64) {
+    if !h.blinded || level > h.level { h.level = level; h.dropped = now; h.pace = 0.0 }
+    else if level < h.level {
+        let steps = (h.level-level).to_f32()
+        h.pace = steps/std.f32.max(0.0625,(now-h.dropped).to_f32()/1000000000.0)
+        // The first level also held the full strength for an unknown time.
+        if h.level == 7 { h.pace = std.f32.max(h.pace,0.67) }
+        h.level = level; h.dropped = now
+    }
+}
+
+fn History.cs_white(h: History, now: u64) -> f32 {
+    let top = std.f32.min(1.0,(h.level+1).to_f32()/8.0)
+    let part = std.f32.min(1.0,h.pace*(now-std.num.min(now,h.dropped)).to_f32()/1000000000.0)
+    top-part*0.125
+}
+
+@derive(Copy) struct CsCloud { x: f32, y: f32, z: f32, born: u64, vented: u64 = 0 }
+
+fn History.cs_clouds(mut h: History, now: u64) {
+    let shots: Vec<CsCloud> = []
+    for a in h.shots {
+        if a.weapon != 28 || a.id != 0 { continue }
+        let cloud = CsCloud { x: a.x,y: a.y,z: a.z,born: now }
+        for c in h.clouds { if std.f32.abs(c.x-a.x)+std.f32.abs(c.y-a.y) < 1.0 { cloud.born = c.born; cloud.vented = c.vented; break } }
+        // Its canister, wherever that has hopped to, lets out one more puff
+        // a second. The cloud's velocity says how far off it is.
+        let due = (now-std.num.min(now,cloud.born)+900000000)/1000000000
+        if due > cloud.vented && due <= 21 {
+            cloud.vented = due
+            let puff = wire.GameShot { x: a.x+a.vx,y: a.y+a.vy,z: a.z+a.vz }
+            let shade = (155+now/1000%21).to_u32()
+            h.events.push(Burst { shot: puff,kind: 18,color: shade*0x010101,size: 36.0,born: now,life: 1200000000 })
+        }
+        shots.push(cloud)
+    }
+    h.clouds = move shots
+}
+
+// Twenty gas puffs, five times their size, drifting a few units a second.
+// They hold for fifteen seconds and thin out over the next fourteen.
+fn cs_cloud(mut b: std.bytes.Bytes, e: mac.Obj, c: CsCloud, now: u64) needs { mac.Sys } {
+    let seconds = (now-std.num.min(now,c.born)).to_f32()/1000000000.0
+    let k = (c.x.to_i64()*73856093+c.y.to_i64()*19349663).to_u64()&0xffffffff
+    for i in 0..20u64 {
+        k = (k*1103515245+12345)&0x7fffffff
+        let a = wire.GameShot { x: c.x,y: c.y,z: c.z+30.0,weapon: (k>>28&1).to_u8() }
+        if i != 0 { a.x += (k>>4&255).to_f32()*0.784-100.0; a.y += (k>>12&255).to_f32()*0.784-100.0 }
+        a.x += ((k>>20&7).to_f32()-3.5)*1.4*seconds
+        a.y += ((k>>23&7).to_f32()-3.5)*1.4*seconds
+        let shade = (210+(k>>8)%21).to_u32()
+        instance_fx(mut b,e,Burst { shot: a,kind: 15,color: shade*0x010101,size: 160.0,born: 0,life: 1 },seconds/30.0)
+    }
+}
+
+fn cs_fx_world(dir: str) -> Option<wire.Terrain> needs { mac.Sys, Metal } {
+    let data = ahead_take("$dir/collision.bin.lzma") ?? []
+    if data.is_empty() {
+        let .Some(file) = Metal.data(Metal.data_class(),mac.text("$dir/collision.bin.lzma")) else { return .None }
+        data = uplink.decode_asset(file) catch { _ => return .None }
+    }
+    let t = wire.Terrain.new(data) catch { _ => return .None }
+    // Water, for the way people swim. A map without any has an empty file.
+    if Metal.data(Metal.data_class(),mac.text("$dir/cs-zones.bin")) is .Some(zones) {
+        let n = mac.Sys.length(zones)
+        let raw = Vec.filled(n,0u8)
+        if n > 0 { let _ = mac.Sys.copy_out(mut raw,Metal.bytes(zones),mac.size(n)) }
+        t.cs_decode(raw) catch { _ => return .None }
+    }
+    .Some(move t)
+}
+
+fn History.cs_brass(mut h: History,p: wire.GamePlayer,now: u64) needs { Metal } {
+    let w = p.weapon
+    if w <= 1 || w > 26 || w == 9 { return }
+    let body = wire.Body { x: p.x,y: p.y,z: p.z,duck: p.flags&2 != 0 }
+    let (cx,sy) = (Metal.cos(p.yaw*DEG),Metal.sin(p.yaw*DEG))
+    let (cp,sp) = (Metal.cos(p.pitch*DEG),Metal.sin(p.pitch*DEG))
+    let z = body.eye(1)
+    let side = if w == 13 && p.ammo%2 == 0 { -1.0f32 } else { 1.0f32 }
+    let shell = wire.GameShot { x: p.x+cx*cp*16.0+sy*5.0*side,y: p.y+sy*cp*16.0-cx*5.0*side,
+        z: z+sp*16.0-6.0,vx: p.vx+sy*64.0*side+cx*24.0,vy: p.vy-cx*64.0*side+sy*24.0,
+        vz: p.vz+96.0,weapon: w }
+    h.events.push(Burst { shot: shell,kind: 11,color: 0xffffff,size: 1.0,born: now,life: 512000000 })
+}
+
+// Attachment 0 of the first shooting frame in each retail v_*.mdl,
+// projected into the same 4:3 view space as the Studio shader.
+fn cs_muzzle(w: u8, left: bool) -> (f32,f32) {
+    let positions: [(f32,f32);27] = [(0.0,0.0),(0.0,0.0),(0.295,-0.170),(0.336,-0.197),
+        (0.283,-0.170),(0.287,-0.122),(0.422,-0.195),(0.363,-0.234),(0.326,-0.180),(0.0,0.0),
+        (0.351,-0.218),(0.450,-0.220),(0.421,-0.255),(0.351,-0.155),(0.400,-0.245),
+        (0.355,-0.212),(0.390,-0.302),(0.405,-0.217),(0.320,-0.141),(0.227,-0.143),
+        (0.294,-0.193),(0.256,-0.140),(0.321,-0.195),(0.347,-0.158),(0.288,-0.153),
+        (0.255,-0.159),(0.355,-0.157)]
+    if w > 26 { return (0.0,0.0) }
+    let xy = positions[w.to_u64()]
+    (if left { -xy.0 } else { xy.0 },xy.1)
+}

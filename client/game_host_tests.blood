@@ -1,0 +1,26 @@
+namespace game_host
+
+test "game host preserves sub-frame taps and consumes deltas exactly once" {
+    let c = Controls { held: Input { captured: true, dx: 2.0, dy: -4.0, wheel: 1.0 }, pressed: Input { buttons: 1 } }
+    c.held.key(13, true)
+    c.pressed.key(126, true)
+    let a = c.sample()
+    assert a.down(13) && a.down(126) && a.buttons == 1
+    assert a.dx == 2.0 && a.dy == -4.0 && a.wheel == 1.0
+    let b = c.sample()
+    assert b.down(13) && !b.down(126) && b.buttons == 0
+    assert b.dx == 0.0 && b.dy == 0.0 && b.wheel == 0.0 && b.captured
+    c.held.key(13, false)
+    assert !c.sample().down(13)
+}
+
+test "game host virtual keys never alias across bitsets" {
+    let i = Input {}
+    for code in 0..128u16 {
+        i.key(code, true)
+        for other in 0..128u16 { assert i.down(other) == (other == code) }
+        i.key(code, false)
+    }
+    i.key(128, true)
+    assert !i.down(128) && !i.down(0)
+}

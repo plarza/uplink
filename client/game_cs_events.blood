@@ -1,0 +1,425 @@
+namespace uplink
+
+// Every call below is one play call of the retail client or server library:
+// the same file, channel, volume, attenuation and pitch, read out of
+// client.so and cs.so. A player holds a channel, so a gun's next shot cuts its
+// last. Handling a gun is heard by its owner alone, for it comes from the
+// model in hand.
+@derive(Copy) struct CsDue { tick: u32, w: u8, name: u64 }
+@derive(Copy) struct CsWalk { id: u16, wait: i32 = 400, left: bool = false, wade: u8 = 0, under: u32 = 0, fall: f32 = 0.0, wet: u8 = 0 }
+struct CsEars {
+    map: u16 = wire.NO_MAP, asked: bool = false, seed: u32 = 0x1f123bb5
+    world: Option<wire.Terrain> = .None, ground: Vec<u8> = []
+    people: Vec<CsWalk> = [], due: Vec<CsDue> = [], knocks: Vec<CsKnock> = []
+}
+/// A door or a thing that breaks: "-" where it has nothing to say.
+struct CsKnock { id: u16, start: str, stop: str, bust: str, at: (f32,f32,f32) }
+
+fn cs_knocks(text: str) -> Vec<CsKnock> {
+    let list: Vec<CsKnock> = []
+    for line in text.lines() {
+        let w: Vec<str> = line.split(" ")
+        if w.len() != 7 { continue }
+        let n = [0.0f32,0.0f32,0.0f32]
+        for i in 0..3u64 { n[i] = (std.num.parse_f64(w[4+i]) ?? 0.0).to_f32() }
+        list.push(CsKnock { id: (std.num.parse_u64(w[0]) ?? 65535).to_u16(), start: w[1].clone(), stop: w[2].clone(), bust: w[3].clone(), at: (n[0],n[1],n[2]) })
+    }
+    move list
+}
+
+/// CBaseDoor and CBreakable::Die.
+priv fn CsEars.knock(mut r: CsEars, mut orders: Vec<audio.Order>, e: TfcEar, old: wire.GameFrame, now: wire.GameFrame) {
+    for i in 0..r.knocks.len() {
+        let id = r.knocks[i].id
+        let .Some(a) = old.movers.find_index({ m => m.id == id }) else { continue }
+        let .Some(b) = now.movers.find_index({ m => m.id == id }) else { continue }
+        let (q,p) = (old.movers[a],now.movers[b])
+        let at = r.knocks[i].at
+        let key = 1048576+id.to_u32()*8
+        if p.broken && !q.broken && r.knocks[i].bust != "-" {
+            let (loud,high) = ((85+r.roll(16)).to_f32()/100.0,95+r.roll(30))
+            let kind = r.knocks[i].bust.clone()
+            let name = if kind == "ceiling" { "debris/bust$kind" } else { "debris/bust$kind${1+r.roll(2)}" }
+            cs_at(mut orders,e,name,key,at,loud,0.8,if high > 97 && high < 103 { 1.0 } else { high.to_f32()/100.0 })
+        }
+        if (p.rate != 0.0) == (q.rate != 0.0) { continue }
+        let name = if p.rate != 0.0 { r.knocks[i].start.clone() } else { r.knocks[i].stop.clone() }
+        if name != "-" { cs_at(mut orders,e,name,key+6,at,1.0,0.8,1.0) }
+        else if p.rate == 0.0 { orders.push(.Tone { name: "", key: key+6, left: 0.0, right: 0.0, pitch: 1.0 }) }
+    }
+}
+
+fn cs_ear(p: wire.GamePlayer) -> TfcEar {
+    let e = tfc_ear(p)
+    e.z = wire.Body { x: p.x, y: p.y, z: p.z, duck: p.flags&2 != 0 }.eye(1)
+    e
+}
+
+fn CsEars.roll(mut r: CsEars, n: u32) -> u32 {
+    r.seed ^= r.seed<<13; r.seed ^= r.seed>>17; r.seed ^= r.seed<<5
+    (r.seed>>8)%n
+}
+
+/// A sound somewhere in the world. Key 0 cuts nothing off.
+fn cs_at(mut orders: Vec<audio.Order>, e: TfcEar, name: str, key: u32, a: (f32,f32,f32), volume: f32, fade: f32, pitch: f32) {
+    let (left,right) = e.gains(a.0,a.1,a.2,volume,fade)
+    if left+right > 0.004 { orders.push(.Tone { name: "cs/$name", key, left, right, pitch }) }
+    else if key != 0 { orders.push(.Tone { name: "", key, left: 0.0, right: 0.0, pitch: 1.0 }) }
+}
+/// A sound a player makes. Your own is never dimmed.
+fn cs_by(mut orders: Vec<audio.Order>, e: TfcEar, p: wire.GamePlayer, name: str, channel: u32, volume: f32, fade: f32, pitch: f32) {
+    let key = p.id.to_u32()*8+channel
+    if p.id == e.id { orders.push(.Tone { name: "cs/$name", key, left: volume, right: volume, pitch }) }
+    else { cs_at(mut orders,e,name,key,(p.x,p.y,p.z+if p.flags&2 != 0 { 18.0 } else { 36.0 }),volume,fade,pitch) }
+}
+
+/// Name, attenuation and lowest pitch of a gun's shot.
+priv fn CsEars.shot(mut r: CsEars, w: u8, quiet: bool) -> (str,f32,u32) {
+    match w {
+        2 => if quiet { ("weapons/usp1",2.0,94) } else { ("weapons/usp_unsil-1",0.8,87) },
+        3 => ("weapons/ak47-1",0.4,94),
+        4 => if quiet { ("weapons/m4a1-1",1.4,94) } else { ("weapons/m4a1_unsil-${1+r.roll(2)}",0.52,94) },
+        5 => ("weapons/awp1",0.28,94), 6 => ("weapons/deagle-1",0.6,94), 7 => ("weapons/mp5-1",0.64,94),
+        8 => ("weapons/m3-1",0.48,94), 10 => ("weapons/glock18-2",0.8,94), 11 => ("weapons/p228-1",0.8,94),
+        12 => ("weapons/fiveseven-1",0.8,94), 13 => ("weapons/elite_fire",0.8,94), 14 => ("weapons/mac10-1",0.72,94),
+        15 => ("weapons/tmp-1",1.6,94), 16 => ("weapons/p90-1",0.64,94), 17 => ("weapons/ump45-1",0.64,94),
+        18 => ("weapons/xm1014-1",0.52,94), 19 => ("weapons/galil-${1+r.roll(2)}",0.4,94), 20 => ("weapons/famas-${1+r.roll(2)}",0.48,94),
+        21 => ("weapons/scout_fire-1",1.6,94), 22 => ("weapons/sg552-1",0.4,94), 23 => ("weapons/aug-1",0.48,94),
+        24 => ("weapons/g3sg1-1",0.4,94), 25 => ("weapons/sg550-1",0.4,94), 26 => ("weapons/m249-1",0.52,94),
+        _ => ("",0.8,100),
+    }
+}
+
+/// What a foot or a round lands on, by the letters of materials.txt.
+fn cs_ground(faces: [u8], x: f32, y: f32, z: f32, floor: bool) -> u8 {
+    for i in 0..faces.len()/44 {
+        let at = 44*i
+        let v: [f32; 10] = [0.0; 10]
+        for j in 0..10u64 { v[j] = std.f32.from_bits(std.bytes.load_u32_le(faces,at+4+4*j)) }
+        if floor && v[8] < 0.7 { continue }
+        if x < v[0]-0.5 || x > v[3]+0.5 || y < v[1]-0.5 || y > v[4]+0.5 || z < v[2]-0.5 || z > v[5]+0.5 { continue }
+        if std.f32.abs(x*v[6]+y*v[7]+z*v[8]-v[9]) <= 0.5 { return std.bytes.load_u32_le(faces,at).to_u8() }
+    }
+    67
+}
+
+/// PM_PlayStepSound: four recordings of each ground, two for each foot.
+fn CsEars.step(mut r: CsEars, mut orders: Vec<audio.Order>, e: TfcEar, p: wire.GamePlayer, kind: str, volume: f32) {
+    let k = r.walk(p.id)
+    r.people[k].left = !r.people[k].left
+    if kind == "wade" {
+        // Three wading steps are heard for every one that is not.
+        let n = r.people[k].wade
+        r.people[k].wade = if n == 3 { 0 } else { n+1 }
+        if n == 0 { return }
+    }
+    let foot: u32 = if r.people[k].left { 2 } else { 0 }
+    let pick = foot+r.roll(2)
+    let n: u32 = if kind == "tile" && r.roll(5) == 0 { 5 } else { match pick { 0 => 1, 1 => if kind == "wade" { 2 } else { 3 }, 2 => if kind == "wade" { 3 } else { 2 }, _ => 4 } }
+    cs_by(mut orders,e,p,"player/pl_$kind$n",4,volume,0.8,1.0)
+}
+
+fn CsEars.walk(mut r: CsEars, id: u16) -> u64 {
+    for i in 0..r.people.len() { if r.people[i].id == id { return i } }
+    r.people.push(CsWalk { id })
+    r.people.len()-1
+}
+
+fn cs_step_kind(ground: u8) -> str {
+    match ground { 77 => "metal", 68 => "dirt", 86 => "duct", 71 => "grate", 84 => "tile", 83 => "slosh", 78 => "snow", _ => "step" }
+}
+
+/// Where the water stands on this body: 0 dry, 1 feet, 2 middle, 3 over the eyes.
+priv fn CsEars.depth(r: CsEars, p: wire.GamePlayer) -> u8 {
+    let .Some(t) = r.world else { return 0 }
+    let b = wire.Body { x: p.x, y: p.y, z: p.z, duck: p.flags&2 != 0 }
+    let tall: f32 = if b.duck { 36.0 } else { 72.0 }
+    if !t.cs_wet(b,1.0) { 0 } else if !t.cs_wet(b,tall*0.5) { 1 } else if !t.cs_wet(b,b.eye(1)-b.z) { 2 } else { 3 }
+}
+
+/// PM_UpdateStepSound, PM_Jump, PM_CheckFalling and the server's WaterMove.
+priv fn CsEars.legs(mut r: CsEars, mut orders: Vec<audio.Order>, e: TfcEar, q: wire.GamePlayer, p: wire.GamePlayer, ticks: u32) {
+    let k = r.walk(p.id)
+    let depth = r.depth(p)
+    let ground = cs_step_kind(cs_ground(r.ground,p.x,p.y,p.z,true))
+    let (stood,stands) = (q.flags&1 != 0,p.flags&1 != 0)
+    let climbs = !stands && depth < 2 && r.world.is_some() && r.on_ladder(p)
+    if stood && !stands && p.vz > 100.0 && !climbs { r.step(mut orders,e,p,ground,1.0) }
+    if !stands { r.people[k].fall = -p.vz }
+    if !stood && stands {
+        let fall = std.f32.max(r.people[k].fall,-q.vz)
+        if fall > 290.0 || (depth > 0 && fall >= 250.0) {
+            r.step(mut orders,e,p,ground,if depth > 0 { 0.5 } else if fall > 580.0 { 1.0 } else { 0.85 })
+            r.people[k].wait = 300
+        }
+        r.people[k].fall = 0.0
+    }
+    let wait = r.people[k].wait-(ticks*1000/128).to_i32()
+    if wait <= 0 {
+        let duck = p.flags&2 != 0
+        if p.vx*p.vx+p.vy*p.vy+p.vz*p.vz <= 22500.0 { wait = 400 }
+        else if climbs {
+            r.step(mut orders,e,p,"ladder",if duck { 0.1225 } else { 0.35 }); wait = if duck { 450 } else { 350 }
+        } else if stands {
+            let (kind,volume,time): (str,f32,i32) = if depth >= 2 { ("wade",0.65,600) } else if depth == 1 { ("slosh",0.5,300) }
+                else { (ground.clone(),if ground == "dirt" { 0.55 } else if ground == "duct" { 0.7 } else { 0.5 },300) }
+            r.step(mut orders,e,p,kind,if duck { volume*0.35 } else { volume })
+            wait = if duck { time+100 } else { time }
+        } else { wait = 0 }
+    }
+    r.people[k].wait = wait
+    // Twelve seconds of air: gasping at the end of it, bubbles on the way.
+    if depth == 3 { r.people[k].under += ticks }
+    else {
+        if r.people[k].under > 1536 { cs_by(mut orders,e,p,"player/pl_wade1",2,1.0,0.8,1.0) }
+        else if r.people[k].under > 384 { cs_by(mut orders,e,p,"player/pl_wade2",2,1.0,0.8,1.0) }
+        r.people[k].under = 0
+    }
+    if depth > 0 {
+        for _ in 0..ticks {
+            if r.roll(32) != 0 || 12-std.num.min(12,r.people[k].under/128) > r.roll(12) { continue }
+            cs_by(mut orders,e,p,"player/pl_swim${1+r.roll(4)}",4,0.8,0.8,1.0)
+        }
+    }
+}
+
+priv fn CsEars.on_ladder(r: CsEars, p: wire.GamePlayer) -> bool {
+    let .Some(t) = r.world else { return false }
+    t.cs_climb(wire.Body { x: p.x, y: p.y, z: p.z, duck: p.flags&2 != 0 })
+}
+
+/// What a knife meets: 0 air, 1 a wall, 2 somebody.
+priv fn CsEars.knife(r: CsEars, p: wire.GamePlayer, reach: f32, old: wire.GameFrame, now: wire.GameFrame) -> u8 {
+    let (yaw,pitch) = (p.yaw.to_f64()*0.017453292519943295,p.pitch.to_f64()*0.017453292519943295)
+    let c = std.f64.cos(pitch)
+    let (dx,dy,dz) = ((c*std.f64.cos(yaw)).to_f32(),(c*std.f64.sin(yaw)).to_f32(),std.f64.sin(pitch).to_f32())
+    for v in now.players {
+        if v.id == p.id { continue }
+        let (x,y) = (v.x-p.x,v.y-p.y)
+        if x*x+y*y > (reach+40.0)*(reach+40.0) || x*dx+y*dy < 0.0 || std.f32.abs(v.z-p.z) > 80.0 { continue }
+        for u in old.players { if u.id == v.id && (u.health > v.health || u.armor > v.armor) { return 2 } }
+    }
+    let .Some(t) = r.world else { return 0 }
+    let z = wire.Body { x: p.x, y: p.y, z: p.z, duck: p.flags&2 != 0 }.eye(1)
+    if t.ray(p.x,p.y,z,dx*reach,dy*reach,dz*reach) < 1.0 { 1 } else { 0 }
+}
+
+/// EV_HLDM_PlayTextureSound and a ricochet half of the time.
+priv fn CsEars.chip(mut r: CsEars, mut orders: Vec<audio.Order>, e: TfcEar, a: (f32,f32,f32)) {
+    let ground = cs_ground(r.ground,a.0,a.1,a.2,false)
+    let (name,volume): (str,f32) = match ground {
+        68 => ("player/pl_dirt${1+r.roll(3)}",0.9), 71 => (if r.roll(2) == 0 { "player/pl_grate1" } else { "player/pl_grate4" },0.9),
+        77 => ("player/pl_metal${1+r.roll(2)}",0.9), 78 => ("player/pl_snow${1+r.roll(4)}",0.7),
+        80 | 89 => ("debris/glass${1+r.roll(3)}",0.8), 83 => ("player/pl_slosh${1+r.roll(4)}",0.9),
+        84 => ("player/pl_tile${1+r.roll(4)}",0.8), 86 => ("player/pl_duct1",0.5), 87 => ("debris/wood${1+r.roll(3)}",0.9),
+        _ => ("player/pl_step${1+r.roll(2)}",0.9),
+    }
+    let pitch = (96+r.roll(16)).to_f32()/100.0
+    cs_at(mut orders,e,name,0,a,volume,0.8,pitch)
+    if r.roll(2) != 0 { return }
+    let ric = if ground == 77 || ground == 86 { "weapons/ric_metal-${1+r.roll(2)}" } else { match r.roll(6) { 5 => "weapons/ric_conc-1", n => "weapons/ric${n+1}" } }
+    cs_at(mut orders,e,ric,0,a,1.0,0.8,1.0)
+}
+
+priv fn CsEars.person(mut r: CsEars, mut orders: Vec<audio.Order>, e: TfcEar, q: wire.GamePlayer, p: wire.GamePlayer, old: wire.GameFrame, now: wire.GameFrame) {
+    let w = p.weapon
+    let you = p.id == e.id
+    if q.health != 0 && (p.health < q.health || p.armor < q.armor) {
+        if r.shot_at(q,p,old,now) { cs_at(mut orders,e,"weapons/bullet_hit${1+r.roll(2)}",0,(p.x,p.y,p.z+36.0),1.0,1.0,(96+r.roll(16)).to_f32()/100.0) }
+        let head = p.owned&wire.CS_HEAD != 0
+        let name = if head { if q.armor != 0 { "player/bhit_helmet-1" } else { "player/headshot${1+r.roll(3)}" } }
+            else if q.armor > p.armor { "player/bhit_kevlar-1" } else { "player/bhit_flesh-${1+r.roll(3)}" }
+        cs_by(mut orders,e,p,name,2,1.0,0.8,1.0)
+    }
+    if p.health == 0 {
+        if q.health != 0 { cs_by(mut orders,e,p,match r.roll(4) { 0 => "player/die1", 1 => "player/die2", 2 => "player/die3", _ => "player/death6" },2,1.0,0.8,1.0) }
+        if q.health != 0 && r.fell(q,p) { cs_by(mut orders,e,p,"common/bodysplat",3,1.0,0.8,1.0) }
+        return
+    }
+    if q.health == 0 { let k = r.walk(p.id); r.people[k] = CsWalk { id: p.id }; return }
+    r.legs(mut orders,e,q,p,now.tick.wrapping_sub(old.tick))
+    if q.weapon != w {
+        if w == 1 { cs_by(mut orders,e,p,"weapons/knife_deploy1",3,0.3,2.4,1.0) }
+        if you { r.handle(w,if p.flags&4096 != 0 || (w != 2 && w != 4) { 0 } else { 1 },now.tick) }
+        return
+    }
+    if (w == 5 || w == 21 || w == 24 || w == 25) && (p.flags^q.flags)&4096 != 0 { cs_by(mut orders,e,p,"weapons/zoom",3,0.2,2.4,1.0) }
+    if (w == 2 || w == 4) && you && (p.flags^q.flags)&4096 != 0 { r.handle(w,if p.flags&4096 != 0 { 3 } else { 4 },now.tick) }
+    if w == 18 && p.flags&2048 != 0 && p.ammo > q.ammo {
+        cs_by(mut orders,e,p,if r.roll(2) == 0 { "weapons/reload1" } else { "weapons/reload3" },3,1.0,0.8,(85+r.roll(32)).to_f32()/100.0)
+    } else if you && w != 18 && p.flags&2048 != 0 {
+        let event = (p.flags>>7)&7
+        if event != 0 && ((q.flags>>7)&7 != event || p.ammo > q.ammo || q.flags&2048 == 0) {
+            let name = cs_reload_clip(w,event)
+            if !name.is_empty() { orders.push(.Tone { name: "cs/$name", key: 0, left: 1.0, right: 1.0, pitch: 1.0 }) }
+        }
+    }
+    if !((p.flags&4 != 0 && q.flags&4 == 0) || p.ammo < q.ammo) { return }
+    if w == 1 {
+        let stab = p.owned&wire.CS_STAB != 0
+        let met = r.knife(p,if stab { 32.0 } else { 48.0 },old,now)
+        cs_by(mut orders,e,p,if met == 2 { if stab { "weapons/knife_stab" } else { "weapons/knife_hit${1+r.roll(4)}" } } else { "weapons/knife_slash${1+r.roll(2)}" },1,1.0,0.8,if met == 2 { 1.0 } else { 0.94 })
+        if met == 1 { cs_by(mut orders,e,p,"weapons/knife_hitwall1",3,1.0,0.8,(98+r.roll(4)).to_f32()/100.0) }
+        return
+    }
+    let (name,fade,low) = r.shot(w,p.flags&4096 != 0)
+    if name.is_empty() { return }
+    cs_by(mut orders,e,p,name,1,1.0,fade,(low+r.roll(16)).to_f32()/100.0)
+    if you { r.handle(w,2,now.tick) }
+}
+
+/// Came down hard enough to be hurt by it. A snapshot is up to 25 behind.
+priv fn CsEars.fell(r: CsEars, q: wire.GamePlayer, p: wire.GamePlayer) -> bool { q.flags&1 == 0 && p.flags&1 != 0 && q.vz < -550.0 }
+
+/// Hurt by a round, as against a fall, running out of air or a grenade.
+priv fn CsEars.shot_at(r: CsEars, q: wire.GamePlayer, p: wire.GamePlayer, old: wire.GameFrame, now: wire.GameFrame) -> bool {
+    if r.fell(q,p) || r.depth(p) == 3 { return false }
+    for a in old.shots {
+        if a.weapon == 9 && !now.shots.view_of().any({ b => b.weapon == 9 && b.id == a.id }) && std.f32.abs(a.x-p.x)+std.f32.abs(a.y-p.y) < 500.0 { return false }
+    }
+    true
+}
+
+/// Queue what the model in hand will do: 0 drawn, 1 drawn without its
+/// silencer, 2 fired, 3 silencer on, 4 silencer off.
+priv fn CsEars.handle(mut r: CsEars, w: u8, what: u8, tick: u32) {
+    r.due.clear()
+    for i in 0..CS_HANDLING.len() {
+        let (gun,event,after,_) = CS_HANDLING[i]
+        if gun == w && event == what { r.due.push(CsDue { tick: tick.wrapping_add(after), w, name: i }) }
+    }
+}
+
+/// Compare two frames that follow each other and say what is to be heard.
+/// The goggles as they go on and off, for the one who wears them.
+fn cs_goggles(on: bool) -> audio.Order { .Tone { name: "cs/${if on { "items/nvg_on" } else { "items/nvg_off" }}", key: 0, left: 1.0, right: 1.0, pitch: 1.0 } }
+
+fn cs_lamp(f: wire.GameFrame, id: u16) -> bool { f.shots.view_of().any({ a => a.weapon == wire.CS_LAMP && a.id == id }) }
+
+fn cs_events(mut orders: Vec<audio.Order>, mut r: CsEars, e: TfcEar, old: wire.GameFrame, now: wire.GameFrame) {
+    for p in now.players {
+        let .Some(i) = old.players.find_index({ q => q.id == p.id }) else { continue }
+        r.person(mut orders,e,old.players[i],p,old,now)
+    }
+    let mine: u8 = 0
+    for p in now.players { if p.id == e.id && p.health != 0 && p.flags&2048 == 0 { mine = p.weapon } }
+    let later: Vec<CsDue> = []
+    for d in r.due {
+        if d.w != mine { continue }
+        if now.tick.wrapping_sub(d.tick) < 0x80000000 { orders.push(.Tone { name: "cs/${CS_HANDLING[d.name].3}", key: 0, left: 1.0, right: 1.0, pitch: 1.0 }) }
+        else { later.push(d) }
+    }
+    r.due = move later
+    r.people.retain { a => now.players.view_of().any({ p => p.id == a.id }) }
+    for a in now.shots {
+        if a.weapon == wire.CS_HOLE { r.chip(mut orders,e,(a.x,a.y,a.z)) }
+        if a.weapon == wire.GOLD_SPRAY && !old.shots.view_of().any({ b => b.weapon == a.weapon && b.id == a.id && b.x == a.x && b.y == a.y }) {
+            for p in now.players { if p.id == a.id { cs_by(mut orders,e,p,"player/sprayer",2,1.0,0.8,1.0) } }
+        }
+        if a.weapon != wire.CS_CLICK { continue }
+        for p in now.players { if p.id == a.id { cs_by(mut orders,e,p,if wire.cs_slot(p.weapon) == 2 { "weapons/dryfire_pistol" } else { "weapons/dryfire_rifle" },1,0.8,0.8,1.0) } }
+    }
+    // Every switch of a flashlight is heard, the goggles and a refill by their owner.
+    for p in now.players {
+        let (on,was) = (cs_lamp(now,p.id),cs_lamp(old,p.id))
+        if p.health != 0 && on != was { cs_by(mut orders,e,p,"items/flashlight1",3,1.0,0.8,1.0) }
+        if p.id != e.id || p.health == 0 { continue }
+        for q in old.players {
+            if q.id == p.id && q.health != 0 && q.weapon == p.weapon && wire.cs_slot(p.weapon) <= 2 && wire.cs_reserve(p) > wire.cs_reserve(q) { cs_by(mut orders,e,p,"items/9mmclip1",3,1.0,0.8,1.0) }
+        }
+    }
+    r.throws(mut orders,e,old,now)
+    r.knock(mut orders,e,old,now)
+    // Something lying about has gone, and somebody stands where it lay.
+    for item in old.items {
+        if now.items.view_of().any({ n => n.kind == item.kind && n.x == item.x && n.y == item.y && std.f32.abs(n.z-item.z) < 1.0 }) { continue }
+        for p in now.players {
+            if p.health == 0 || std.f32.abs(p.x-item.x) > 48.0 || std.f32.abs(p.y-item.y) > 48.0 || std.f32.abs(p.z-item.z) > 80.0 { continue }
+            cs_by(mut orders,e,p,"items/gunpickup2",3,1.0,0.8,1.0)
+            break
+        }
+    }
+    for item in now.items {
+        if old.items.view_of().any({ n => n.kind == item.kind && std.f32.abs(n.x-item.x) < 64.0 && std.f32.abs(n.y-item.y) < 64.0 }) { continue }
+        if old.items.is_empty() { break }
+        cs_at(mut orders,e,"items/weapondrop1",0,(item.x,item.y,item.z),1.0,0.8,(95+r.roll(30)).to_f32()/100.0)
+    }
+}
+
+/// Grenades knock about, go off and open.
+priv fn CsEars.throws(mut r: CsEars, mut orders: Vec<audio.Order>, e: TfcEar, old: wire.GameFrame, now: wire.GameFrame) {
+    let dt = now.tick.wrapping_sub(old.tick).to_f32()/128.0
+    let used = Vec.filled(now.shots.len(),false)
+    for a in old.shots {
+        let w = a.weapon
+        if a.id == 0 || (w != 9 && w != 27 && w != 28) { continue }
+        let best = now.shots.len()
+        let limit = 64.0+4.0*dt*dt*(a.vx*a.vx+a.vy*a.vy+a.vz*a.vz)+640000.0*dt*dt*dt*dt
+        for i in 0..now.shots.len() {
+            let b = now.shots[i]
+            if used[i] || b.id != a.id || b.weapon != w { continue }
+            let (x,y,z) = (b.x-a.x-a.vx*dt,b.y-a.y-a.vy*dt,b.z-a.z-a.vz*dt)
+            let d = x*x+y*y+z*z
+            if d < limit { best = i; limit = d }
+        }
+        if best < now.shots.len() {
+            used[best] = true
+            let b = now.shots[best]
+            let (x,y,z) = (b.vx-a.vx,b.vy-a.vy,b.vz-a.vz+(if w == 9 { 440.0 } else { 400.0 })*dt)
+            // One that rolls along the floor makes no sound.
+            let rolls = std.f32.abs(a.vz) < 16.0 && std.f32.abs(b.vz) < 16.0
+            if x*x+y*y+z*z > 400.0 && !rolls {
+                cs_at(mut orders,e,if w == 9 { "weapons/he_bounce-1" } else { "weapons/grenade_hit${1+r.roll(3)}" },524288+b.id.to_u32()*8+w.to_u32()%8,(b.x,b.y,b.z),0.25,0.8,1.0)
+            }
+            continue
+        }
+        let at = (a.x,a.y,a.z)
+        if w == 9 {
+            // Two fireballs, and each brings the engine's own explosion.
+            for _ in 0..2u64 { cs_at(mut orders,e,"weapons/explode${3+r.roll(3)}",0,at,1.0,0.3,1.0) }
+            cs_at(mut orders,e,"weapons/debris${1+r.roll(3)}",0,at,0.55,0.8,1.0)
+        } else if w == 27 { cs_at(mut orders,e,"weapons/flashbang-${1+r.roll(2)}",0,at,0.55,0.8,1.0) }
+    }
+    // Whoever throws one calls it out over the radio.
+    for i in 0..now.shots.len() {
+        let b = now.shots[i]
+        if !used[i] && b.id != 0 && (b.weapon == 9 || b.weapon == 27 || b.weapon == 28) { orders.push(.Play { name: "fx1_ct_fireinhole" }) }
+    }
+    for a in now.shots {
+        if a.weapon != 28 || a.id != 0 || old.shots.view_of().any({ b => b.weapon == 28 && b.id == 0 && b.x == a.x && b.y == a.y }) { continue }
+        cs_at(mut orders,e,"weapons/sg_explode",0,(a.x,a.y,a.z),1.0,0.8,1.0)
+    }
+}
+
+/// The bank and what this map is made of, before anything is heard in it.
+fn cs_ears_sync(mut a: App) needs { mac.Sys, gamerender.Metal } {
+    let map = if a.live() { a.conns[a.at].arena } else { wire.NO_MAP }
+    if map == wire.NO_MAP || map/256 != 1 || !a.prepared || a.sound_muted || a.set.sounds == 0 { return }
+    if !a.cs_ears.asked { a.cs_ears.asked = true; a.pack_queue.push(CS_BANK) }
+    if a.cs_ears.map == map { return }
+    let dir = "${pack_root(a.dir)}/Games/$map"
+    a.cs_ears = CsEars { asked: true, map, world: gamerender.cs_fx_world(dir), ground: cs_ground_file(dir), knocks: cs_knocks(std.text.from_utf8_lossy(cs_file("$dir/knocks.txt"))) }
+}
+
+fn App.cs_sounds(mut a: App, at: u64, now: wire.GameFrame) {
+    let you = a.conns[at].you
+    let old = a.conns[at].snapshot.clone()
+    let delta = now.tick.wrapping_sub(old.tick)
+    if delta == 0 || delta > 32 { return }
+    let .Some(i) = now.players.find_index({ p => p.id == you }) else { return }
+    if !old.players.view_of().any({ p => p.id == you }) { return }
+    cs_radio_cues(mut a.sounds,old,now)
+    let ears = std.mem.replace(mut a.cs_ears,CsEars {})
+    cs_events(mut a.sounds,mut ears,cs_ear(now.players[i]),old,now)
+    a.cs_ears = move ears
+}
+
+fn cs_ground_file(dir: str) -> Vec<u8> needs { mac.Sys, gamerender.Metal } { cs_file("$dir/cs-materials.bin") }
+priv fn cs_file(path: str) -> Vec<u8> needs { mac.Sys, gamerender.Metal } {
+    let .Some(file) = gamerender.Metal.data(gamerender.Metal.data_class(),mac.text(path)) else { return [] }
+    let n = mac.Sys.length(file)
+    let raw = Vec.filled(n,0u8)
+    if n > 0 { let _ = mac.Sys.copy_out(mut raw,gamerender.Metal.bytes(file),mac.size(n)) }
+    move raw
+}
+const CS_BANK: u64 = 2050

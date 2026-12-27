@@ -1,0 +1,666 @@
+namespace uplink
+
+// The retail fontInfo_t contains 256 80-byte glyphInfo_t records followed by
+// glyphScale. The shader handles are process-local. Resolve both sheets here.
+// The original's display ramp, 1/1.3. The art has been through it in the pack.
+fn et_ramp(c: u32) -> u32 {
+    let out = 0u32
+    for i in 0..3u32 {
+        let v = ((c>>(16-8*i))&255).to_f32()/255.0
+        out = out<<8 | (std.f64.pow(v.to_f64(),0.7692307692307693)*255.0+0.5).to_u32()
+    }
+    out
+}
+fn et_ink(c: u32) -> gfx.Ink { gfx.ink(et_ramp(c)) }
+
+struct EtFace { data: Vec<u8>, sheet: Option<mac.Obj>, other: Option<mac.Obj> }
+fn et_face(a: App, name: str, size: str) -> EtFace {
+    EtFace { data: menu_data(a,2,"${name}_$size.dat"), sheet: menu_texture(a,2,"${name}_0_$size.png"), other: menu_texture(a,2,"${name}_1_$size.png") }
+}
+fn et_float(d: [u8], i: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(d,i)) }
+
+fn EtFace.print(f: EtFace, mut k: kit.Kit, v: MenuSpace, s: str, x: f32, y: f32, scale: f32, tint: u32, center: bool) {
+    if f.data.len() != 20548 { return }
+    let z = scale*et_float(f.data,20480)
+    let pen = x
+    if center {
+        for n in 0..s.len() { let ch = s.byte(n); pen -= std.bytes.load_u32_le(f.data,ch.to_u64()*80+16).to_f32()*z*0.5 }
+    }
+    for n in 0..s.len() { let ch = s.byte(n);
+        let i = ch.to_u64()*80
+        let t = if f.data[i+61] == 49 { f.other } else { f.sheet }
+        if t is .Some(tex) {
+            let top = std.bytes.load_u32_le(f.data,i+4).to_i32().to_f32()
+            let w = std.bytes.load_u32_le(f.data,i+20).to_f32()
+            let h = std.bytes.load_u32_le(f.data,i+24).to_f32()
+            let uv = (et_float(f.data,i+28),et_float(f.data,i+32),et_float(f.data,i+36),et_float(f.data,i+40))
+            k.c.sprite(v.rect(pen,y-top*z,w*z,h*z),tex,uv,et_ink(tint),false,false)
+        }
+        pen += std.bytes.load_u32_le(f.data,i+16).to_f32()*z
+    }
+}
+
+fn et_pic(mut k: kit.Kit, a: App, r: gfx.Box, name: str, alpha: f32) {
+    if menu_texture(a,2,"$name.png") is .Some(t) {
+        k.c.sprite(r,t,(0.0,0.0,1.0,1.0),kit.WHITE.fade(alpha),false,false)
+    }
+}
+
+fn et_background(mut k: kit.Kit, a: App, b: gfx.Box, main: bool) {
+    // The sky fills any window. Only the lettering keeps to the 4:3 page.
+    let page = menu_space(b,640.0,480.0,true)
+    let z = std.f32.max(b.w/640.0,b.h/480.0)
+    let v = MenuSpace { x: b.x+(b.w-640.0*z)*0.5, y: b.y+(b.h-480.0*z)*0.5, sx: z, sy: z }
+    let r = v.rect(0.0,0.0,640.0,480.0)
+    k.c.fill(r,et_ink(0xb3a17d))
+    if menu_texture(a,2,"wurzburg_clouds.png") is .Some(t) {
+        let time = (k.now%400000000000u64).to_f32()*0.000000001
+        for layer in 0..2u64 {
+            let (sx,sy,dx,dy): (f32,f32,f32,f32) = if layer == 0 { (0.65f32,0.75f32,0.0025f32,0.002f32) } else { (1.35,0.96,0.055,0.04) }
+            let u = dx*time-(dx*time).to_u64().to_f32()
+            let w = dy*time-(dy*time).to_u64().to_f32()
+            k.c.push_clip(r)
+            for i in 0..3u64 { for j in 0..2u64 {
+                let tile = v.rect((i.to_f32()-u)*640.0/sx,(j.to_f32()+w-1.0)*480.0/sy,640.0/sx,480.0/sy)
+                k.c.sprite(tile,t,(0.0,0.0,1.0,1.0),kit.WHITE.fade(if layer == 0 { 1.0 } else { 0.24 }),false,layer != 0)
+            } }
+            k.c.pop_clip()
+        }
+        k.wake(k.now+33554432)
+    }
+    et_pic(mut k,a,r,"background_mask",1.0)
+    et_pic(mut k,a,page.rect(120.0,140.0,400.0,200.0),"et_logo_huge",if main { 1.0 } else { 0.25 })
+    if main {
+        et_pic(mut k,a,page.rect(20.0,410.0,54.0,54.0),"logo_sd",0.25)
+        et_pic(mut k,a,page.rect(464.0,437.0,108.0,27.0),"logo_atvi",0.25)
+        et_pic(mut k,a,page.rect(576.0,416.0,48.0,48.0),"logo_id",0.25)
+    }
+}
+
+fn et_window(mut k: kit.Kit, a: App, v: MenuSpace, title: str, w: f32, h: f32, offset: f32, live: bool) {
+    let r = v.rect(16.0,16.0,w,h)
+    k.c.fill(r,et_ink(0).fade(if live { 0.6 } else { 0.2 }))
+    k.c.frame(r,et_ink(0x808080).fade(0.5),0.0)
+    let green = et_ink(0x29332b).fade(0.8)
+    k.c.fill(v.rect(18.0,18.0,offset,24.0),green)
+    k.c.across(v.rect(18.0+offset,18.0,w-offset-4.0,24.0),green,green.fade(0.0))
+    k.c.frame(v.rect(18.0,18.0,w-4.0,24.0),et_ink(0x191919).fade(0.2),0.0)
+    et_face(a,"ariblk","27").print(mut k,v,title,21.0,38.0,0.4,0x999999,false)
+}
+
+fn et_button(mut k: kit.Kit, v: MenuSpace, face: EtFace, name: str, x: f32, y: f32, w: f32, focus: bool) -> bool {
+    let r = v.rect(x,y,w,18.0)
+    let hot = k.over(r) || focus
+    k.c.fill(r,et_ink(if hot { 0x808080 } else { 0x4d4d4d }).fade(0.4))
+    k.c.frame(r,et_ink(0x191919).fade(0.5),0.0)
+    face.print(mut k,v,name,x+w*0.5,y+14.0,0.3,if hot { 0xe6e6e6 } else { 0x999999 },true)
+    k.pressed(r) || (focus && k.take_key(kit.RETURN))
+}
+
+fn et_main(mut k: kit.Kit, mut a: App, v: MenuSpace, live: bool) {
+    let at = a.at
+    let w: f32 = if live { 160.0 } else { 128.0 }
+    let labels: Vec<str> = if live { ["RESUME","SCOREBOARD","PLAY ONLINE","LIMBO MENU","DISCONNECT"] } else { ["PLAY ONLINE","LIMBO MENU","EXIT GAME"] }
+    let count = labels.len()
+    let _ = navigate(mut k,mut a.conns[at],count,1,count)
+    menu_hover(k,mut a.conns[at],0,count,1,v.rect(22.0,48.0,w-12.0,18.0),w*v.sx,24.0*v.sy)
+    et_window(mut k,a,v,"MAIN",w,32.0+count.to_f32()*24.0,50.0,live)
+    let face = et_face(a,"courbd","30")
+    for i in 0..count {
+        let focus = a.conns[at].menu_cursor == i
+        if et_button(mut k,v,face,labels[i],22.0,48.0+i.to_f32()*24.0,w-12.0,focus) {
+            menu_sound(mut a,"et/sound/menu/select")
+            if i+1 == count && live { a.up(.Play { map: wire.NO_MAP }) }
+            else if i+1 == count || (live && i == 0) { menu_back(mut a.conns[at]) }
+            else if i+2 == count { a.conns[at].game_menu = ROSTER; a.conns[at].et_pick = a.conns[at].et_primary }
+            else if i+3 == count { a.conns[at].game_menu = MAPS }
+            else { a.conns[at].game_menu = SCORES }
+            k.wake(k.now+1)
+        }
+    }
+}
+
+fn menu_et(mut k: kit.Kit, mut a: App, b: gfx.Box) needs { mac.Sys } {
+    let v = menu_space(b,640.0,480.0,true)
+    if a.conns[a.at].game_menu == ROSTER { k.c.fill(b,et_ink(0)) }
+    let live = a.conns[a.at].arena != wire.NO_MAP
+    let page = a.conns[a.at].game_menu
+    if page == ROSTER { et_limbo(mut k,mut a,v,live); return }
+    if !live { et_background(mut k,a,b,page == 0) }
+    if page == MAPS { et_maps(mut k,mut a,v,live); return }
+    if page == SCORES { et_scores(mut k,mut a,v); return }
+    et_main(mut k,mut a,v,live)
+}
+
+priv const ET_MAP: [str;6] = ["battery","fueldump","goldrush","oasis","radar","railgun"]
+priv const ET_LABEL: [str;6] = ["Seawall Battery","Fuel Dump","Gold Rush","Siwa Oasis","Wurzburg Radar","Rail Gun"]
+
+fn EtFace.width(f: EtFace, s: str, scale: f32) -> f32 {
+    if f.data.len() != 20548 { return 0.0 }
+    let w: f32 = 0.0
+    for n in 0..s.len() { w += std.bytes.load_u32_le(f.data,s.byte(n).to_u64()*80+16).to_f32() }
+    w*scale*et_float(f.data,20480)
+}
+
+// CG_Text_Paint_Ext. Horizontal and vertical scales differ in most panels.
+fn EtFace.paint(f: EtFace, mut k: kit.Kit, v: MenuSpace, s: str, x: f32, y: f32, sx: f32, sy: f32, ink: gfx.Ink) {
+    if f.data.len() != 20548 { return }
+    let zx = sx*et_float(f.data,20480)
+    let zy = sy*et_float(f.data,20480)
+    let pen = x
+    for n in 0..s.len() {
+        let i = s.byte(n).to_u64()*80
+        let t = if f.data[i+61] == 49 { f.other } else { f.sheet }
+        if t is .Some(tex) {
+            let top = std.bytes.load_u32_le(f.data,i+4).to_i32().to_f32()
+            let w = std.bytes.load_u32_le(f.data,i+20).to_f32()
+            let h = std.bytes.load_u32_le(f.data,i+24).to_f32()
+            let uv = (et_float(f.data,i+28),et_float(f.data,i+32),et_float(f.data,i+36),et_float(f.data,i+40))
+            k.c.sprite(v.rect(pen,y-top*zy,w*zx,h*zy),tex,uv,ink,false,false)
+        }
+        pen += std.bytes.load_u32_le(f.data,i+16).to_f32()*zx
+    }
+}
+
+fn et_part(mut k: kit.Kit, a: App, r: gfx.Box, name: str, uv: (f32,f32,f32,f32), ink: gfx.Ink) {
+    if menu_texture(a,2,"$name.png") is .Some(t) { k.c.sprite(r,t,uv,ink,false,false) }
+}
+
+// What the limbo menu counts, as the server says: shots and hits, experience, levels.
+fn Conn.et_count_shots(mut c: Conn, next: wire.GameFrame) {
+    if c.arena/256 != 2 { return }
+    // Weapons without a line have not been fired. What was counted elsewhere goes.
+    if next.shots.view_of().any({ a => a.id == c.you && a.weapon == wire.ET_TALLY }) { c.et_tally = [0;64] }
+    for a in next.shots {
+        if a.id != c.you { continue }
+        if a.weapon == wire.ET_SKILL { c.et_xp = a.x.to_u32(); c.et_levels = a.y.to_u32() }
+        if a.weapon == wire.ET_TALLY && a.x.to_u64()%32 < 22 {
+            let (k,n) = (a.x.to_u64()%32,a.y.to_u32())
+            c.et_tally[k] = n/4096; c.et_tally[k+32] = n%4096
+        }
+    }
+}
+
+fn et_edge(mut k: kit.Kit, a: App, v: MenuSpace, x: f32, y: f32, w: f32, h: f32, z: f32, ink: gfx.Ink) {
+    et_part(mut k,a,v.rect(x,y-z,w,z),"butsur_hor",(0.0,0.0,1.0,1.0),ink)
+    et_part(mut k,a,v.rect(x,y+h,w,z),"butsur_hor",(0.0,1.0,1.0,0.0),ink)
+    et_part(mut k,a,v.rect(x-z,y,z,h),"butsur_vert",(0.0,0.0,1.0,1.0),ink)
+    et_part(mut k,a,v.rect(x+w,y,z,h),"butsur_vert",(1.0,0.0,0.0,1.0),ink)
+    et_part(mut k,a,v.rect(x-z,y-z,z,z),"butsur_corn",(0.0,0.0,1.0,1.0),ink)
+    et_part(mut k,a,v.rect(x+w,y-z,z,z),"butsur_corn",(1.0,0.0,0.0,1.0),ink)
+    et_part(mut k,a,v.rect(x+w,y+h,z,z),"butsur_corn",(1.0,1.0,0.0,0.0),ink)
+    et_part(mut k,a,v.rect(x-z,y+h,z,z),"butsur_corn",(0.0,1.0,1.0,0.0),ink)
+}
+
+// Odometer drums. number_roll holds ten digits, nine at the top.
+fn et_count(mut k: kit.Kit, a: App, v: MenuSpace, x: f32, y: f32, w: f32, h: f32, digits: u64, value: u64) {
+    let each = w/digits.to_f32()
+    let rest = value
+    for i in 0..digits {
+        let r = v.rect(x+(digits-1-i).to_f32()*each,y,each,h)
+        let t = (9-rest%10).to_f32()*0.1
+        et_part(mut k,a,r,"number_back",(0.0,0.0,1.0,1.0),kit.WHITE)
+        et_part(mut k,a,r,"number_roll",(0.0,t,1.0,t+0.1),kit.WHITE)
+        rest /= 10
+    }
+    if digits == 2 { et_pic(mut k,a,v.rect(x-2.0,y-2.0,w*1.4,h+7.0),"number_border",1.0) }
+}
+
+fn et_gun_name(w: u8) -> str {
+    match w {
+        2 => "LUGER", 3 => "MP 40", 4 => "THOMPSON", 5 => "PANZERFAUST", 6 => "MOBILE MG42", 7 => "FLAMETHROWER",
+        8 => "MORTAR", 10 | 15 => "K43", 11 => "FG42", 12 => "STEN", 13 | 16 => "M1 GARAND", 14 => "COLT", _ => wire.weapon_name(2,w).upper(),
+    }
+}
+
+fn et_card(mut k: kit.Kit, a: App, v: MenuSpace, x: f32, y: f32, gun: u8, label: str, over: bool) {
+    let rows: [u8;17] = [0,0,2,5,7,1,4,2,0,0,6,3,6,7,3,5,4]
+    et_pic(mut k,a,v.rect(x,y,140.0,56.0),"weap_card",1.0)
+    et_face(a,"ariblk","27").paint(mut k,v,et_gun_name(gun),x+4.0,y+12.0,0.2,0.24,kit.WHITE.fade(if over { 0.6 } else { 0.4 }))
+    let t = rows[gun.to_u64()].to_f32()*0.125
+    et_part(mut k,a,v.rect(x,y+14.0,140.0,42.0),if gun == 10 || gun >= 13 { "weaponcard02" } else { "weaponcard01" },(0.0,t,1.0,t+0.125),kit.WHITE)
+    let mono = et_face(a,"courbd","30")
+    mono.paint(mut k,v,label,x+136.0-mono.width(label,0.2),y+54.0,0.2,0.2,et_ink(0))
+}
+
+priv const ET_FILTERS: [str;8] = ["axis","allied","spawn","bo","healthammo","construction","destruction","objective"]
+priv const ET_CLASS: [str;5] = ["soldier","medic","engineer","fieldops","covops"]
+priv const ET_ICON: [str;5] = ["ic_soldier","ic_medic","ic_engineer","ic_fieldops","ic_covertops"]
+priv const ET_PIN: [str;5] = ["mp_gun","mp_health","mp_wrench","mp_ammo","mp_spy"]
+
+// CG_DrawMap. Marks come from the map's own entities, already in panel units.
+fn et_marks(mut k: kit.Kit, mut a: App, v: MenuSpace, map: str, live: bool) {
+    let at = a.at
+    let mono = et_face(a,"courbd","30")
+    let hint = ""
+    let hx: f32 = 0.0
+    let hy: f32 = 0.0
+    k.c.push_clip(v.rect(64.0,23.0,352.0,352.0))
+    let words = menu_text(a,2,"${map}_marks.txt")
+    for line in words.lines() {
+        let f = line.split("\t")
+        if f.len() < 5 { continue }
+        let row = std.num.parse_u64(f[0]) ?? 0
+        if a.conns[at].et_filter&(1u32<<row.to_u32()) != 0 { continue }
+        let x = 64.0+(std.num.parse_f32(f[1]) ?? 0.0)
+        let y = 23.0+(std.num.parse_f32(f[2]) ?? 0.0)
+        // A flag is planted by the foot of its pole, everything else is centred.
+        let flag = row == 2
+        let over = hint.is_empty() && k.over(v.rect(x-16.0,y-16.0,32.0,32.0))
+        let z: f32 = if over { 48.0 } else { 32.0 }
+        let px = if flag { x-32.0*39.0/128.0-z*25.0/128.0 } else { x-z*0.5 }
+        let py = if flag { y+32.0*31.0/128.0-z*95.0/128.0 } else { y-z*0.5 }
+        et_pic(mut k,a,v.rect(px,py,z,z),f[3],1.0)
+        if over { hint = f[4].clone(); hx = x; hy = y-8.0 }
+    }
+    if live {
+        let axis = a.skins[2] > 5
+        if a.conns[at].et_filter&(if axis { 1 } else { 2 }) == 0 {
+            let spots = menu_text(a,2,"${map}_span.txt").split(" ")
+            if spots.len() == 4 {
+                for p in a.conns[at].snapshot.players {
+                    if p.id != a.conns[at].you || p.health == 0 { continue }
+                    let lx = std.num.parse_f32(spots[0]) ?? 0.0
+                    let ly = std.num.parse_f32(spots[1]) ?? 0.0
+                    let x = 64.0+352.0*(p.x-lx)/((std.num.parse_f32(spots[2]) ?? 1.0)-lx)
+                    let y = 23.0+352.0*(p.y-ly)/((std.num.parse_f32(spots[3]) ?? 1.0)-ly)
+                    let r = v.rect(x-6.0,y-6.0,12.0,12.0)
+                    et_part(mut k,a,r,"mp_player_highlight",(0.0,0.0,1.0,1.0),et_ink(0xffff00))
+                    et_pic(mut k,a,r,"${ET_PIN[(p.role.to_u64()+4)%5]}_${if p.skin&15 > 5 { "red" } else { "blue" }}",1.0)
+                }
+            }
+        }
+    }
+    if !hint.is_empty() {
+        let x = hx-mono.width(hint,0.2)*0.5
+        mono.paint(mut k,v,hint,x+1.0,hy+1.0,0.2,0.2,et_ink(0))
+        mono.paint(mut k,v,hint,x,hy,0.2,0.2,kit.WHITE)
+    }
+    k.c.pop_clip()
+}
+
+fn et_limbo(mut k: kit.Kit, mut a: App, v: MenuSpace, live: bool) needs { mac.Sys } {
+    let at = a.at
+    let map = if live { a.conns[at].arena } else { a.conns[at].et_map }
+    let index = (map%256).to_u64()%6
+    let big = et_face(a,"ariblk","27")
+    let low = et_face(a,"ariblk","16")
+    let small = et_face(a,"courbd","21")
+    let mono = et_face(a,"courbd","30")
+    let title = kit.WHITE.fade(0.6)
+    et_pic(mut k,a,v.rect(64.0,23.0,352.0,352.0),"${ET_MAP[index]}_cc",1.0)
+    let span: [f32;6] = [8064.0,14336.0,7936.0,11264.0,11264.0,11648.0]
+    let grid: f32 = 1200.0
+    while span[index]/grid < 7.0 { grid -= 50.0 }
+    let pitch = 352.0*grid/span[index]
+    let cells = (span[index]/grid).to_u64()
+    let chars: [str;16] = ["A","B","C","D","E","F","G","H","I","J","K","L","M","N","O","P"]
+    for j in 0..cells+1 {
+        let offset = (352.0-pitch*cells.to_f32())*0.5+pitch*j.to_f32()
+        k.c.fill(v.rect(64.0+offset,23.0,0.625,352.0),et_ink(0).fade(0.68))
+        k.c.fill(v.rect(64.0,23.0+offset,352.0,0.625),et_ink(0).fade(0.68))
+    }
+    if menu_texture(a,2,"cc_blend.png") is .Some(mask) { k.c.sprite(v.rect(64.0,23.0,352.0,352.0),mask,(0.0,0.0,1.0,1.0),et_ink(0x100d08).fade(0.85),false,false) }
+    for j in 0..cells {
+        let middle = (352.0-pitch*cells.to_f32())*0.5+pitch*(j.to_f32()+0.5)
+        mono.paint(mut k,v,chars[j],64.0+middle-mono.width(chars[j],0.2)*0.5,35.0,0.2,0.2,et_ink(0))
+        mono.paint(mut k,v,"$j",73.0,26.0+middle,0.2,0.2,et_ink(0))
+    }
+    et_marks(mut k,mut a,v,ET_MAP[index],live)
+    let frames: [(f32,f32,f32,f32);8] = [(0.0,0.0,64.0,23.0),(64.0,0.0,352.0,23.0),(416.0,0.0,24.0,23.0),(416.0,23.0,24.0,352.0),(416.0,375.0,24.0,105.0),(64.0,375.0,352.0,105.0),(0.0,375.0,64.0,105.0),(0.0,23.0,64.0,352.0)]
+    for j in 0..8u64 {
+        let r = frames[j]
+        et_pic(mut k,a,v.rect(r.0,r.1,r.2,r.3),"limbo_frame0${j+1}",1.0)
+    }
+    et_pic(mut k,a,v.rect(440.0,0.0,200.0,480.0),"limbo_back",1.0)
+    big.paint(mut k,v,"COMMAND MAP",8.0,16.0,0.24,0.28,title)
+    big.paint(mut k,v,"PLAYER SETUP",448.0,16.0,0.24,0.28,title)
+    big.paint(mut k,v,"OBJECTIVES",8.0,392.0,0.24,0.28,title)
+    low.paint(mut k,v,"FILTERS",8.0,36.0,0.17,0.17,title)
+    for j in 0..8u64 {
+        let y = 54.0+j.to_f32()*31.0
+        let r = v.rect(15.0,y,26.0,26.0)
+        let bit = 1u32<<j.to_u32()
+        if k.pressed(r) {
+            a.conns[at].et_filter = a.conns[at].et_filter^bit
+            menu_sound(mut a,"et/sound/menu/filter")
+            k.wake(k.now+1)
+        }
+        et_pic(mut k,a,r,if a.conns[at].et_filter&bit != 0 { "filter_back_off" } else { "filter_back_on" },1.0)
+        et_pic(mut k,a,v.rect(16.0,y+1.0,24.0,24.0),"filter_${ET_FILTERS[j]}",1.0)
+    }
+    et_pic(mut k,a,v.rect(8.0,398.0,240.0,74.0),"objective_back",1.0)
+    et_pic(mut k,a,v.rect(290.0,394.0,112.0,72.0),ET_MAP[index],1.0)
+    let y: f32 = 408.0
+    for line in menu_text(a,2,"${ET_MAP[index]}_brief.txt").lines() {
+        if y > 472.0 { break }
+        mono.paint(mut k,v,line,12.0,y,0.2,0.2,et_ink(0).fade(0.5))
+        y += 7.5
+    }
+
+    // Uniform. Free for all has no sides, so spectating is not offered.
+    let axis = a.skins[2] > 5
+    let sel = navigate(mut k,mut a.conns[at],5,1,5)%5
+    let role = (sel+1).to_u8()
+    for j in 0..2u64 {
+        let x = 505.0+j.to_f32()*62.0
+        let r = v.rect(x-24.0,192.0,56.0,36.0)
+        let on = axis == (j == 1)
+        if k.pressed(r) {
+            menu_sound(mut a,"et/sound/menu/select")
+            a.skins[2] = role+if j == 1 { 5 } else { 0 }
+            k.wake(k.now+1)
+        }
+        et_part(mut k,a,v.rect(x-23.0,193.0,56.0,36.0),"but_team_off",(0.0,0.0,1.0,1.0),et_ink(0))
+        et_pic(mut k,a,r,"but_team_off",1.0)
+        if on || k.over(r) { et_pic(mut k,a,r,"but_team_on",if on { 1.0 } else { 0.4 }) }
+        et_pic(mut k,a,r,if j == 0 { "but_team_allied" } else { "but_team_axis" },1.0)
+        let count: u64 = 0
+        for p in a.conns[at].snapshot.players { if (p.skin&15 > 5) == (j == 1) { count += 1 } }
+        et_pic(mut k,a,v.rect(x-24.0,234.0,20.0,20.0),if on { "redlight_on" } else { "redlight_off" },1.0)
+        et_count(mut k,a,v,x,236.0,20.0,14.0,2,count)
+    }
+
+    let shown = sel
+    for j in 0..5u64 {
+        let x = 453.33334+38.33333*j.to_f32()
+        let r = v.rect(x-9.0,266.0,38.0,34.0)
+        if k.pressed(r) {
+            menu_sound(mut a,"et/sound/menu/select")
+            if j != sel { a.conns[at].et_pick = 0 }
+            a.conns[at].menu_cursor = j
+            sel = j
+            k.wake(k.now+1)
+        }
+        if k.over(r) { shown = j }
+        et_pic(mut k,a,r,"skill_back_off",1.0)
+        if j == sel || k.over(r) { et_pic(mut k,a,r,"skill_back_on",if j == sel { 1.0 } else { 0.4 }) }
+        et_pic(mut k,a,r,"skill_${ET_CLASS[j]}",if j == sel { 1.0 } else { 0.75 })
+        let count: u64 = 0
+        for p in a.conns[at].snapshot.players { if p.role.to_u64() == j+1 { count += 1 } }
+        et_count(mut k,a,v,x,302.0,20.0,14.0,2,count)
+    }
+    role = (sel+1).to_u8()
+    et_pic(mut k,a,v.rect(470.0,320.0,140.0,20.0),"lightup_bar",1.0)
+    let names: [str;5] = ["SOLDIER","MEDIC","ENGINEER","FIELD OPS","COVERT OPS"]
+    mono.paint(mut k,v,names[shown],540.0-mono.width(names[shown],0.22)*0.5,334.0,0.22,0.24,et_ink(0).fade(0.8))
+
+    let portrait = v.rect(456.0,30.0,68.0,84.0)
+    k.c.fill(portrait,et_ink(0x0d0d0d))
+    k.c.push_clip(portrait)
+    menu_model(mut k,mut a,portrait,map,3072+role.to_u64()+if axis { 5 } else { 0 },0.0)
+    k.c.pop_clip()
+    et_edge(mut k,a,v,456.0,30.0,68.0,84.0,2.0,et_ink(0x999999))
+    low.paint(mut k,v,"SKILLS",532.0,32.0,0.15,0.17,title)
+    let levels = if live { a.conns[at].et_levels } else { 0 }
+    for (j,icon) in [(0u64,"ic_battlesense"),(1,"ic_lightweap"),(2,ET_ICON[sel])] {
+        let y = 36.0+j.to_f32()*20.0
+        et_pic(mut k,a,v.rect(532.0,y,16.0,16.0),icon,1.0)
+        // Battle sense, light weapons, and what the class is about.
+        let skill: u32 = match j { 0 => 0, 1 => 4, _ => [5u32,2,1,3,6][sel] }
+        let level = (levels>>(3*skill)&7).to_u64()
+        for i in 0..4u64 {
+            let r = v.rect(552.0+i.to_f32()*15.0,y,15.0,16.0)
+            et_part(mut k,a,r,"skill_back",(0.0,0.0,1.0,1.0),kit.WHITE)
+            et_part(mut k,a,r,"skill_roll",if i < level { (0.0,0.0,1.0,0.5) } else { (0.0,0.5,1.0,1.0) },kit.WHITE)
+        }
+    }
+    let points = if live { a.conns[at].et_xp.to_u64() } else { 0 }
+    big.paint(mut k,v,"XP",546.0,108.0,0.18,0.22,title)
+    et_count(mut k,a,v,564.0,96.0,60.0,16.0,6,points)
+    for j in 0..7u64 { et_pic(mut k,a,v.rect(453.25+j.to_f32()*25.25,119.0,22.0,26.0),"medal_back",1.0) }
+    if a.conns[at].at(a.conns[at].you) is .Some(n) {
+        k.c.push_clip(v.rect(480.0,146.0,120.0,24.0))
+        mono.paint(mut k,v,game_spelling(a.conns[at].clients[n].nick),481.0,171.0,0.22,0.24,et_ink(0).fade(0.8))
+        mono.paint(mut k,v,game_spelling(a.conns[at].clients[n].nick),480.0,170.0,0.22,0.24,kit.WHITE.fade(0.8))
+        k.c.pop_clip()
+    }
+
+    et_pic(mut k,a,v.rect(605.0,362.0,20.0,20.0),"but_weap_on",1.0)
+    big.paint(mut k,v,"1",609.0,378.0,0.33,0.33,et_ink(0).fade(0.6))
+    et_pic(mut k,a,v.rect(605.0,386.0,20.0,20.0),"but_weap_off",1.0)
+    big.paint(mut k,v,"2",609.0,402.0,0.33,0.33,et_ink(0).fade(0.6))
+    let bank: Vec<u8> = []
+    for w in wire.et_primaries(role,axis) { if w != 0 { bank.push(w) } }
+    let pick: u64 = 0
+    for j in 0..bank.len() { if bank[j] == a.conns[at].et_pick { pick = j } }
+    let card = v.rect(455.0,353.0,140.0,56.0)
+    if k.take_key(kit.SPACE) {
+        pick = (pick+1)%bank.len()
+        a.conns[at].et_pick = bank[pick]
+        menu_sound(mut a,"et/sound/menu/focus")
+        k.wake(k.now+1)
+    }
+    if a.conns[at].et_open {
+        // The list grows upward from the card in hand, as on a held button.
+        let row: f32 = 1.0
+        let shut = k.m.input.press && !k.over(card)
+        if k.pressed(card) { shut = true }
+        for j in 0..bank.len() {
+            if j == pick { continue }
+            let r = v.rect(455.0,353.0-56.0*row,140.0,56.0)
+            if k.pressed(r) { a.conns[at].et_pick = bank[j]; menu_sound(mut a,"et/sound/menu/focus"); shut = true }
+            et_card(mut k,a,v,455.0,353.0-56.0*row,bank[j],"${j+1}of${bank.len()}",k.over(r))
+            row += 1.0
+        }
+        et_card(mut k,a,v,455.0,353.0,bank[pick],"${pick+1}of${bank.len()}",k.over(card))
+        et_edge(mut k,a,v,455.0,353.0-56.0*(bank.len()-1).to_f32(),140.0,56.0*bank.len().to_f32(),4.0,kit.WHITE)
+        if shut { a.conns[at].et_open = false; k.wake(k.now+1) }
+    } else {
+        et_card(mut k,a,v,455.0,353.0,bank[pick],"${pick+1}of${bank.len()}",bank.len() > 1 && k.over(card))
+        et_pic(mut k,a,v.rect(575.0,357.0,16.0,12.0),"weap_dnarrow",if k.over(card) { 1.0 } else { 0.4 })
+        et_part(mut k,a,card,"weap_blend",(0.0,0.0,1.0,1.0),et_ink(0).fade(0.4))
+        if k.pressed(card) { a.conns[at].et_open = true; menu_sound(mut a,"et/sound/menu/select"); k.wake(k.now+1) }
+    }
+    let gun = bank[pick]
+    // CG_LimboPanel_RequestWeaponStats, every other second for as long as it is up.
+    if live && a.conns[at].weapon_request == 0 && k.now-std.num.min(k.now,a.conns[at].et_asked) >= 2000000000 { a.conns[at].weapon_request = wire.ET_ASK_TALLY; a.conns[at].et_asked = k.now }
+    let line = wire.et_line(gun)%32
+    let (shots,hits) = if live { (a.conns[at].et_tally[line],a.conns[at].et_tally[line+32]) } else { (0u32,0u32) }
+    for (x,name) in [(460.0f32,"SHOTS"),(516.0,"HITS"),(570.0,"ACC")] { low.paint(mut k,v,name,x,422.0,0.15,0.17,title) }
+    et_count(mut k,a,v,460.0,426.0,40.0,14.0,4,shots.to_u64())
+    et_count(mut k,a,v,516.0,426.0,40.0,14.0,4,hits.to_u64())
+    et_count(mut k,a,v,570.0,426.0,30.0,14.0,3,if shots > 0 { (hits*100/shots).to_u64() } else { 0 })
+    big.paint(mut k,v,"%",600.0,436.0,0.2,0.2,title)
+    for j in 0..2u64 {
+        let x = 456.0+j.to_f32()*89.0
+        let r = v.rect(x,456.0,78.0,14.0)
+        et_edge(mut k,a,v,x,456.0,78.0,14.0,4.0,kit.WHITE)
+        k.c.fill(r,et_ink(if k.over(r) { 0x333333 } else { 0x1a1a1a }))
+        big.paint(mut k,v,if j == 0 { "OK" } else { "CANCEL" },if j == 0 { 484.0 } else { 556.0 },469.0,0.24,0.28,title)
+        if k.pressed(r) || (j == 0 && k.take_key(kit.RETURN)) {
+            if j == 0 {
+                a.skins[2] = role+if axis { 5 } else { 0 }
+                a.conns[at].et_primary = gun
+                if live { a.conns[at].weapon_request = gun }
+                menu_sound(mut a,"et/sound/menu/select")
+            } else { menu_sound(mut a,"et/sound/menu/cancel") }
+            a.conns[at].et_open = false
+            menu_back(mut a.conns[at])
+            k.wake(k.now+1)
+        }
+    }
+}
+
+// cg_loadpanel.c, for the moment between joining and the first snapshot.
+fn et_entry(mut k: kit.Kit, a: App, b: gfx.Box, map: u16) {
+    k.c.fill(b,et_ink(0))
+    let v = menu_space(b,640.0,480.0,true)
+    let index = (map%256).to_u64()%6
+    let mono = et_face(a,"courbd","30")
+    et_pic(mut k,a,v.rect(0.0,0.0,440.0,480.0),"camp_map",1.0)
+    et_pic(mut k,a,v.rect(440.0,0.0,200.0,480.0),"camp_side",1.0)
+    // mapposition of each arena file, on a 1024 square.
+    let spots: [(f32,f32);6] = [(491.0,849.0),(520.0,585.0),(780.0,985.0),(526.0,997.0),(616.0,386.0),(964.0,655.0)]
+    let x = spots[index].0*440.0/1024.0
+    let y = spots[index].1*480.0/1024.0
+    let name = ET_LABEL[index]
+    let w = mono.width(name,0.22)
+    let left = if x+30.0+w > 440.0 { x-w-28.0 } else { x }
+    k.c.fill(v.rect(left+2.0,y-6.0,28.0+w,16.0),et_ink(0).fade(0.4))
+    k.c.fill(v.rect(left,y-8.0,28.0+w,16.0),et_ink(0))
+    et_pic(mut k,a,v.rect(x-16.0,y-16.0,32.0,32.0),"pin_neutral",1.0)
+    mono.paint(mut k,v,name,if left < x { left+6.0 } else { x+16.0 },y+4.0,0.22,0.25,kit.WHITE)
+    mono.paint(mut k,v,"Free For All:",456.0,24.0,0.2,0.2,kit.WHITE.fade(0.6))
+    mono.paint(mut k,v,name,456.0+(152.0-mono.width(name,0.3))*0.5,40.0,0.3,0.3,kit.WHITE.fade(0.6))
+    let secret = "***TOP SECRET***"
+    mono.paint(mut k,v,secret,540.0-mono.width(secret,0.2)*0.5,72.0,0.2,0.2,et_ink(0).fade(0.8))
+    let line: f32 = 96.0
+    for text in menu_text(a,2,"${ET_MAP[index]}_load.txt").lines() {
+        mono.paint(mut k,v,text,464.0,line,0.2,0.2,et_ink(0))
+        line += 8.0
+    }
+    // Friendly fire is on for everyone, and shots are judged by what the shooter saw.
+    let info = "SERVER INFO"
+    let sign = et_face(a,"ariblk","27")
+    sign.paint(mut k,v,info,540.0-sign.width(info,0.22)*0.5,322.0,0.22,0.22,kit.WHITE.fade(0.6))
+    let host = a.conns[a.at].mark.name.clone()
+    mono.paint(mut k,v,host,540.0-mono.width(host,0.2)*0.5,340.0,0.2,0.2,kit.WHITE)
+    et_pic(mut k,a,v.rect(461.0,417.0,16.0,16.0),"filter_ff",1.0)
+    et_pic(mut k,a,v.rect(575.0,417.0,16.0,16.0),"filter_antilag",1.0)
+    et_part(mut k,a,v.rect(17.0,3.0,192.0,144.0),ET_MAP[index],(0.0,0.0,1.0,1.0),et_ink(0))
+    et_pic(mut k,a,v.rect(16.0,2.0,192.0,144.0),ET_MAP[index],1.0)
+    et_pic(mut k,a,v.rect(96.0,8.0,20.0,20.0),"pin_shot",1.0)
+    et_pic(mut k,a,v.rect(466.0,451.0,144.0,20.0),"progressbar_back",1.0)
+    mono.paint(mut k,v,"LOADING",539.0-mono.width("LOADING",0.22)*0.5,465.0,0.22,0.22,et_ink(0x1a1a1a).fade(0.8))
+}
+
+fn et_sub(mut k: kit.Kit, v: MenuSpace, face: EtFace, name: str, x: f32, y: f32, w: f32, h: f32) {
+    k.c.fill(v.rect(x,y,w,h),et_ink(0).fade(0.2))
+    k.c.frame(v.rect(x,y,w,h),et_ink(0x808080).fade(0.5),0.0)
+    k.c.fill(v.rect(x+2.0,y+2.0,w-4.0,12.0),et_ink(0x29332b).fade(0.8))
+    face.print(mut k,v,name,x+5.0,y+12.0,0.19,0x999999,false)
+}
+
+fn et_maps(mut k: kit.Kit, mut a: App, v: MenuSpace, live: bool) needs { mac.Sys } {
+    let at = a.at
+    let face = et_face(a,"ariblk","16")
+    let small = et_face(a,"courbd","21")
+    let btn = et_face(a,"courbd","30")
+    et_window(mut k,a,v,"PLAY ONLINE",608.0,448.0,146.0,live)
+    et_sub(mut k,v,face,"BRIEFING",22.0,48.0,442.5,126.0)
+    et_sub(mut k,v,face,"PREVIEW",468.5,48.0,149.5,126.0)
+    et_sub(mut k,v,face,"SERVER BROWSER",22.0,178.0,596.0,256.0)
+    let pos = navigate(mut k,mut a.conns[at],6,1,6)
+    let people: [u64;6] = [0;6]
+    for p in a.conns[at].playing { if p.1 >= 512 && p.1 < 518 { people[p.1.to_u64()-512] += 1 } }
+    for (x,title) in [(32.0f32,"MAP"),(276.0,"PLAYERS"),(380.0,"GAME TYPE"),(552.0,"PING")] {
+        face.print(mut k,v,title,x,207.0,0.2,0xc2c2c2,false)
+    }
+    for j in 0..6u64 {
+        let y = 212.0+j.to_f32()*12.0
+        let row = v.rect(28.0,y,584.0,12.0)
+        if k.pressed(row) { pos = j; a.conns[at].menu_cursor = j; k.wake(k.now+1) }
+        if pos == j || k.over(row) { k.c.fill(row,et_ink(0x84978a).fade(if pos == j { 0.48 } else { 0.2 })) }
+        let ink: u32 = if pos == j { 0xffffff } else { 0xbcbcbc }
+        small.print(mut k,v,ET_LABEL[j],32.0,y+10.0,0.2,ink,false)
+        small.print(mut k,v,"${people[j]}/64",276.0,y+10.0,0.2,ink,false)
+        small.print(mut k,v,"Free For All",380.0,y+10.0,0.2,ink,false)
+        small.print(mut k,v,"${a.conns[at].ping}",552.0,y+10.0,0.2,ink,false)
+    }
+    a.conns[at].et_map = 512+pos.to_u16()
+    et_pic(mut k,a,v.rect(470.5,64.0,145.5,109.125),ET_MAP[pos],1.0)
+    face.print(mut k,v,ET_LABEL[pos],30.0,83.0,0.3,0xeeeeee,false)
+    let y: f32 = 97.0
+    for line in menu_text(a,2,"${ET_MAP[pos]}.txt").lines() {
+        small.print(mut k,v,line,30.0,y,0.21,0xd8d8d8,false)
+        y += 9.0
+    }
+    small.print(mut k,v,a.conns[at].denied,32.0,420.0,0.22,0xff9280,false)
+    if et_button(mut k,v,btn,"BACK",22.0,440.0,295.0,false) {
+        a.conns[at].game_menu = if live { PAUSE } else { 0 }
+        menu_sound(mut a,"et/sound/menu/cancel")
+        k.wake(k.now+1)
+    }
+    let id = 512+pos.to_u16()
+    consider(a,id)
+    let here = a.conns[at].arena == id
+    if et_button(mut k,v,btn,if here { "RESUME" } else if people[pos] >= 64 { "SERVER FULL" } else { "JOIN SERVER" },323.0,440.0,295.0,true) && (here || people[pos] < 64) {
+        menu_sound(mut a,"et/sound/menu/select")
+        enter_lobby(mut a,id)
+        k.wake(k.now+1)
+    }
+}
+
+// hudchars is a 16 by 16 Latin-1 grid. One glyph per code point, never per byte.
+fn et_latin(s: str, limit: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i).to_u32()
+        let n = if b < 128 { b } else if b < 224 && i+1 < s.len() { (b&31)<<6 | s.byte(i+1).to_u32()&63 } else { 256 }
+        i += if b < 128 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 }
+        out.push(if (n >= 32 && n < 127) || (n >= 160 && n < 256) { n.to_u8() } else { 63 })
+    }
+    if out.len() > limit { out.truncate(limit-1); out.push(46) }
+    out
+}
+
+fn et_string(mut k: kit.Kit, a: App, v: MenuSpace, s: str, x: f32, y: f32, h: f32, limit: u64) {
+    let .Some(sheet) = menu_texture(a,2,"hudchars.png") else { return }
+    let pen = x
+    for c in et_latin(s,limit) {
+        let u = (c%16).to_f32()*0.0625
+        let t = (c/16).to_f32()*0.0625
+        if c != 32 { k.c.sprite(v.rect(pen,y,8.0,h),sheet,(u,t,u+0.0625,t+0.0625),kit.WHITE,false,false) }
+        pen += 8.0
+    }
+}
+
+// cg_scoreboard.c. One ranking across the two team tables.
+fn et_scores(mut k: kit.Kit, mut a: App, v: MenuSpace) needs { mac.Sys } {
+    let at = a.at
+    let list = a.conns[at].snapshot.players.clone()
+    list.sort_by { x,y =>
+        if x.kills != y.kills { if x.kills > y.kills { .Less } else { .Greater } }
+        else if x.deaths != y.deaths { if x.deaths < y.deaths { .Less } else { .Greater } }
+        else if x.id < y.id { .Less } else if x.id > y.id { .Greater } else { .Equal }
+    }
+    let big = et_face(a,"ariblk","27")
+    let grey = et_ink(0x999999)
+    let bar = et_ink(0x29332b).fade(0.8)
+    let back = et_ink(0).fade(0.6)
+    let line = et_ink(0)
+    let map = ET_LABEL[(a.conns[at].arena%256).to_u64()%6].upper()
+    k.c.fill(v.rect(15.0,8.0,605.0,21.0),back)
+    k.c.fill(v.rect(15.0,8.0,605.0,21.0),bar)
+    k.c.frame(v.rect(15.0,8.0,605.0,21.0),line,0.0)
+    big.paint(mut k,v,"MAP:   $map",20.0,23.0,0.25,0.25,grey)
+    let small = list.len() > 50
+    let each: u64 = if small { 32 } else { 25 }
+    let step: f32 = if small { 12.0 } else { 16.0 }
+    for col in 0..2u64 {
+        let x = 20.0+col.to_f32()*325.0
+        k.c.fill(v.rect(x-5.0,40.0,285.0,21.0),back)
+        k.c.fill(v.rect(x-5.0,40.0,285.0,21.0),bar)
+        k.c.frame(v.rect(x-5.0,40.0,285.0,21.0),line,0.0)
+        if col == 0 { big.paint(mut k,v,"FREE FOR ALL (${list.len()} ${if list.len() == 1 { "PLAYER" } else { "PLAYERS" }})",x,55.0,0.25,0.25,grey) }
+        for j in 0..each+1 {
+            let y = if j == 0 { 61.0f32 } else { 77.0+(j-1).to_f32()*step }
+            let tall = if j == 0 { 16.0f32 } else { step }
+            k.c.fill(v.rect(x-5.0,y,285.0,tall+1.0),et_ink(if j%2 == 0 { 0x505050 } else { 0 }).fade(0.3))
+            k.c.fill(v.rect(x-5.0,y,285.0,1.0),line)
+            k.c.fill(v.rect(x-5.0,y+tall,285.0,1.0),line)
+        }
+        k.c.fill(v.rect(x-5.0,60.0,285.0,18.0),back)
+        for (dx,name) in [(0.0f32,"Name"),(134.0,"Class"),(184.0,"Kills"),(232.0,"Deaths")] { et_string(mut k,a,v,name,x+dx,61.0,16.0,8) }
+        for j in 0..each {
+            let n = col*each+j
+            if n >= list.len() { break }
+            let p = list[n]
+            let y = 77.0+j.to_f32()*step
+            let nick = game_name(a.conns[at],p.id)
+            if p.id == a.conns[at].you {
+                for (dx,w) in [(0.0f32,132.0f32),(134.0,48.0),(184.0,46.0),(232.0,46.0)] { k.c.fill(v.rect(x+dx,y+1.0,w,step-1.0),et_ink(0x808033).fade(0.3)) }
+            }
+            let short: [str;6] = ["","Soldr","Medic","Engr","FdOps","CvOps"]
+            et_string(mut k,a,v,nick,x,y,step,16)
+            et_string(mut k,a,v,short[p.role.to_u64()%6],x+134.0,y,step,6)
+            let kills = "${p.kills}"
+            let deaths = "${p.deaths}"
+            et_string(mut k,a,v,kills,x+224.0-8.0*kills.len().to_f32(),y,step,6)
+            et_string(mut k,a,v,deaths,x+280.0-8.0*deaths.len().to_f32(),y,step,6)
+        }
+    }
+    if k.take_key(kit.RETURN) { menu_back(mut a.conns[at]); k.wake(k.now+1) }
+}

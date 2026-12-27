@@ -1,0 +1,556 @@
+namespace gamerender
+
+// Build the Arena's draw lists for one frame. Snapshot changes become events,
+// everything else follows the display clock.
+fn Arena.gun_id(q: Arena) -> u16 { q.gun.actor.skin.to_u16() }
+
+fn arena_of(device: mac.Obj, dir: str, mesh: [u8], preview: bool, mut r: Renderer) -> Option<Arena> needs { mac.Sys, Metal } {
+    let q = arena_open(device,dir) catch { wire.Bad { why } => { return .None } }
+    if Metal.data(Metal.data_class(),mac.text("$dir/lighting.lzma")) is .Some(data) {
+        q.grid = uplink.decode_asset(data) catch { _ => Vec.filled(0,0u8) }
+    }
+    if !preview {
+        let skip: Vec<bool> = []
+        for i in 0..r.frames.len() {
+            let blended = false
+            if r.starts.lookup(i) is .Some(at) { blended = r.layers[at].blend != 0 }
+            skip.push(blended)
+        }
+        q.world.build(mesh,skip)
+        q.world.terrain = cs_fx_world(dir)
+        if Metal.data(Metal.data_class(),mac.text("$dir/q3-liquid.bin")) is .Some(file) {
+            let n = mac.Sys.length(file)
+            let raw = Vec.filled(n,0u8)
+            if n > 0 { let _ = mac.Sys.copy_out(mut raw,Metal.bytes(file),mac.size(n)) }
+            if std.mem.replace(mut q.world.terrain,.None) is .Some(t) {
+                let _ = (try t.q3_liquids(raw)).ok()
+                q.world.terrain = .Some(move t)
+            }
+        }
+    }
+    let ok = try { arena_ready(mut r,mut q,[wire.Q3_SARGE.to_u64()])?; true } catch { _ => false }
+    if !ok { arena_close(move q); return .None }
+    q.worn.push(wire.Q3_SARGE.to_u64())
+    .Some(move q)
+}
+
+fn q3_begin(mut r: Renderer, mut eye: Pose, scene: game_host.Scene, shape: f32) needs { mac.Sys, Metal } {
+    let .Some(q) = std.mem.replace(mut r.arena,.None) else { return }
+    let now = Metal.sky_time()-q.zero
+    q.dt = std.f64.clamp(now-q.time,0.0,0.1).to_f32()
+    q.time = now
+    q.eye = eye
+    q.sway(mut eye,scene)
+    q.eye = eye
+    q.sides = arena_sides(eye,shape)
+    let portal = r.window(eye)
+    q.mirrors = portal.is_some()
+    if portal is .Some(i) { q.there = r.windows[i].pose(eye,Metal.sky_time()); q.beyond = arena_sides(q.there,shape) }
+    q.wipe()
+    arena_meet(mut r,mut q,scene.snapshot.players)
+    q.meter(scene)
+    q.missiles(scene)
+    q.events(scene)
+    q.feel(scene)
+    q.people(scene)
+    q.pickups(scene)
+    q.view_weapon(scene)
+    q.bolts(scene)
+    q.locals()
+    q.blood()
+    q.crosshair(scene)
+    q.illuminate()
+    r.arena = .Some(move q)
+}
+
+// LookAtKiller: toward whoever did it, or toward the blast of one's own making.
+fn q3_killer(p: wire.GamePlayer, frame: wire.GameFrame) -> f32 needs { Metal } {
+    let by = (p.owned&65535).to_u16()
+    for o in frame.players { if by != 0 && by != p.id && o.id == by { return std.f32.atan2(o.y-p.y,o.x-p.x)/DEG } }
+    if (p.owned>>32)&255 < 40 {
+        for s in frame.shots { if s.weapon == 63 && s.x.to_u16() == p.id && (s.vx != 0.0 || s.vy != 0.0) { return std.f32.atan2(-s.vy,-s.vx)/DEG } }
+    }
+    p.yaw
+}
+
+fn Arena.events(mut q: Arena, scene: game_host.Scene) needs { Metal } {
+    let frame = scene.snapshot
+    if q.ready && frame.tick == q.tick { return }
+    let gap = frame.tick.wrapping_sub(q.tick)
+    if !q.ready || gap > 64 { q.ready = true; q.fx.clear(); q.trails.clear(); q.born.clear(); q.facing = scene.player.yaw }
+    else {
+        for p in frame.players {
+            let local = p.id == scene.player.id
+            let .Some(i) = q.before.find_index({ o => o.id == p.id }) else {
+                q.arrive(p.x,p.y,p.z); continue
+            }
+            let old = q.before[i]
+            let a = if local { q.gun.actor } else { q.actors.lookup(p.id) ?? ArenaActor {} }
+            if p.health > 0 && old.health == 0 {
+                // The body stays where it fell and sinks after five seconds.
+                q.arrive(p.x,p.y,p.z)
+                if old.owned&1099511627776 == 0 { q.fallen.push((old,if local { q.actors.lookup(p.id) ?? a } else { a },q.time)) }
+                a = ArenaActor { skin: a.skin, swapped: q.time-0.2, weapon: p.weapon }
+            }
+            let (dx,dy) = (p.x-old.x,p.y-old.y)
+            if p.health > 0 && old.health > 0 && dx*dx+dy*dy > 65536.0 { q.arrive(old.x,old.y,old.z); q.arrive(p.x,p.y,p.z) }
+            if p.health < old.health && !wire.q3_decay(old,p) {
+                a.hurt = q.time; a.side = !a.side
+                if p.health == 0 {
+                    if !local && (p.owned&65535).to_u16() == scene.player.id && (q.anims-q.sprites)/4 > 34 {
+                        // Two in the same place do not cover each other.
+                        let z = p.z+24.0-if std.f32.abs(p.z-q.plum) <= 20.0 { 20.0 } else { 0.0 }
+                        q.plum = p.z
+                        q.fx.push(ArenaLocal { kind: ArenaKind.Plum, x: p.x, y: p.y, z, shader: q.sprite(34), start: q.time, end: q.time+4.0 })
+                    }
+                    a.died = q.time
+                    a.death = (q.chance()*2.99).to_u64()
+                    if p.owned&1099511627776 != 0 { q.gib(p) }
+                    if local { q.facing = q3_killer(p,frame) }
+                    if local { q.actors.insert(p.id,ArenaActor { skin: q.skin(p.skin), weapon: p.weapon, death: a.death, x: p.x, y: p.y, z: p.z, yaw: p.yaw, seen: q.time }) }
+                }
+            }
+            if p.weapon != old.weapon { a.swapped = q.time }
+            if p.role != old.role && p.role&63 == 38 { a.gesture = q.time }
+            if p.health > 0 && p.flags&4 != 0 && (old.flags&4 == 0 || old.weapon != p.weapon || old.ammo > p.ammo) {
+                a.fired = q.time
+                if local { q.gun.actor = a } else { q.actors.insert(p.id,a) }
+                q.brass(p,p.weapon)
+                if p.weapon == 2 || p.weapon == 3 || p.weapon == 7 { q.bullets(p,frame,frame.tick) }
+            }
+            if local { q.gun.actor = a } else { q.actors.insert(p.id,a) }
+        }
+        for i in 0..q.shots.len() {
+            let s = q.shots[i]
+            if s.weapon > 9 { continue }
+            if q.matched(s,frame.shots,gap.to_f32()/128.0) { continue }
+            q.burst(s,frame,gap.to_f32()/128.0)
+        }
+        let born: Vec<f64> = []
+        for it in frame.items {
+            let at = q.time
+            for j in 0..q.items.len() {
+                let o = q.items[j]
+                if o.kind == it.kind && o.x == it.x && o.y == it.y && o.z == it.z { at = q.born[j]; break }
+            }
+            born.push(at)
+        }
+        q.born = move born
+    }
+    while q.born.len() < frame.items.len() { q.born.push(-9.0) }
+    q.before.clear(); q.shots.clear(); q.items.clear()
+    for p in frame.players { q.before.push(p) }
+    for s in frame.shots { q.shots.push(s) }
+    for i in frame.items { q.items.push(i) }
+    q.tick = frame.tick
+}
+
+// Crosshair five of ten, in the colour of the health behind the armor.
+fn Arena.crosshair(mut q: Arena, scene: game_host.Scene) needs { Metal } {
+    let p = scene.player
+    if p.health == 0 { return }
+    let c = q3_color(p)
+    let e = turned(q.eye.x,q.eye.y,q.eye.z,-q.eye.pitch,q.eye.yaw,0.0)
+    let tint = arena_tint((c>>16&255).to_f32()/255.0,(c>>8&255).to_f32()/255.0,(c&255).to_f32()/255.0,1.0)
+    q.billboard(q.sprite(33),e[0]+8.0*e[3],e[1]+8.0*e[4],e[2]+8.0*e[5],0.3/q.eye.projection,0.0,tint,0.0)
+}
+
+// CG_DamageBlendBlob: half a second of blood on the lens.
+fn Arena.blood(mut q: Arena) needs { Metal } {
+    let age = q.time.to_f32()-q.wound[0]
+    if age < 0.0 || age >= 0.5 || q.wound[1] == 0.0 { return }
+    let e = turned(q.eye.x,q.eye.y,q.eye.z,-q.eye.pitch,q.eye.yaw,0.0)
+    let p = [0.0f32; 3]
+    for i in 0..3u64 { p[i] = e[i]+8.0*e[3+i]-8.0*q.wound[2]*e[6+i]+8.0*q.wound[3]*e[9+i] }
+    q.billboard(q.sprite(32),p[0],p[1],p[2],q.wound[1]*3.0,0.0,arena_tint(1.0,1.0,1.0,0.784*(1.0-2.0*age)),0.0)
+}
+
+// CG_DamageFeedback: kick the view, blood on the lens, the attacker's face.
+fn Arena.feel(mut q: Arena, scene: game_host.Scene) needs { Metal } {
+    let p = scene.player
+    for s in scene.snapshot.shots {
+        if s.weapon != 63 || s.x.to_u16() != p.id { continue }
+        let stamp = 1+s.y.to_u32()
+        if stamp == q.wounded { continue }
+        q.wounded = stamp
+        if s.id != 0 && s.id != p.id { q.foe = s.id; q.foe_at = q.time }
+        if p.health == 0 { continue }
+        let kick = std.f32.clamp(s.z*(if p.health < 40 { 1.0 } else { 40.0/p.health.to_f32() }),5.0,10.0)
+        q.wound = [q.time.to_f32(),kick,0.0,0.0]
+        q.punch = [q.time.to_f32(),-kick,0.0]
+        let d = [-s.vx/256.0,-s.vy/256.0,-s.vz/256.0]
+        if d[0]*d[0]+d[1]*d[1]+d[2]*d[2] < 0.25 { continue }
+        let e = turned(0.0,0.0,0.0,-q.eye.pitch,q.eye.yaw,0.0)
+        let dot = [0.0f32; 3]
+        for i in 0..3u64 { dot[i] = d[0]*e[3+i*3]+d[1]*e[4+i*3]+d[2]*e[5+i*3] }
+        let away = std.f32.max(0.1,std.f32.sqrt(dot[0]*dot[0]+dot[1]*dot[1]))
+        q.punch = [q.time.to_f32(),-kick*dot[0],kick*dot[1]]
+        q.wound[2] = std.f32.clamp(-dot[1]/std.f32.max(0.1,dot[0]),-1.0,1.0)
+        q.wound[3] = std.f32.clamp(dot[2]/away,-1.0,1.0)
+    }
+}
+
+// CG_AddLagometerFrameInfo and CG_AddLagometerSnapshotInfo.
+fn Arena.meter(mut q: Arena, scene: game_host.Scene) {
+    if scene.snapshot.tick != q.tick && q.ready {
+        let gap = scene.snapshot.tick.wrapping_sub(q.tick)
+        for _ in 1..std.num.min(gap/4,32) { q.pings.push(-1.0) }
+        let ping = 0u32
+        for n in scene.q3_names { if n.0 == scene.player.id { ping = n.2 } }
+        q.pings.push(std.f32.max(1.0,ping.to_f32()))
+        q.heard = q.time
+    }
+    q.lag.push(((q.time-q.heard)*1000.0).to_f32()-31.25)
+    if q.lag.len() > 256 { q.lag.drop_front(128) }
+    if q.pings.len() > 256 { q.pings.drop_front(128) }
+}
+
+fn Arena.arrive(mut q: Arena, x: f32, y: f32, z: f32) {
+    q.fx.push(ArenaLocal { kind: ArenaKind.Arrive, x, y, z, start: q.time, end: q.time+0.5 })
+}
+
+fn Arena.matched(q: Arena, a: wire.GameShot, shots: [wire.GameShot], dt: f32) -> bool {
+    let speed = std.f32.sqrt(a.vx*a.vx+a.vy*a.vy+a.vz*a.vz)
+    for b in shots {
+        if b.id != a.id || b.weapon != a.weapon { continue }
+        let (x,y,z) = (b.x-a.x-a.vx*dt,b.y-a.y-a.vy*dt,b.z-a.z-a.vz*dt)
+        let room = 24.0+(if a.weapon == 4 { 2.0*speed*dt+400.0*dt*dt } else { 0.05*speed*dt })
+        if x*x+y*y+z*z < room*room { return true }
+    }
+    false
+}
+
+// A missing missile met something between two snapshots. Find the wall or the
+// player it was heading for; otherwise it burst in the open.
+fn Arena.burst(mut q: Arena, s: wire.GameShot, frame: wire.GameFrame, dt: f32) needs { Metal } {
+    let from = [s.x,s.y,s.z]
+    let reach = dt*1.5+0.02
+    let d = [s.vx*reach,s.vy*reach,s.vz*reach]
+    let (f,n) = if q.world.terrain is .Some(t) { t.q3_ray(from,d) } else { (1.0f32,[0.0f32,0.0,1.0]) }
+    let flesh = false
+    for p in frame.players {
+        if p.id == s.id { continue }
+        let hit = arena_box(from,d,p)
+        if hit < f { f = hit; flesh = true }
+    }
+    let k = if f < 1.0 { f } else { dt/reach }
+    let at = [from[0]+d[0]*k,from[1]+d[1]*k,from[2]+d[2]*k]
+    if f >= 1.0 { n = [0.0,0.0,1.0] }
+    if flesh { q.bleed(at) }
+    let open = f >= 1.0
+    q.impact(s.weapon,[at[0]+n[0]*0.125,at[1]+n[1]*0.125,at[2]+n[2]*0.125],n,flesh || open && s.weapon == 4)
+    // A fuse that ends just above the floor still scorches it.
+    if open && s.weapon == 4 { q.mark(18,[at[0],at[1],at[2]-4.0],n,64.0,1.0,1.0,1.0,false) }
+}
+
+fn Arena.people(mut q: Arena, scene: game_host.Scene) needs { Metal } {
+    let slot = 0u64
+    let me = scene.player
+    q.gun.actor.skin = me.id.to_u64()
+    for p in scene.snapshot.players {
+        if p.id == me.id && p.health > 0 {
+            // Seen only in mirrors: layer 2.
+            if !q.mirrors { continue }
+            let from = q.ents.len()
+            let a = q.actors.lookup(p.id) ?? ArenaActor { weapon: p.weapon, yaw: me.yaw, x: me.x, y: me.y, z: me.z }
+            q.player(mut a,p,Pose { x: me.x, y: me.y, z: me.z, yaw: me.yaw, pitch: me.pitch, flags: me.flags, speed: me.vx*me.vx+me.vy*me.vy },false)
+            q.actors.insert(p.id,a)
+            for i in from..q.ents.len() { q.ents[i].layer = 2 }
+            continue
+        }
+        let a = q.actors.lookup(p.id) ?? ArenaActor { weapon: p.weapon, yaw: p.yaw, x: p.x, y: p.y, z: p.z }
+        let at = Pose { x: p.x, y: p.y, z: p.z, yaw: p.yaw, pitch: p.pitch }
+        if p.health > 0 && p.flags&32 == 0 {
+            if slot < scene.players.len() && scene.players[slot].kind == 0 { at = scene.players[slot] }
+            slot += 1
+        } else if a.seen > 0.0 {
+            // Bodies and cloaked players have no display track of their own.
+            let k = std.f32.min(1.0,q.dt*24.0)
+            let far = std.f32.abs(p.x-a.x)+std.f32.abs(p.y-a.y) > 128.0
+            if !far { at.x = a.x+(p.x-a.x)*k; at.y = a.y+(p.y-a.y)*k; at.z = a.z+(p.z-a.z)*k; at.yaw = a.yaw+arena_wrap(p.yaw-a.yaw)*k }
+        }
+        let gone = p.health == 0 && p.owned&1099511627776 != 0
+        if !gone { q.player(mut a,p,at,p.health == 0) }
+        q.actors.insert(p.id,a)
+    }
+    let live = 0u64
+    let fallen = std.mem.replace(mut q.fallen,[])
+    for i in 0..fallen.len() {
+        let (p,a,at) = fallen[i]
+        let age = (q.time-at).to_f32()
+        if age > 6.5 { continue }
+        let z = p.z-std.f32.max(0.0,age-5.0)*10.0
+        q.player(mut a,p,Pose { x: p.x, y: p.y, z, yaw: p.yaw, pitch: 0.0 },true)
+        fallen[live] = (p,a,at)
+        live += 1
+    }
+    fallen.truncate(live)
+    q.fallen = move fallen
+}
+
+fn arena_item(k: u8) -> (u64,u64) {
+    match k {
+        x if x >= 1 && x <= 9 => (100+k.to_u64(),110+k.to_u64()),
+        77 => (204,254), 64 => (205,255), 78 => (206,256), 70 => (207,257), 71 => (201,251),
+        79 => (202,0), 65 => (203,0), 66 => (210,260), 67 => (211,261), 68 => (212,262), 72 => (213,263),
+        73 => (214,264), 74 => (215,265), 75 => (216,0), 76 => (217,0),
+        x if x >= 82 && x <= 89 => (140+k.to_u64(),0), _ => (0,0),
+    }
+}
+
+// CG_Item: weapons at one and a half times size, health and powerups with
+// their second model, everything bobbing on its own phase.
+fn Arena.pickups(mut q: Arena, scene: game_host.Scene) needs { Metal } {
+    let ms = (q.time*1000.0).to_u64()
+    let slow = (ms&2047).to_f32()*360.0/2048.0
+    let fast = (ms&1023).to_f32()*360.0/1024.0
+    for i in 0..scene.snapshot.items.len() {
+        let it = scene.snapshot.items[i]
+        let (first,second) = arena_item(it.kind)
+        let .Some(m) = q.models.lookup(first) else { continue }
+        let rate = 0.005+(i+72).to_f32()*0.00001
+        let z = it.z+4.0+std.f64.cos((ms+1000).to_f64()*rate.to_f64()).to_f32()*4.0
+        let health = it.kind == 64 || it.kind == 70 || it.kind == 77 || it.kind == 78
+        let power = second >= 260
+        let at = turned(it.x,it.y,z,0.0,if health { fast } else { slow },0.0)
+        let grow = std.f64.clamp(q.time-(if i < q.born.len() { q.born[i] } else { -9.0 }),0.0,1.0).to_f32()
+        let weapon = it.kind <= 9
+        if weapon { at = sized(at,1.5); at[2] += 8.0 }
+        if grow < 1.0 { at = sized(at,std.f32.max(0.01,grow)) }
+        let light = lamp(it.x,it.y,it.z)
+        q.push(ArenaEnt { model: m, at, light, tint: [1.0,1.0,1.0,1.0] })
+        if second == 0 { continue }
+        let .Some(n) = q.models.lookup(second) else { continue }
+        let b = if weapon { joined(q.tag(m,3,0,0,0.0),at) }
+            else { sized(turned(it.x,it.y,z+if power { 12.0 } else { 0.0 },0.0,-fast,0.0),std.f32.max(0.01,grow)) }
+        q.push(ArenaEnt { model: n, at: b, light })
+    }
+}
+
+fn Arena.missiles(mut q: Arena, scene: game_host.Scene) needs { Metal } {
+    let first = scene.players.len()
+    if first < scene.snapshot.shots.len() { return }
+    first -= scene.snapshot.shots.len()
+    for i in 0..q.trails.len() { q.trails[i].seen = false }
+    for i in 0..scene.snapshot.shots.len() {
+        let s = scene.snapshot.shots[i]
+        let at = scene.players[first+i]
+        if at.kind != 2 || s.weapon > 9 { continue }
+        let speed = std.f32.sqrt(s.vx*s.vx+s.vy*s.vy+s.vz*s.vz)
+        if s.weapon == 8 { q.billboard(q.sprite(29),at.x,at.y,at.z,16.0,0.0,0xffffffff,0.0); continue }
+        let .Some(m) = q.models.lookup(300+s.weapon.to_u64()) else { continue }
+        let yaw = if speed > 0.0 { std.f32.atan2(s.vy,s.vx)/DEG } else { 0.0 }
+        let pitch = if speed > 0.0 { -std.f32.atan2(s.vz,std.f32.sqrt(s.vx*s.vx+s.vy*s.vy))/DEG } else { 0.0 }
+        let spin = if speed > 1.0 { (q.time*250.0%360.0).to_f32() } else { 0.0 }
+        q.push(ArenaEnt { model: m, at: turned(at.x,at.y,at.z,pitch,yaw,spin), light: lamp(at.x,at.y,at.z) })
+        if s.weapon == 5 { q.lights.push([at.x,at.y,at.z,200.0,1.0,0.75,0.0]) }
+        if s.weapon == 4 || s.weapon == 5 { q.smoke(s,at.x,at.y,at.z) }
+    }
+    q.trails.retain { t => t.seen }
+}
+
+// One puff every fifty milliseconds of flight.
+fn Arena.smoke(mut q: Arena, s: wire.GameShot, x: f32, y: f32, z: f32) {
+    let best = q.trails.len()
+    let limit = 128.0f32*128.0
+    for i in 0..q.trails.len() {
+        let t = q.trails[i]
+        if t.seen || t.id != s.id || t.weapon != s.weapon { continue }
+        let d = (x-t.x)*(x-t.x)+(y-t.y)*(y-t.y)+(z-t.z)*(z-t.z)
+        if d < limit { best = i; limit = d }
+    }
+    if best == q.trails.len() { q.trails.push(ArenaTrail { id: s.id, weapon: s.weapon, x, y, z, next: q.time, seen: true }) }
+    let t = q.trails[best]
+    let wet = q.wet([x,y,z])
+    if wet != 0 {
+        if q.wet([t.x,t.y,t.z])&wet&32 != 0 { q.bubbles([t.x,t.y,t.z],[x,y,z],8.0) }
+        t.next = q.time
+    }
+    while t.next <= q.time && wet == 0 {
+        let k = if q.dt > 0.0 { ((q.time-t.next).to_f32()/q.dt) } else { 0.0 }
+        let p = [x+(t.x-x)*std.f32.min(1.0,k),y+(t.y-y)*std.f32.min(1.0,k),z+(t.z-z)*std.f32.min(1.0,k)]
+        if s.weapon == 5 { q.puff(ArenaKind.Trail,9,p,0.0,64.0,0.33,2.0,t.next) }
+        else { q.puff(ArenaKind.Trail,9,p,0.0,32.0,0.33,0.7,t.next) }
+        t.next += 0.05
+    }
+    t.x = x; t.y = y; t.z = z; t.seen = true
+    q.trails[best] = t
+}
+
+// CG_LightningBolt: four crossed strips and a crackling flare at the end.
+fn Arena.bolts(mut q: Arena, scene: game_host.Scene) needs { Metal } {
+    for p in scene.snapshot.players {
+        if p.weapon != 6 || p.health == 0 || p.flags&4 == 0 || p.ammo == 0 && p.id == scene.player.id { continue }
+        let local = p.id == scene.player.id
+        let a = if local { q.gun.actor } else { q.actors.lookup(p.id) ?? ArenaActor {} }
+        let e = if local { turned(q.eye.x,q.eye.y,q.eye.z,-q.eye.pitch,q.eye.yaw,0.0) }
+            else { turned(a.x,a.y,a.z+if p.flags&2 != 0 { 36.0 } else { 50.0 },-p.pitch,a.yaw,0.0) }
+        let from = [e[0]+14.0*e[3],e[1]+14.0*e[4],e[2]+14.0*e[5]]
+        let d = [768.0*e[3],768.0*e[4],768.0*e[5]]
+        let (f,n) = if q.world.terrain is .Some(t) { t.q3_ray(from,d) } else { (1.0f32,[0.0f32; 3]) }
+        let struck = false
+        for o in scene.snapshot.players {
+            if o.id == p.id || o.health == 0 { continue }
+            let hit = arena_box(from,d,o)
+            if hit < f { f = hit; struck = true }
+        }
+        let end = [from[0]+d[0]*f,from[1]+d[1]*f,from[2]+d[2]*f]
+        for i in 0..4u64 { q.beam(q.sprite(14),a.flash,end,8.0,256.0,0xffffffff,0.0,45.0*i.to_f32()+0.01) }
+        if f >= 1.0 { continue }
+        if q.models.lookup(313) is .Some(m) {
+            let at = turned(end[0]-16.0*e[3],end[1]-16.0*e[4],end[2]-16.0*e[5],q.chance()*360.0,q.chance()*360.0,q.chance()*360.0)
+            q.push(ArenaEnt { model: m, at })
+        }
+        if q.time >= q.sear {
+            q.sear = q.time+0.05
+            if struck { q.bleed(end) } else { q.mark(19,[end[0]+n[0]*0.125,end[1]+n[1]*0.125,end[2]+n[2]*0.125],n,12.0,1.0,1.0,1.0,false) }
+        }
+    }
+}
+
+/// Up to 64 dynamic lights for the world pass.
+fn q3_lights(r: Renderer) -> Vec<[f32; 7]> {
+    let out: Vec<[f32; 7]> = []
+    if r.arena is .Some(q) { for l in q.lights { if out.len() < 64 { out.push(l) } } }
+    out
+}
+
+// Which lights can reach which of the screen's 16 by 10 cells, one bit each.
+// A light is a box of half its radius sideways and all of it up and down.
+fn q3_cells(mut b: std.bytes.Bytes, lights: [[f32; 7]], eye: Pose, aspect: f32, w: f32, h: f32, on: bool) needs { Metal } {
+    while b.len() < 129*16 { b.push_u32_le(0) }
+    vector(mut b,16.0/w,10.0/h,if on && !lights.is_empty() { 1.0 } else { 0.0 },0.0)
+    let cells: [u64; 160] = [0; 160]
+    if on {
+        let a = if eye.turned { eye.axes } else { let t = turned(0.0,0.0,0.0,-eye.pitch,eye.yaw,eye.roll); [t[3],t[4],t[5],t[6],t[7],t[8],t[9],t[10],t[11]] }
+        let tall = eye.projection*4.0/3.0
+        for i in 0..std.num.min(lights.len(),64) {
+            let l = lights[i]
+            let (x0,x1,y0,y1) = (1.0f32,-1.0f32,1.0f32,-1.0f32)
+            let (near,far) = (false,false)
+            for k in 0..8u64 {
+                let d = [l[0]-eye.x+l[3]*(if k&1 == 0 { 0.5 } else { -0.5 }),l[1]-eye.y+l[3]*(if k&2 == 0 { 0.5 } else { -0.5 }),l[2]-eye.z+l[3]*(if k&4 == 0 { 1.0 } else { -1.0 })]
+                let z = d[0]*a[0]+d[1]*a[1]+d[2]*a[2]
+                if z < 1.0 { near = true; continue }
+                far = true
+                let x = -(d[0]*a[3]+d[1]*a[4]+d[2]*a[5])*tall*aspect/z
+                let y = (d[0]*a[6]+d[1]*a[7]+d[2]*a[8])*tall/z
+                x0 = std.f32.min(x0,x); x1 = std.f32.max(x1,x); y0 = std.f32.min(y0,y); y1 = std.f32.max(y1,y)
+            }
+            if !far { continue }
+            // A box around the eye can be anywhere on the screen.
+            if near { x0 = -1.0; x1 = 1.0; y0 = -1.0; y1 = 1.0 }
+            if x1 < -1.0 || x0 > 1.0 || y1 < -1.0 || y0 > 1.0 { continue }
+            let (left,right) = (q3_cell(x0*0.5+0.5,16),q3_cell(x1*0.5+0.5,16))
+            let (top,bottom) = (q3_cell(0.5-y1*0.5,10),q3_cell(0.5-y0*0.5,10))
+            for y in top..bottom+1 { for x in left..right+1 { cells[y*16+x] |= 1u64<<i } }
+        }
+    }
+    for c in cells { b.push_u32_le((c&0xffffffff).to_u32()); b.push_u32_le((c>>32).to_u32()) }
+}
+fn q3_cell(at: f32, count: u64) -> u64 { std.f32.clamp(at*count.to_f32(),0.0,count.to_f32()-1.0).to_u64() }
+
+fn q3_draw(mut r: Renderer, e: mac.Obj, aspect: f32, layer: u8, late: bool) needs { mac.Sys, Metal } {
+    let .Some(q) = std.mem.replace(mut r.arena,.None) else { return }
+    if r.lighting is .Some(light) { mac.Sys.fragment_buffer(e,light,0,2) }
+    q.flush(mut r.scratch,e,r.device,aspect,layer,late)
+    r.arena = .Some(move q)
+    // Restore what the shared passes expect.
+    let eye = r.arena_eye()
+    camera(mut r.scratch,e,eye,aspect)
+    if r.tone.len() > 0 { mac.fragment_bytes(e,r.tone,r.tone.len(),0) }
+    mac.Sys.use_pipeline(e,r.pipeline)
+    Metal.use_depth(e,r.state)
+    if r.lighting is .Some(light) {
+        mac.Sys.vertex_buffer(e,light,0,6)
+        mac.Sys.fragment_buffer(e,light,0,2)
+    }
+}
+fn Renderer.arena_eye(r: Renderer) -> Pose {
+    if r.arena is .Some(q) { return q.eye }
+    Pose { x: 0.0, y: 0.0, z: 0.0, yaw: 0.0, pitch: 0.0 }
+}
+
+// CG_Draw3DModel: a thirty degree camera looking down +X at one entity.
+fn q3_icon(mut r: Renderer, mut q: Arena, e: mac.Obj, id: u64, at: [f32; 12], x: f32, y: f32, size: f32, w: f32, h: f32) needs { mac.Sys, Metal } {
+    let .Some(m) = q.models.lookup(id) else { return }
+    if q.points[m.group].is_none() { return }
+    let scale = std.f32.min(w/640.0,h/480.0)
+    let k = 3.7320508*size*scale
+    let clip: [f32; 16] = [0.0; 16]
+    clip[1] = -k/w; clip[5] = 0.0; clip[6] = k/h
+    // Offset in clip space by the depth, so each status item owns its corner.
+    clip[0] = x*2.0*scale/w; clip[4] = -1.0+y*2.0*scale/h
+    clip[8] = 0.8; clip[11] = 0.6; clip[12] = 1.0
+    let t = ArenaEnt { model: m, at, light: [0.714,0.714,0.714,0.588,0.588,0.588,-0.4286,0.2857,0.8571] }
+    let near = 1.0f32
+    // The world's fog never reaches the status bar.
+    r.scratch.clear()
+    for _ in 0..4u64 { r.scratch.push_u32_le(0) }
+    mac.fragment_bytes(e,r.scratch,16,1)
+    q.uniforms(mut r.scratch,t,clip,[0.0,0.0,0.0],near)
+    if q.points[m.group] is .Some(points) { mac.Sys.vertex_buffer(e,points,0,0) }
+    mac.Sys.vertex_buffer(e,q.program,q.uvs,2)
+    mac.Sys.vertex_buffer(e,q.program,q.index,3)
+    for s in m.first..m.first+m.count {
+        q.surface(mut r.scratch,e,ArenaJob { ent: 0, surf: s, shader: q.count(q.table+s*20+16) },t)
+    }
+}
+
+/// Turnable portrait for the character screen: idle legs, the machinegun up.
+fn q3_portrait(mut r: Renderer, e: mac.Obj, skin: u64, yaw: f32, seconds: f32, w: f32, h: f32) -> bool needs { mac.Sys, Metal } {
+    let .Some(q) = std.mem.replace(mut r.arena,.None) else { return false }
+    if !q.worn.contains(skin) { q.worn.push(skin); let _ = (try arena_ready(mut r,mut q,[skin])).ok() }
+    let now = Metal.sky_time()-q.zero
+    q.dt = std.f64.clamp(now-q.time,0.0,0.1).to_f32()
+    q.time = now
+    q.wipe()
+    // UI_DrawPlayer: a camera at half the width of a 90 degree view, feet low.
+    q.eye = Pose { x: 0.0, y: 0.0, z: 0.0, yaw: 0.0, pitch: 0.0, projection: 1.0322864*w/h }
+    q.sides = arena_sides(q.eye,h/w); q.mirrors = false
+    let a = q.actors.lookup(0) ?? ArenaActor { weapon: 2 }
+    let p = wire.GamePlayer { id: 0, health: 100, weapon: 2, skin: skin.to_u8(), flags: 1, yaw: 180.0+yaw/DEG }
+    if a.skin != skin { a = ArenaActor { weapon: 2, skin, hips: ArenaSwing { yaw: p.yaw }, chest: ArenaSwing { yaw: p.yaw } } }
+    a.hips.yaw = p.yaw; a.chest.yaw = p.yaw
+    q.player(mut a,p,Pose { x: 53.95, y: 0.0, z: -28.0, yaw: p.yaw, pitch: 0.0 },false)
+    q.actors.insert(0,a)
+    // A white light behind the left shoulder and a red one in the lens.
+    q.lights.clear()
+    q.lights.push([-46.05,100.0,96.0,500.0,1.0,1.0,1.0]); q.lights.push([-146.05,0.0,-4.0,400.0,1.0,0.0,0.0])
+    for i in 0..q.ents.len() { q.ents[i].light = lamp(53.95,0.0,-4.0) }
+    q.illuminate()
+    q.haze = 0.0 // a picture of a character stands in no fog
+    for late in [false,true] { q.flush(mut r.scratch,e,r.device,h/w,0,late) }
+    q.haze = 1.0
+    r.arena = .Some(move q)
+    true
+}
+
+/// Sounds only the renderer knows of: debris that has just hit the ground.
+pub fn q3_noises(mut r: Renderer) -> Vec<(u8,f32,f32,f32)> {
+    if std.mem.replace(mut r.arena,.None) is .Some(q) {
+        let out = std.mem.replace(mut q.noises,[])
+        r.arena = .Some(move q)
+        return move out
+    }
+    []
+}
+
+/// CG_CalcFov under water: the two axes breathe against each other.
+fn Renderer.warp(r: Renderer, mut eye: Pose, aspect: f32) -> f32 needs { Metal } {
+    if r.arena is .Some(q) {
+        if q.wet([eye.x,eye.y,eye.z]) == 0 { return aspect }
+        let v = Metal.sin((q.time*2.5132741%6.283185307).to_f32())
+        let up = eye.projection*4.0/3.0
+        let (fx,fy) = (std.f32.atan2(1.0,up*aspect)+0.5*v*DEG,std.f32.atan2(1.0,up)-0.5*v*DEG)
+        let tall = Metal.cos(fy)/Metal.sin(fy)
+        eye.projection = tall*0.75
+        return Metal.cos(fx)/Metal.sin(fx)/tall
+    }
+    aspect
+}
+
+/// Looks from elsewhere for one pass.
+fn Renderer.look(mut r: Renderer, eye: Pose) {
+    if std.mem.replace(mut r.arena,.None) is .Some(q) { q.eye = eye; r.arena = .Some(move q) }
+}
