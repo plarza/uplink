@@ -33,6 +33,9 @@
                 url = "https://github.com/plarza/uplink/releases/download/v${release.version}/${scribe}";
                 sha256 = release.${scribe};
               }} $out/bin/uplinkd-scribe
+              # The maps as one link. Servers up to 0.7.0 take a map whose files are links for a damaged one.
+              rm -r $out/share/uplink/Games
+              ln -s ${self.packages.${system}.server}/share/uplink/Games $out/share/uplink/Games
               ln -s ${pkgs.fetchurl { name = "scribe.gguf"; url = model.url; sha256 = model.model; }} $out/share/uplink/scribe.gguf
             '';
             meta.mainProgram = "uplinkd";

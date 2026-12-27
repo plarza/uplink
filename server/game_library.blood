@@ -43,7 +43,8 @@ pub fn library_fault(roots: [str], map: u16, pack: u64) -> Option<Fault> needs {
         let at = line.find(" ") catch { _ => continue }
         let name = line[0..at]
         let size = std.num.parse_u64(line[at + 1..line.len()]) catch { _ => continue }
-        let there = if (try std.sys.Fs.stat("$root/$name")).ok() is .Some(f) { f.len } else { 0 }
+        // Through links, which is how a package manager may lay the maps out.
+        let there = if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("$root/$name"))).ok() is .Some(f) { f.len } else { 0 }
         if there != size {
             return .Some(Fault { log: "map $map: $root/$name is ${if there == 0 { "missing" } else { "damaged" }}; unpack uplinkd-games.tar.gz of this release again", say: "This server's files for this map are incomplete" })
         }

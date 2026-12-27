@@ -450,6 +450,22 @@ test "a game opens only with all its files and the player's own pack" {
     }
 }
 
+test "maps that are links to files elsewhere open" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("uplink-maps")?
+        defer t.close_quiet()
+        let dir = t.path()
+        std.sys.Fs.make_dir_all("$dir/kept")?
+        std.sys.Fs.make_dir_all("$dir/Games/5")?
+        std.sys.Fs.write("$dir/kept/collision.bin", std.bytes.of_str("1234"))?
+        std.sys.Fs.symlink("$dir/kept/collision.bin", "$dir/Games/5/collision.bin")?
+        std.sys.Fs.write("$dir/Games/pack.txt", std.bytes.of_str("00000000000000ff00\n5/collision.bin 4\n"))?
+        assert library_fault(["$dir/Games"], 5, 255).is_none()
+        std.sys.Fs.write("$dir/kept/collision.bin", std.bytes.of_str("123"))?
+        assert library_fault(["$dir/Games"], 5, 255).is_some()
+    }
+}
+
 test "game lines keep their interval and leave with whoever typed them" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Fixed } {
         let c = new_core()?
