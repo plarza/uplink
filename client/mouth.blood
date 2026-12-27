@@ -1,0 +1,216 @@
+/// One's own voice on its way out. What is not the voice is taken away, what is left is brought to an even loudness,
+/// and what the speakers play is listened for in it.
+namespace mouth
+
+/// What the net that isolates the voice takes at a time: 6.67 ms at 48 kHz. Its own delay is 14.67 ms.
+pub const HOP: u64 = 320
+/// Before each hop on its way to the mixer: how much of it is voice, and how loud the room was, in dB.
+pub const HEAD: u64 = 2
+
+pub shareable extern service Net {
+    fn load(@ptr weights: [u8], n: i32) -> i32 = "fe_init";
+    fn run(@ptr x: [f32], @ptr mut y: [f32]) = "fe_run";
+    fn reset() = "fe_reset";
+}
+
+fn power(x: [f32]) -> f32 { let sum: f32 = 0.0; for v in x { sum += v * v }; sum / std.num.max(x.len(), 1).to_f32() }
+fn db(p: f32) -> f32 { 10.0 * std.f32.log10(std.f32.max(p, 0.000000001)) }
+
+// ---- Any rate to 48 kHz ----
+
+priv const TAPS: u64 = 32
+priv const PHASES: u64 = 512
+/// Turns a microphone's own rate into 48 kHz. macOS does not do that for a microphone opened by itself.
+pub struct Rate { from: u64, table: Vec<f32>, held: Vec<f32>, at: f64 }
+pub fn Rate.new(from: u64) -> Rate {
+    let table: Vec<f32> = Vec.with_capacity((PHASES + 1) * TAPS)
+    // Nothing above half of the lower of the two rates.
+    let cut = std.f64.min(1.0, 48000.0 / from.to_f64()) * 0.95
+    for p in 0..PHASES + 1 {
+        let first = table.len()
+        let sum: f64 = 0.0
+        for k in 0..TAPS {
+            let t = k.to_f64() - (TAPS / 2 - 1).to_f64() - p.to_f64() / PHASES.to_f64()
+            let x = 3.141592653589793 * t * cut
+            let s = if std.f64.abs(x) < 0.000001 { 1.0 } else { std.f64.sin(x) / x }
+            let w = 0.5 + 0.5 * std.f64.cos(3.141592653589793 * std.f64.clamp(t / (TAPS / 2).to_f64(), -1.0, 1.0))
+            table.push((s * w).to_f32())
+            sum += s * w
+        }
+        for k in 0..TAPS { table[first + k] /= sum.to_f32() }
+    }
+    Rate { from, table, held: Vec.filled(TAPS, 0.0f32), at: 0.0 }
+}
+pub fn Rate.turn(mut r: Rate, x: [f32], mut out: Vec<f32>) {
+    if r.from == 48000 { for v in x { out.push(v) }; return }
+    for v in x { r.held.push(v) }
+    let step = r.from.to_f64() / 48000.0
+    while r.at.to_u64() + TAPS <= r.held.len() {
+        let i = r.at.to_u64()
+        let f = (r.at - i.to_f64()) * PHASES.to_f64()
+        let p = f.to_u64()
+        let g = (f - p.to_f64()).to_f32()
+        let y: f32 = 0.0
+        for k in 0..TAPS { y += r.held[i + k] * (r.table[p * TAPS + k] * (1.0 - g) + r.table[(p + 1) * TAPS + k] * g) }
+        out.push(y)
+        r.at += step
+    }
+    let gone = std.num.min(r.at.to_u64(), r.held.len())
+    r.held.drop_front(gone)
+    r.at -= gone.to_f64()
+}
+
+// ---- Loudness ----
+
+/// How loud a voice is made, in dB, and how far it may be raised and lowered for that.
+priv const EVEN: f32 = -20.0
+priv const UP: f32 = 30.0
+priv const DOWN: f32 = -12.0
+/// Raises a quiet voice and lowers a loud one. It learns from speech alone, so a silent room is never turned up.
+pub struct Even { pub gain: f32, loud: f32, heard: u64 }
+pub fn Even.new() -> Even { Even { gain: 0.0, loud: 0.0, heard: 0 } }
+pub fn Even.turn(mut e: Even, mut x: [f32], voiced: bool, on: bool) {
+    let was = e.gain
+    if !on { e.gain = 0.0 } else if voiced {
+        let p = power(x)
+        // The first half second settles it quickly.
+        let new = e.heard < 75
+        if e.heard == 0 { e.loud = p }
+        e.heard += 1
+        // The quiet ends of words say nothing about how loud someone speaks.
+        if p > e.loud * 0.1 { e.loud += (p - e.loud) * (if new { 0.0625 } else { 0.0078125 }) } else { e.loud *= 0.998 }
+        let want = std.f32.clamp(EVEN - db(e.loud), DOWN, UP)
+        let step: f32 = if new { 1.0 } else { 0.0625 }
+        e.gain += std.f32.clamp(want - e.gain, -4.0 * step, step)
+    }
+    if was == 0.0 && e.gain == 0.0 { return }
+    let (a, b) = (std.f32.pow(10.0, was / 20.0), std.f32.pow(10.0, e.gain / 20.0))
+    let n = x.len().to_f32()
+    for i in 0..x.len() {
+        let y = x[i] * (a + (b - a) * i.to_f32() / n)
+        // Rounded off rather than cut.
+        x[i] = if y > 0.8 { 0.8 + 0.2 * std.f32.tanh((y - 0.8) * 5.0) } else if y < -0.8 { -0.8 + 0.2 * std.f32.tanh((y + 0.8) * 5.0) } else { y }
+    }
+}
+
+// ---- Echo ----
+
+/// Slots of ten milliseconds: what is compared, and how much later an echo can come.
+priv const SPAN: u64 = 256
+priv const LAG: u64 = 48
+priv const ROOM: u64 = 512
+/// Notices that the microphone hears the speakers: the two then grow loud and quiet together, one a little behind.
+/// Headphones never do that, so whoever wears them is spared the 48 ms macOS takes to remove an echo.
+pub struct Guard { out: Vec<f32>, mic: Vec<f32>, checked: u64, lag: u64, hits: u64 }
+pub fn Guard.new() -> Guard { Guard { out: Vec.filled(ROOM, -70.0f32), mic: Vec.filled(ROOM, -70.0f32), checked: 0, lag: 0, hits: 0 } }
+pub fn Guard.clear(mut g: Guard) { g = Guard.new() }
+/// What was played, or heard, in the slot `at`. The slot ahead is emptied, so that nothing old is left in it.
+pub fn Guard.note(mut g: Guard, at: u64, played: bool, level: f32) {
+    let l = std.f32.max(level, -70.0)
+    if played { g.out[at % ROOM] = std.f32.max(g.out[at % ROOM], l); for n in 1..4u64 { g.out[(at + n) % ROOM] = -70.0 } }
+    else { g.mic[at % ROOM] = std.f32.max(g.mic[at % ROOM], l); for n in 1..4u64 { g.mic[(at + n) % ROOM] = -70.0 } }
+}
+/// How alike the two are at best, and at which lag. Nothing when too little was played to tell.
+fn Guard.alike(g: Guard, at: u64) -> Option<(f32, u64)> {
+    let loud: u64 = 0
+    for t in 0..SPAN { if g.out[(at - LAG - t) % ROOM] > -45.0 { loud += 1 } }
+    if loud < SPAN / 4 || loud > SPAN * 15 / 16 { return .None }
+    let best = (0.0f32, 0u64)
+    let n = SPAN.to_f32()
+    for lag in 0..LAG {
+        let (sx, sy, xx, yy, xy) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+        for t in 0..SPAN {
+            let x = g.out[(at - 2 - t - lag) % ROOM] + 45.0
+            let y = g.mic[(at - 2 - t) % ROOM] + 45.0
+            sx += x; sy += y; xx += x * x; yy += y * y; xy += x * y
+        }
+        let (vx, vy) = (xx / n - sx * sx / (n * n), yy / n - sy * sy / (n * n))
+        if vy < 4.0 { continue }
+        let c = (xy / n - sx * sy / (n * n)) / std.f32.sqrt(vx * vy)
+        if c > best.0 { best = (c, lag) }
+    }
+    .Some(best)
+}
+/// Whether there is an echo, looked at about once a second. It has to be there three times running, equally late, or twice when it is plain.
+pub fn Guard.echo(mut g: Guard, at: u64) -> bool {
+    if at < ROOM || at < g.checked + 128 { return false }
+    g.checked = at
+    let .Some((c, lag)) = g.alike(at) else { return false }
+    if c < 0.7 { g.hits = 0; return false }
+    let near = if lag > g.lag { lag - g.lag } else { g.lag - lag }
+    // One that is plain counts twice.
+    let much: u64 = if c > 0.85 { 2 } else { 1 }
+    g.hits = if near > 3 { much } else { g.hits + much }
+    g.lag = lag
+    g.hits >= 3
+}
+
+// ---- The thread ----
+
+/// What the mixer wants done, in the ring's `on`: isolate the voice, even out its loudness.
+pub const ISOLATE: u64 = 1
+pub const LEVEL: u64 = 2
+pub const DONE: u64 = 4
+
+/// The way from the microphone to the voice.
+/// The net reads its weights where they are, so they are kept with it.
+pub struct Mouth { weights: Vec<u8>, able: bool, isolating: bool, rate: Rate, wide: Vec<f32>, even: Even, late: (f32, f32), floor: f32 }
+pub fn Mouth.new(move weights: Vec<u8>) -> Mouth needs { Net } {
+    let able = !weights.is_empty() && Net.load(weights, weights.len().to_i32()) == 0
+    Mouth { weights: move weights, able, isolating: false, rate: Rate.new(48000), wide: [], even: Even.new(), late: (0.0, 0.0), floor: 0.000001 }
+}
+/// Sets it up for a microphone that gives `from` samples a second.
+pub fn Mouth.set(mut m: Mouth, from: u64, isolate: bool) needs { Net } {
+    if from != m.rate.from { m.rate = Rate.new(from); m.wide.clear() }
+    if (isolate && m.able) != m.isolating { m.isolating = !m.isolating; if m.isolating { Net.reset() } }
+}
+pub fn Mouth.hear(mut m: Mouth, x: [f32]) { m.rate.turn(x, mut m.wide) }
+/// The next hop with its head, when there is enough for one.
+pub fn Mouth.next(mut m: Mouth, mut sent: Vec<f32>, level: bool) -> bool needs { Net } {
+    if m.wide.len() < HOP { return false }
+    let hop: Vec<f32> = Vec.with_capacity(HOP)
+    for i in 0..HOP { hop.push(m.wide[i]) }
+    m.wide.drop_front(HOP)
+    let room = power(hop)
+    let share: f32 = 1.0
+    let voiced = false
+    if m.isolating {
+        let clean: Vec<f32> = Vec.filled(HOP, 0.0f32)
+        Net.run(hop, mut clean)
+        hop = move clean
+        // The voice comes out of the net two hops after it went in.
+        let p = power(hop)
+        share = std.f32.min(p / std.f32.max(std.f32.max(m.late.0, m.late.1), 0.000000001), 1.0)
+        voiced = share > 0.125 && p > 0.000001
+    } else {
+        // Without the net, speech is what stands well above the room.
+        m.floor = if room < m.floor { std.f32.max(room, 0.0000000001) } else { m.floor * 1.001 }
+        voiced = room > m.floor * 16.0 && room > 0.000001
+    }
+    m.late = (room, m.late.0)
+    m.even.turn(mut hop, voiced, level)
+    sent[0] = if voiced { share } else { 0.0 }
+    sent[1] = db(room)
+    for i in 0..HOP { sent[HEAD + i] = hop[i] }
+    true
+}
+
+/// Takes the room from the microphone's ring and puts the voice in `out`, away from the mixer: whatever this takes,
+/// what others say is never late for it.
+pub fn run(raw: std.sync.Shared<audio.Ring>, out: std.sync.Shared<audio.Ring>, bell: mac.Obj, mixer: mac.Obj, weights: str) needs { Net, mac.Low, audio.Core, std.sys.Fs } {
+    audio.real_time(2048)
+    let net: Vec<u8> = std.sys.Fs.read(weights) catch { _ => Vec.new() }
+    let m = Mouth.new(move net)
+    let piece: Vec<f32> = Vec.filled(64, 0.0f32)
+    let sent: Vec<f32> = Vec.filled(HOP + HEAD, 0.0f32)
+    loop {
+        let _ = mac.Low.wait(bell, std.u64.MAX)
+        let want = raw.with({ r => r.speech.on.load(.Acquire) })
+        if want & DONE != 0 { return }
+        m.set(raw.with({ r => r.rate.load(.Acquire) }), want & ISOLATE != 0)
+        while raw.with({ r => r.pull(mut piece) }) { m.hear(piece) }
+        let rang = false
+        while m.next(mut sent, want & LEVEL != 0) { out.with({ r => r.push(sent) }); rang = true }
+        if rang { let _ = mac.Low.signal(mixer) }
+    }
+}

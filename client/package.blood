@@ -7,7 +7,7 @@ Package {
         symbols: ["*", "@indirect", "_Block_copy"]
         macos: Link {
             frameworks: ["AppKit", "AudioToolbox", "AVFoundation", "Carbon", "CoreAudio", "CoreGraphics", "CoreMedia", "CoreText", "CoreVideo", "GameController", "ImageIO", "Metal", "QuartzCore", "ScreenCaptureKit", "VideoToolbox"]
-            libs: ["opus", "compression"]
+            libs: ["opus", "isolation", "compression"]
             lib_dirs: ["lib"]
         }
     }

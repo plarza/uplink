@@ -323,11 +323,13 @@ fn settings(mut k: kit.Kit, mut a: App, mut s: Sheet, b: gfx.Box) needs { mac.Sy
                 if key.is_empty() { tag(mut k, "Shortcut: none", px, ly + 14.0); if k.button("key", gfx.box(px + 130.0, ly, 110.0, 28.0), "Set Key...", true) { s.n[0] = 3; s.n[2] = 0 } }
                 else { tag(mut k, "Shortcut: $key", px, ly + 14.0) }
             }
-            let oy = ly + 92.0
-            let e = c.echo
-            if k.check("echo", px, oy, "Echo cancellation and noise removal", mut e, true) { c.echo = e; set = true }
+            let oy = ly + 70.0
+            let v = c.clean
+            if k.check("clean", px, oy, "Voice isolation", mut v, true) { c.clean = v; set = true }
             let g = c.gain
-            if k.check("gain", px, oy + 27.0, "Automatic gain", mut g, c.echo) { c.gain = g; set = true }
+            if k.check("gain", px, oy + 27.0, "Automatic gain", mut g, true) { c.gain = g; set = true }
+            let e = c.echo
+            if k.check("echo", px, oy + 54.0, "Echo cancellation when the speakers can be heard", mut e, true) { c.echo = e; set = true }
             if set { let d = a.set.mic.device.clone(); a.set.mic = c; a.set.mic.device = d }
         }
         2 => {

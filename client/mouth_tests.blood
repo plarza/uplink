@@ -1,0 +1,66 @@
+namespace mouth
+
+/// Something with the ups and downs of talk: words of a tenth to half a second with pauses between them.
+priv fn talk(n: u64, seed: u64) -> Vec<f32> {
+    let r = std.rand.seeded(seed)
+    let out: Vec<f32> = []
+    while out.len() < n {
+        let level = -34.0 + r.below(18).to_f32()
+        for _ in 0..10 + r.below(40) { out.push(level + r.below(8).to_f32() - 4.0) }
+        for _ in 0..4 + r.below(30) { out.push(-70.0) }
+    }
+    out
+}
+
+test "an echo is noticed, and only an echo" {
+    let theirs = talk(4096, 3)
+    let mine = talk(4096, 11)
+    // What the microphone hears besides the room: nothing, someone here talking, the speakers, or both.
+    for (echo, me, expected) in [(false, false, false), (false, true, false), (true, false, true), (true, true, true)] {
+        let g = Guard.new()
+        let found = false
+        for t in 0..4096u64 {
+            let at = 100000 + t
+            g.note(at, true, theirs[t])
+            let room: f32 = -58.0
+            // Someone here talks a third of the time.
+            if me && t / 512 % 3 == 0 { room = std.f32.max(room, mine[t] + 6.0) }
+            if echo && t >= 14 { room = std.f32.max(room, theirs[t - 14] - 12.0) }
+            g.note(at, false, room)
+            found = g.echo(at) || found
+        }
+        assert found == expected
+    }
+}
+
+test "a quiet voice and a loud one come out alike, and a silent room is left alone" {
+    for level in [0.004f32, 0.03, 0.4] {
+        let e = Even.new()
+        let last: f32 = 0.0
+        for h in 0..600u64 {
+            let x: Vec<f32> = Vec.with_capacity(HOP)
+            for i in 0..HOP { x.push(level * 1.414 * std.f32.sin((h * HOP + i).to_f32() % 48000.0 * 0.0314159265)) }
+            e.turn(mut x, true, true)
+            for v in x { assert v <= 1.0 && v >= -1.0 }
+            last = db(power(x))
+        }
+        assert std.f32.abs(last - EVEN) < 2.0
+    }
+    let e = Even.new()
+    for _ in 0..600u64 { let x: Vec<f32> = Vec.filled(HOP, 0.001f32); e.turn(mut x, false, true) }
+    assert e.gain == 0.0
+}
+
+test "a microphone at any rate gives the same tone at 48 kHz" {
+    for from in [16000u64, 24000, 44100, 48000, 96000] {
+        let r = Rate.new(from)
+        let out: Vec<f32> = []
+        for p in 0..from / 64 { let x: Vec<f32> = []; for i in 0..64u64 { x.push(std.f64.sin((p * 64 + i).to_f64() * 6.283185307179586 * 1000.0 / from.to_f64()).to_f32()) }; r.turn(x, mut out) }
+        assert out.len() > 47000 && out.len() < 48016
+        // How much of the last half second is that tone, by its two halves.
+        let (s, c, all) = (0.0f64, 0.0f64, 0.0f64)
+        for i in out.len() - 24000..out.len() { let t = i.to_f64() * 6.283185307179586 / 48.0; let v = out[i].to_f64(); s += v * std.f64.sin(t); c += v * std.f64.cos(t); all += v * v }
+        let tone = 2.0 * (s * s + c * c) / 24000.0
+        assert all - tone < all * 0.0001 && std.f64.abs(all / 12000.0 - 1.0) < 0.01
+    }
+}

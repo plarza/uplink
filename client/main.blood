@@ -2,7 +2,7 @@
 namespace uplink
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, net.Sock, std.tasks.PoolTasks, std.Unsafe, mac.Sys, mac.Kit, mac.Low, stage.Notes, video.Cap, video.Free, photo.Img, audio.Core, voice.Opus, net.Wake.Live, trial.Exit, gamerender.Metal, gamerender.Timing } {
+    provide { std.sys.Host, net.Sock, std.tasks.PoolTasks, std.Unsafe, mac.Sys, mac.Kit, mac.Low, stage.Notes, video.Cap, video.Free, photo.Img, audio.Core, voice.Opus, mouth.Net, net.Wake.Live, trial.Exit, gamerender.Metal, gamerender.Timing } {
         let args = std.os.args()
         if args.len() > 0 && args[0] == "--version" { std.sys.Stdio.eprintln("Uplink ${wire.RELEASE}"); return 0 }
         if args.len() > 0 && args[0].starts_with("--") && args[0] != "--shoot" { std.sys.Stdio.eprintln("uplink: unknown argument: ${args[0]}"); return 2 }
@@ -15,7 +15,7 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn start(open: str) needs { std.sys.Process, std.tasks.Tasks, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, net.Sock, std.Unsafe, mac.Sys, mac.Kit, mac.Low, stage.Notes, video.Cap, video.Free, photo.Img, audio.Core, voice.Opus, net.Wake, trial.Exit, gamerender.Metal, gamerender.Timing } fails { wire.Bad } {
+priv fn start(open: str) needs { std.sys.Process, std.tasks.Tasks, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, net.Sock, std.Unsafe, mac.Sys, mac.Kit, mac.Low, stage.Notes, video.Cap, video.Free, photo.Img, audio.Core, voice.Opus, mouth.Net, net.Wake, trial.Exit, gamerender.Metal, gamerender.Timing } fails { wire.Bad } {
     let events = std.sync.Channel.new<stage.Ev>(0)
     let jobs = std.sync.Channel.new<stage.Do>(0)
     let nets = std.sync.Channel.new<net.Order>(0)
@@ -24,10 +24,9 @@ priv fn start(open: str) needs { std.sys.Process, std.tasks.Tasks, std.sys.Env, 
     let videos = std.sync.Channel.new<video.Order>(0)
     let packs = std.sync.Channel.new<u64>(8)
     let checks = std.sync.Channel.new<update.Order>(0)
-    let (frame, audio_bell, video_bell) = (mac.Low.semaphore(0), mac.Low.semaphore(0), mac.Low.semaphore(0))
+    let (frame, audio_bell, video_bell, mouth_bell) = (mac.Low.semaphore(0), mac.Low.semaphore(0), mac.Low.semaphore(0), mac.Low.semaphore(0))
     let near = if mac.Sys.resources(mac.Sys.bundle(mac.Sys.c_bundle())) is .Some(r) { mac.read_text(r) } else { "client/res" }
     let res = std.sys.Env.var("UPLINK_RES") ?? near
-    let sounds = "$res/sounds.z"
     let home = home_dir()
     let first = open.clone()
     let user = std.sys.Env.var("USER") ?? "UplinkUser"
@@ -44,9 +43,9 @@ priv fn start(open: str) needs { std.sys.Process, std.tasks.Tasks, std.sys.Env, 
     scope {
         let t0 = fork { let l = net.Lines { orders: receiver(nets), audio: audios.sink(), video: videos.sink(), audio_bell, video_bell }; let b = bells.sink(); net.run(l, b); std.sync.Sink.release(move b); l.close() }
         let t1 = fork { let (o, n, b) = (receiver(looks), nets.sink(), bell(bells)); net.lookup(o, n, b); std.sync.Receiver.release(move o); std.sync.Sink.release(move n); net.drop_bell(move b) }
-        let t2 = fork { let l = audio.Lines { orders: receiver(audios), net: nets.sink(), bell: audio_bell, waker: bell(bells) }; let (m, e) = (mic.share(), ears.share()); audio.run(l, m, e, sounds, hidden); std.sync.Shared.release(move m); std.sync.Shared.release(move e); l.close() }
+        let t2 = fork { let l = audio.Lines { orders: receiver(audios), net: nets.sink(), bell: audio_bell, mouth_bell, waker: bell(bells) }; let (m, e) = (mic.share(), ears.share()); audio.run(l, m, e, res, hidden); std.sync.Shared.release(move m); std.sync.Shared.release(move e); l.close() }
         let t3 = fork { let l = video.Lines { orders: receiver(videos), net: nets.sink(), bell: video_bell, waker: bell(bells) }; video.run(l, hidden); l.close() }
-        let t5 = fork { if hidden { let (m, e) = (mic.share(), ears.share()); audio.pretend(m, e, audio_bell); std.sync.Shared.release(move m); std.sync.Shared.release(move e) } }
+        let t5 = fork { if hidden { let (m, e) = (mic.share(), ears.share()); audio.pretend(m, e, audio_bell, mouth_bell); std.sync.Shared.release(move m); std.sync.Shared.release(move e) } }
         let t4 = fork { let l = Lines { events: receiver(events), desk: stage.Desk { jobs: jobs.sink(), frame, hidden }, net: nets.sink(), look: looks.sink(), audio: audios.sink(), audio_bell, video: videos.sink(), video_bell, waker: bell(bells), res: res.clone(), home: home.clone(), open: first.clone(), user: user.clone(), checks: checks.sink(), packs: packs.sink(), app: app.clone() }; ui(l); l.close() }
         let downloads = fork {
             let o = receiver(packs)
@@ -82,6 +81,6 @@ priv fn start(open: str) needs { std.sys.Process, std.tasks.Tasks, std.sys.Env, 
     std.sync.Channel.release(move packs)
     std.sync.Channel.release(move checks)
 }
-priv fn receiver<T: std.Portable>(c: std.sync.Channel<T>) -> std.sync.Receiver<T> { std.sync.Channel.with_receiver<T, std.sync.Receiver<T>>(c, { r => r.share() }) }
+pub fn receiver<T: std.Portable>(c: std.sync.Channel<T>) -> std.sync.Receiver<T> { std.sync.Channel.with_receiver<T, std.sync.Receiver<T>>(c, { r => r.share() }) }
 /// The network thread makes these first thing.
 priv fn bell(c: std.sync.Channel<net.Bell>) -> net.Bell { loop { if (try c.recv()).ok() is .Some(b) { return b } } }

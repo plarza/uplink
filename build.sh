@@ -9,6 +9,7 @@ if [ "${1:-}" = packs ]; then
     exec uv run --with numpy==2.5.5 --with pillow==13.0.0 --with embreex==4.4.0.post1 python games/packs.py "$@"
 fi
 scripts/opus.sh
+scripts/isolation.sh
 version=$(cat VERSION)
 build=$(git rev-list --count HEAD 2>/dev/null || echo 1)
 mkdir -p dist
@@ -20,7 +21,7 @@ blood build uplink.main -o "$app/MacOS/Uplink"
 if xcrun -f metal >/dev/null 2>&1; then
     python3 scripts/game-shaders.py "$app/Resources/arena.metallib"
 fi
-cp client/res/art.z client/res/sounds.z assets/Uplink.icns "$app/Resources/"
+cp client/res/art.z client/res/sounds.z client/lib/voice.q8 assets/Uplink.icns "$app/Resources/"
 # Fun data is fetched as a single archive from the pinned release on first selection.
 cat > "$app/Info.plist" <<P
 <?xml version="1.0" encoding="UTF-8"?>

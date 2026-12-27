@@ -40,6 +40,8 @@ pub enum News {
     Me { talking: bool }
     Level { db: f32 }
     Speaks { conn: u32, who: u16, on: bool }
+    /// These speakers can be heard by the microphone.
+    Aloud { uid: str }
     /// What is wrong with the microphone or, without `mic`, with the speakers. Empty is that all is well again.
     Problem { mic: bool, why: str }
 }
@@ -47,10 +49,12 @@ pub enum News {
 // ---- Rings ----
 
 /// Numbers passed from one thread to another without either ever waiting.
-struct Samples { head: std.sync.Atomic<u64>, tail: std.sync.Atomic<u64>, last: std.sync.Atomic<u64>, asked: std.sync.Atomic<u64>, on: std.sync.Atomic<u64>, data: Vec<std.sync.Atomic<u32>> }
+pub struct Samples { head: std.sync.Atomic<u64>, tail: std.sync.Atomic<u64>, last: std.sync.Atomic<u64>, asked: std.sync.Atomic<u64>, pub on: std.sync.Atomic<u64>, data: Vec<std.sync.Atomic<u32>> }
 priv const SIZE: u64 = 32768
-pub struct Ring { speech: Samples, game: Samples }
-pub fn Ring.new() -> Ring { Ring { speech: Samples.new(), game: Samples.new() } }
+/// `owner` is the open device that may use it, by number, and `rate` how many samples a second a microphone gives.
+/// The next device starts while the last one still plays, says in `ready` that it runs, and takes over in one step.
+pub struct Ring { pub speech: Samples, game: Samples, owner: std.sync.Atomic<u64>, ready: std.sync.Atomic<u64>, pub rate: std.sync.Atomic<u64> }
+pub fn Ring.new() -> Ring { Ring { speech: Samples.new(), game: Samples.new(), owner: std.sync.Atomic.new(0u64), ready: std.sync.Atomic.new(0u64), rate: std.sync.Atomic.new(48000u64) } }
 fn Samples.new() -> Samples { Samples { head: std.sync.Atomic.new(0u64), tail: std.sync.Atomic.new(0u64), last: std.sync.Atomic.new(0u64), asked: std.sync.Atomic.new(0u64), on: std.sync.Atomic.new(0u64), data: std.Vec.zeroed_atomic_u32(SIZE) } }
 /// How far ahead of the speakers sound is kept, beside what they take at once, and how much is put together at a time.
 priv const AHEAD: u64 = 192
@@ -61,9 +65,15 @@ fn Ring.low(r: Ring) -> bool {
     (r.speech.asked.load(.Relaxed) != 0 && r.count() / 2 < need) ||
         (r.game.asked.load(.Relaxed) != 0 && r.game.count() / 2 < need)
 }
+/// Whether the device `id` may use this ring. One that may not yet says that it is there.
+fn Ring.mine(r: Ring, id: u64) -> bool {
+    if r.owner.load(.Acquire) == id { return true }
+    r.ready.store(id, .Release)
+    false
+}
 fn Ring.count(r: Ring) -> u64 { r.speech.count() }
-fn Ring.push(r: Ring, x: [f32]) { r.speech.push(x) }
-fn Ring.pull(r: Ring, mut x: [f32]) -> bool { r.speech.pull(mut x) }
+pub fn Ring.push(r: Ring, x: [f32]) { r.speech.push(x) }
+pub fn Ring.pull(r: Ring, mut x: [f32]) -> bool { r.speech.pull(mut x) }
 fn Samples.count(r: Samples) -> u64 { r.head.load(.Acquire) - r.tail.load(.Acquire) }
 fn Samples.push(r: Samples, x: [f32]) {
     let h = r.head.load(.Relaxed)
@@ -140,21 +150,22 @@ pub shareable extern service Core {
     @c_symbol("uplink_play") fn f_play() -> std.ffi.CFn<fn(u64, u64, u64, u32, u32, u64) -> i32>;
 }
 /// Runs this thread as Core Audio runs its own: ahead of everything timeshared, however busy the Mac or a match is.
-/// It promises 1.024 ms of work, done within 4.096 ms of being woken; what is held ahead of the speakers lasts 6.7 ms.
-fn real_time() needs { Core } {
+/// It promises `work` microseconds of work, done within 4.096 ms of being woken; what is held ahead of the speakers
+/// lasts 6.7 ms. A thread that breaks its promise is put back among the others, so it is not made small.
+pub fn real_time(work: u64) needs { Core } {
     let _ = Core.hurry(0x21, 0)
     let base = Timebase { numer: 1, denom: 1 }
     let _ = Core.timebase(mut base)
     let us = 1000 * base.denom.to_u64()
     let to = base.numer.to_u64()
-    let rule: Vec<u32> = [(4096 * us / to).to_u32(), (1024 * us / to).to_u32(), (4096 * us / to).to_u32(), 1]
+    let rule: Vec<u32> = [(4096 * us / to).to_u32(), (work * us / to).to_u32(), (4096 * us / to).to_u32(), 1]
     let _ = Core.promise(Core.this_thread(), 2, rule, 4)
 }
 priv fn four(s: str) -> u32 { s.byte(0).to_u32() << 24 | s.byte(1).to_u32() << 16 | s.byte(2).to_u32() << 8 | s.byte(3).to_u32() }
 
 /// What the microphone's callback needs: the unit, a list with one buffer, and where to put what it hears.
-priv struct Hears { unit: u64, list: std.ffi.MutPtr<u64>, room: std.ffi.MutPtr<f32>, ring: std.sync.Shared<Ring>, bell: mac.Obj, work: Vec<f32> }
-priv struct Says { ring: std.sync.Shared<Ring>, bell: mac.Obj, work: Vec<f32> }
+priv struct Hears { id: u64, unit: u64, list: std.ffi.MutPtr<u64>, room: std.ffi.MutPtr<f32>, ring: std.sync.Shared<Ring>, bell: mac.Obj, work: Vec<f32> }
+priv struct Says { id: u64, ring: std.sync.Shared<Ring>, bell: mac.Obj, work: Vec<f32> }
 
 @c_fn("uplink_heard")
 pub fn on_heard(ctx: u64, flags: u64, time: u64, bus: u32, n: u32, none: u64) -> i32 {
@@ -163,10 +174,10 @@ pub fn on_heard(ctx: u64, flags: u64, time: u64, bus: u32, n: u32, none: u64) ->
             if n <= 4096 {
                 // One buffer, one channel: its size goes in the second half of the second word.
                 h.list.write_at(1, (n * 4).to_u64() << 32 | 1)
-                if Core.render(h.unit, flags, time, 1, n, h.list.raw()) == 0 {
+                if Core.render(h.unit, flags, time, 1, n, h.list.raw()) == 0 && mine(h.ring, h.id) {
                     for i in 0..n.to_u64() { h.work[i] = h.room.read_at(i) }
                     push_ring(h.ring, h.work.view_of()[0..n.to_u64()])
-                    if h.ring.with({ q => q.count() >= voice.FRAME }) { let _ = mac.Low.signal(h.bell) }
+                    let _ = mac.Low.signal(h.bell)
                 }
             }
         })
@@ -179,7 +190,7 @@ pub fn on_play(ctx: u64, flags: u64, time: u64, bus: u32, n: u32, list: u64) -> 
         let out = std.ffi.MutPtr.from_raw<f32>(std.ffi.Ptr.from_raw<u64>(list + 16).read())
         let count = n.to_u64() * 2
         let done = std.hot.try_with_box_mut<Says, bool>(ctx, { mut s =>
-            if count > s.work.len() { false } else {
+            if count > s.work.len() || !mine(s.ring, s.id) { false } else {
                 let ready = pull_ring(s.ring, mut s.work, count, n.to_u64())
                 let ok = blend_ring(s.ring, mut s.work, count, ready)
                 if ok { for i in 0..count { out.write_at(i, s.work[i]) } }
@@ -195,6 +206,7 @@ fn blend_ring(r: std.sync.Shared<Ring>, mut x: Vec<f32>, n: u64, ready: bool) ->
     let d = x.slice_mut(0, n)
     r.with({ q => q.blend(mut d, ready) })
 }
+fn mine(r: std.sync.Shared<Ring>, id: u64) -> bool { r.with({ q => q.mine(id) }) }
 fn push_ring(r: std.sync.Shared<Ring>, x: [f32]) { r.with({ q => q.push(x) }) }
 fn pull_ring(r: std.sync.Shared<Ring>, mut x: Vec<f32>, n: u64, frames: u64) -> bool {
     let d = x.slice_mut(0, n)
@@ -255,8 +267,15 @@ priv fn device_id(uid: str, hears: bool) -> u32 needs { Core, mac.Sys } {
     word(1, address(if hears { "dIn " } else { "dOut" }, "glob"))
 }
 
+/// What it is plugged in by: `bltn`, `usb `, `blue`, `hdmi`...
+priv fn rate_of(id: u32) -> u64 needs { Core } { let n = Word { v: 8 }; let out: [u32; 2] = [0, 0]; if Core.get_words(id, address("nsrt", "glob"), 0, 0, mut n, mut out) != 0 { return 48000 }; let f = std.f64.from_bits(out[1].to_u64() << 32 | out[0].to_u64()); if f < 8000.0 || f > 384000.0 { 48000 } else { f.to_u64() } }
+/// Whether a microphone in the room would hear it. Headphones that cannot be told from a loudspeaker are taken for
+/// headphones, and the echo guard notices when that is wrong.
+fn aloud(plug: u32, source: u32) -> bool { if plug == four("bltn") { source != four("hdpn") } else { plug == four("hdmi") || plug == four("dprt") || plug == four("airp") } }
+priv fn loudspeaker(id: u32) -> bool needs { Core } { aloud(word(id, address("tran", "glob")), word(id, address("ssrc", "outp"))) }
+
 /// The open devices.
-priv struct Gear { units: Vec<mac.Obj>, boxes: Vec<u64>, hear: u32, say: u32, voice: bool }
+priv struct Gear { id: u64, rate: u64, units: Vec<mac.Obj>, boxes: Vec<u64>, hear: u32, say: u32, voice: bool }
 
 priv fn shut(mut g: Gear) needs { Core } {
     for u in g.units { let _ = Core.stop(u); let _ = Core.undo(u); let _ = Core.drop(u) }
@@ -275,11 +294,15 @@ priv fn unit(sub: str) -> Option<mac.Obj> needs { Core } {
 }
 
 /// Opens what is needed: with voice processing one unit does both, otherwise each device has its own.
-priv fn open(want_mic: bool, cap: uplink.Capture, play: uplink.Playback, mic: std.sync.Shared<Ring>, ears: std.sync.Shared<Ring>, bell: mac.Obj) -> Result<Gear, str> needs { Core, mac.Sys, std.Unsafe } {
-    let g = Gear { units: [], boxes: [], hear: if want_mic { device_id(cap.device, true) } else { 0 }, say: device_id(play.device, false), voice: want_mic && cap.echo }
+/// Voice processing takes an echo away and 48 ms with it, so it is only used where there is one.
+priv fn open(id: u64, want_mic: bool, cap: uplink.Capture, play: uplink.Playback, mic: std.sync.Shared<Ring>, ears: std.sync.Shared<Ring>, mouth_bell: mac.Obj, bell: mac.Obj) -> Result<Gear, str> needs { Core, mac.Sys, std.Unsafe } {
+    let say = device_id(play.device, false)
+    let g = Gear { id, rate: 48000, units: [], boxes: [], hear: if want_mic { device_id(cap.device, true) } else { 0 }, say, voice: want_mic && cap.echo && (loudspeaker(say) || cap.aloud.contains(name_of(say, "uid "))) }
     let one = Word { v: 1 }
     let none = Word { v: 0 }
-    let mono = Format { rate: 48000.0, id: four("lpcm"), flags: 9, packet: 4, per: 1, frame: 4, channels: 1, bits: 32, pad: 0 }
+    // By itself a microphone gives only its own rate.
+    if want_mic && !g.voice { g.rate = rate_of(g.hear) }
+    let mono = Format { rate: g.rate.to_f64(), id: four("lpcm"), flags: 9, packet: 4, per: 1, frame: 4, channels: 1, bits: 32, pad: 0 }
     let both = Format { rate: 48000.0, id: four("lpcm"), flags: 9, packet: 8, per: 1, frame: 8, channels: 2, bits: 32, pad: 0 }
     let made: Vec<(mac.Obj, bool, bool)> = []
     if g.voice {
@@ -297,7 +320,7 @@ priv fn open(want_mic: bool, cap: uplink.Capture, play: uplink.Playback, mic: st
         if g.voice {
             let _ = Core.set_word(u, 2000, 0, 1, Word { v: g.hear }, 4)
             let _ = Core.set_word(u, 2000, 0, 0, Word { v: g.say }, 4)
-            let _ = Core.set_word(u, 2101, 0, 1, if cap.gain { one } else { none }, 4)
+            let _ = Core.set_word(u, 2101, 0, 1, none, 4)
             // Music and games keep their volume while people talk.
             let _ = Core.set_duck(u, 2108, 0, 0, Duck { advanced: 0, level: 10 }, 8)
         } else {
@@ -315,21 +338,43 @@ priv fn open(want_mic: bool, cap: uplink.Capture, play: uplink.Playback, mic: st
             l.write_at(0, 1)
             l.write_at(1, 1)
             l.write_at(2, room.raw())
-            match std.hot.try_box_new_shared<Hears>(Hears { unit: u.id(), list: l, room: std.ffi.MutPtr.from_raw<f32>(room.raw()), ring: mic.share(), bell, work: Vec.filled(4096, 0.0f32) }) {
-                .Ok(id) => { g.boxes.push(id); let _ = Core.set_call(u, 2005, 0, 0, Call { f: Core.f_heard().raw(), ctx: id }, 16) }
+            match std.hot.try_box_new_shared<Hears>(Hears { id, unit: u.id(), list: l, room: std.ffi.MutPtr.from_raw<f32>(room.raw()), ring: mic.share(), bell: mouth_bell, work: Vec.filled(4096, 0.0f32) }) {
+                .Ok(b) => { g.boxes.push(b); let _ = Core.set_call(u, 2005, 0, 0, Call { f: Core.f_heard().raw(), ctx: b }, 16) }
                 .Err(b) => { let Hears { ring, .. } = move b; std.sync.Shared.release(move ring) }
             }
         }
         if says {
             let _ = Core.set_format(u, 8, 1, 0, both, 40)
-            match std.hot.try_box_new_shared<Says>(Says { ring: ears.share(), bell, work: Vec.filled(8192, 0.0f32) }) {
-                .Ok(id) => { g.boxes.push(id); let _ = Core.set_call(u, 23, 1, 0, Call { f: Core.f_play().raw(), ctx: id }, 16) }
+            match std.hot.try_box_new_shared<Says>(Says { id, ring: ears.share(), bell, work: Vec.filled(8192, 0.0f32) }) {
+                .Ok(b) => { g.boxes.push(b); let _ = Core.set_call(u, 23, 1, 0, Call { f: Core.f_play().raw(), ctx: b }, 16) }
                 .Err(b) => { let Says { ring, .. } = move b; std.sync.Shared.release(move ring) }
             }
         }
         if Core.ready(u) != 0 || Core.start(u) != 0 { shut(mut g); return .Err(if hears { "the microphone could not be opened" } else { "the speakers could not be opened" }) }
     }
     .Ok(move g)
+}
+
+/// Opening a microphone can take macOS a second and more, so devices are opened and shut on a thread of their own,
+/// while the ones before them go on playing.
+priv enum Fit { Open { id: u64, mic: bool, cap: uplink.Capture, play: uplink.Playback }, Shut { gear: Gear }, Quit }
+priv enum Fitted { Ready { gear: Gear }, Not { why: str } }
+priv fn fitter(todo: std.sync.Receiver<Fit>, done: std.sync.Sink<Fitted>, mic: std.sync.Shared<Ring>, ears: std.sync.Shared<Ring>, mouth_bell: mac.Obj, bell: mac.Obj) needs { Core, mac.Sys, mac.Low, std.Unsafe } {
+    let _ = Core.hurry(0x21, 0)
+    loop {
+        let o = todo.recv() catch { _ => return }
+        match move o {
+            .Open { id, mic: want, cap, play } => {
+                let pool = mac.Sys.pool_push()
+                let got: Fitted = match open(id, want, cap, play, mic, ears, mouth_bell, bell) { .Ok(g) => .Ready { gear: move g }, .Err(why) => .Not { why } }
+                mac.Sys.pool_pop(pool)
+                let _ = done.try_send(move got)
+                let _ = mac.Low.signal(bell)
+            }
+            .Shut { gear } => { let g = move gear; shut(mut g) }
+            .Quit => return
+        }
+    }
 }
 
 // ---- Sounds ----
@@ -389,7 +434,7 @@ priv fn spoken(name: str) -> bool { !(name.starts_with("chat_") || name.starts_w
 
 // ---- The thread ----
 
-pub struct Lines { pub orders: std.sync.Receiver<Order>, pub net: std.sync.Sink<net.Order>, pub bell: mac.Obj, pub waker: net.Bell }
+pub struct Lines { pub orders: std.sync.Receiver<Order>, pub net: std.sync.Sink<net.Order>, pub bell: mac.Obj, pub mouth_bell: mac.Obj, pub waker: net.Bell }
 
 priv fn db(x: f32) -> f32 { 20.0 * std.f32.log10(std.f32.max(x, 0.00001)) }
 priv fn factor(d: f32) -> f32 { std.f32.pow(10.0, d / 20.0) }
@@ -397,10 +442,16 @@ priv fn factor(d: f32) -> f32 { std.f32.pow(10.0, d / 20.0) }
 priv struct Tape { path: str, frames: u64, held: std.bytes.Bytes }
 
 /// Runs until told to quit.
-pub fn run(l: Lines, mic: std.sync.Shared<Ring>, ears: std.sync.Shared<Ring>, sounds_at: str, fake: bool) needs { std.tasks.Tasks, Core, voice.Opus, mac.Sys, mac.Low, net.Wake, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.Unsafe } {
+pub fn run(l: Lines, mic: std.sync.Shared<Ring>, ears: std.sync.Shared<Ring>, res: str, fake: bool) needs { std.tasks.Tasks, mouth.Net, Core, voice.Opus, mac.Sys, mac.Low, net.Wake, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.Unsafe } {
     let banks = std.sync.Channel.new<Map<str, voice.Wave>>(4)
-    let bell = l.bell
+    let todo = std.sync.Channel.new<Fit>(0)
+    let done = std.sync.Channel.new<Fitted>(0)
+    let clean = std.sync.Shared.new(Ring.new())
+    let (bell, mouth_bell) = (l.bell, l.mouth_bell)
+    let sounds_at = "$res/sounds.z"
     scope {
+        let voices = fork { let (m, c) = (mic.share(), clean.share()); mouth.run(m, c, mouth_bell, bell, "$res/voice.q8"); std.sync.Shared.release(move m); std.sync.Shared.release(move c) }
+        let fitting = fork { let (o, d, m, e) = (uplink.receiver(todo), done.sink(), mic.share(), ears.share()); fitter(o, d, m, e, mouth_bell, bell); std.sync.Receiver.release(move o); std.sync.Sink.release(move d); std.sync.Shared.release(move m); std.sync.Shared.release(move e) }
         let loader = fork {
             let packed = std.sys.Fs.read(sounds_at) catch { _ => [] }
             // Deliver startup independently of the size of either bank.
@@ -411,15 +462,23 @@ pub fn run(l: Lines, mic: std.sync.Shared<Ring>, ears: std.sync.Shared<Ring>, so
             let _ = banks.try_send(voice.sound_bank(packed, false))
             let _ = mac.Low.signal(bell)
         }
-        mixer(l, mic, ears, banks, fake)
+        mixer(l, mic, clean, ears, banks, todo, done, fake)
+        let _ = todo.try_send(.Quit)
+        mic.with({ r => r.speech.on.store(mouth.DONE, .Release) })
+        let _ = mac.Low.signal(mouth_bell)
+        voices.join_ok()
+        fitting.join_ok()
         loader.join_ok()
     }
+    std.sync.Channel.release(move todo)
+    std.sync.Channel.release(move done)
+    std.sync.Shared.release(move clean)
     std.sync.Channel.release(move banks)
 }
 
-priv fn mixer(l: Lines, mic: std.sync.Shared<Ring>, ears: std.sync.Shared<Ring>, banks: std.sync.Channel<Map<str, voice.Wave>>, fake: bool) needs { Core, voice.Opus, mac.Sys, mac.Low, net.Wake, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.Unsafe } {
-    real_time()
-    let gear = Gear { units: [], boxes: [], hear: 0, say: 0, voice: false }
+priv fn mixer(l: Lines, raw: std.sync.Shared<Ring>, mic: std.sync.Shared<Ring>, ears: std.sync.Shared<Ring>, banks: std.sync.Channel<Map<str, voice.Wave>>, todo: std.sync.Channel<Fit>, done: std.sync.Channel<Fitted>, fake: bool) needs { Core, voice.Opus, mac.Sys, mac.Low, net.Wake, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.Unsafe } {
+    real_time(2048)
+    let gear = Gear { id: 0, rate: 48000, units: [], boxes: [], hear: 0, say: 0, voice: false }
     let (cap, play) = (uplink.Capture {}, uplink.Playback {})
     let speakers: Vec<voice.Speaker> = []
     let past = voice.Past.open()
@@ -436,7 +495,6 @@ priv fn mixer(l: Lines, mic: std.sync.Shared<Ring>, ears: std.sync.Shared<Ring>,
     let reported: u64 = 0
     let effects: u64 = 0
     let probe: Vec<f32> = Vec.filled(PIECE * 2, 0.0f32)
-    let muted_at: u64 = 0
     let enc: Option<voice.Encoder> = .None
     let share_enc: Option<voice.Encoder> = .None
     let share: Option<u32> = .None
@@ -455,6 +513,17 @@ priv fn mixer(l: Lines, mic: std.sync.Shared<Ring>, ears: std.sync.Shared<Ring>,
     let mine: Vec<f32> = []
     let (state, again, retry): (u64, bool, u64) = (0, true, 0)
     let looked: u64 = 0
+    // What is being opened now, if anything, and the number of the newest device.
+    let (coming, newest): (u64, u64) = (0, 0)
+    // It is open, and is waited for to run.
+    let next: Option<Gear> = .None
+    let next_at: u64 = 0
+    // The voice as it comes from the mouth, until there is enough of it for a packet, and which of that is speech.
+    let hop: Vec<f32> = Vec.filled(mouth.HOP + mouth.HEAD, 0.0f32)
+    let said: Vec<f32> = []
+    let spoke: Vec<bool> = []
+    let guard = mouth.Guard.new()
+    let heard_at: u64 = 0
     // Whether macOS lets the microphone be heard, whether it was made to ask, and what was last said about it.
     let (may_hear, asked, barred): (i64, bool, str) = (if fake { ALLOWED } else { allowed() }, false, "")
     let ringing = false
@@ -504,14 +573,14 @@ priv fn mixer(l: Lines, mic: std.sync.Shared<Ring>, ears: std.sync.Shared<Ring>,
                     }
                     if i is .Some(k) { let b = std.bytes.Bytes.new(); b.push_bytes(data.view_range(wire.VOICE_HEAD, data.len())); speakers[k].take(h.seq, h.flags & wire.V_LAST != 0, move b, at) }
                 }
-                .Setup { capture, playback } => { again = again || capture.device != cap.device || playback.device != play.device || capture.echo != cap.echo || capture.gain != cap.gain; cap = capture; play = playback; retry = 0 }
+                .Setup { capture, playback } => { again = again || capture.device != cap.device || playback.device != play.device || capture.echo != cap.echo; cap = capture; play = playback; retry = 0 }
                 .Target { conn, music: m } => {
                     if talking && conn != target { send_last(l, target, mut enc, mut seq); owed = 2; talking = false; stage.tell(.Sound { news: .Me { talking: false } }) }
                     if m != music { if std.mem.replace(mut enc, .None) is .Some(e) { e.close() } }
                     target = conn
                     music = m
                 }
-                .Gate { muted: b, held: c, deaf: d } => { if b && !muted { muted_at = now }; muted = b; held = c; deaf = d }
+                .Gate { muted: b, held: c, deaf: d } => { muted = b; held = c; deaf = d }
                 .Loud { conn, who, db: d, muted: m } => { loud.retain { x => !(x.0 == conn && x.1 == who) }; loud.push((conn, who, d, m)); for s in mut speakers { if s.conn == conn && s.who == who { s.gain = if m { 0.0 } else { factor(d) } } } }
                 .Gone { conn, who } => {
                     let k: u64 = 0
@@ -565,47 +634,90 @@ priv fn mixer(l: Lines, mic: std.sync.Shared<Ring>, ears: std.sync.Shared<Ring>,
         let live = target.is_some() || testing
         let busy = live || ambient || !arena.idle() || !ui.clips.is_empty() || !games.clips.is_empty() || !speakers.is_empty() || ringing
         if busy { idle_from = now }
-        // Muted for a while, the microphone itself is let go of. Not at once: opening it again takes a moment.
-        // Opening the microphone starts the speakers over, so the sound the app opens with is let finish first.
+        // macOS asks about the microphone over everything, so the sound the app opens with is let finish first.
         let opening = ui.pending.contains("startup") || ui.clips.view_of().any({ c => c.name == "startup" })
-        let resting = muted && !testing && wire.since(now, muted_at) >= 16000 * MS
-        let listen = live && !resting && !opening
+        let listen = live && !opening
         if may_hear != ALLOWED && (listen || !barred.is_empty()) && wire.since(now, looked) > 1000 * MS { may_hear = allowed() }
         if listen && may_hear == UNASKED && !asked { asked = true; ask() }
         let why = if may_hear == ALLOWED { "" } else if !listen { barred.clone() } else if may_hear == UNASKED { ASKING } else { "not allowed" }
         if why != barred { barred = why.clone(); stage.tell(.Sound { news: .Problem { mic: true, why } }) }
-        let want: u64 = if listen && may_hear == ALLOWED { 2 } else if busy || wire.since(now, idle_from) < 2000 * MS { 1 } else { 0 }
+        let want: u64 = if listen && may_hear == ALLOWED { 2 } else if busy || wire.since(now, idle_from) < 2048 * MS { 1 } else { 0 }
         if wire.since(now, looked) > 1000 * MS {
             looked = now
             // A headset plugged in or taken away, when the system's choice is followed.
             if !fake && state > 0 && (gear.say != device_id(play.device, false) || (state == 2 && gear.hear != device_id(cap.device, true))) { again = true }
         }
-        if (want != state || again) && now >= retry {
-            shut(mut gear)
-            state = 0
+        if fake {
+            if want != state { state = want; ears.with({ r => r.speech.on.store(r.speech.on.load(.Relaxed) / 16 * 16 + want, .Release) }) }
             again = false
-            if fake { state = want; ears.with({ r => r.speech.on.store(r.speech.on.load(.Relaxed) / 16 * 16 + want, .Release) }) } else if want > 0 {
-                match open(want == 2, cap, play, mic, ears, l.bell) {
-                    .Ok(g) => { gear = g; state = want; if reported & want != 0 { reported &= ~want; stage.tell(.Sound { news: .Problem { mic: want == 2, why: "" } }) } }
-                    .Err(why) => {
-                        if reported & want == 0 { reported |= want; stage.tell(.Sound { news: .Problem { mic: want == 2, why } }) }
+        } else if coming != 0 {
+            if done.try_recv() is .Ok(x) {
+                match move x {
+                    // macOS says a device has started up to a second before it does. The one before plays until then.
+                    .Ready { gear: g } => { next = .Some(move g); next_at = now }
+                    .Not { why } => {
+                        let got = coming
+                        coming = 0
+                        if reported & got == 0 { reported |= got; stage.tell(.Sound { news: .Problem { mic: got == 2, why } }) }
+                        retry = now + 4096 * MS
                         // Without a microphone people can still be heard.
-                        if want == 2 { if open(false, cap, play, mic, ears, l.bell) is .Ok(g) { gear = g; state = 1 } }
-                        retry = now + 3000 * MS
+                        if got == 2 && state == 0 { newest += 1; coming = 1; let _ = todo.try_send(.Open { id: newest, mic: false, cap: cap.clone(), play: play.clone() }) }
                     }
                 }
             }
+            let runs = if next is .Some(g) { (ears.with({ r => r.ready.load(.Acquire) }) == g.id && (coming == 1 || raw.with({ r => r.ready.load(.Acquire) }) == g.id)) || wire.since(now, next_at) > 4096 * MS } else { false }
+            if runs {
+                if std.mem.replace(mut next, .None) is .Some(g) {
+                    let old = std.mem.replace(mut gear, move g)
+                    raw.with({ r => { r.rate.store(gear.rate, .Release); r.owner.store(if coming == 2 { gear.id } else { 0 }, .Release) } })
+                    ears.with({ r => r.owner.store(gear.id, .Release) })
+                    let _ = todo.try_send(.Shut { gear: move old })
+                    state = coming
+                    coming = 0
+                    heard_at = now
+                    guard.clear()
+                    if reported & state != 0 { reported &= ~state; stage.tell(.Sound { news: .Problem { mic: state == 2, why: "" } }) }
+                }
+            }
+        } else if want == 0 {
+            again = false
+            if state != 0 {
+                state = 0
+                ears.with({ r => r.owner.store(0, .Release) })
+                raw.with({ r => r.owner.store(0, .Release) })
+                let old = std.mem.replace(mut gear, Gear { id: 0, rate: 48000, units: [], boxes: [], hear: 0, say: 0, voice: false })
+                let _ = todo.try_send(.Shut { gear: move old })
+            }
+        } else if (want != state || again) && (now >= retry || want < state) {
+            again = false
+            newest += 1
+            coming = want
+            let _ = todo.try_send(.Open { id: newest, mic: want == 2, cap: cap.clone(), play: play.clone() })
         }
+        let does = (if cap.clean && !music && !fake { mouth.ISOLATE } else { 0 }) | (if cap.gain && !music && !fake { mouth.LEVEL } else { 0 })
+        raw.with({ r => r.speech.on.store(does, .Release) })
         // The microphone.
         loop {
-            if !mic.with({ r => r.pull(mut frame) }) { break }
+            while said.len() < voice.FRAME {
+                if !mic.with({ r => r.pull(mut hop) }) { break }
+                heard_at = now
+                if !gear.voice { guard.note(now / (10 * MS), false, hop[1]) }
+                for i in mouth.HEAD..hop.len() { said.push(hop[i]) }
+                spoke.push(hop[0] > 0.0)
+            }
+            if said.len() < voice.FRAME { break }
+            for i in 0..voice.FRAME { frame[i] = said[i] }
+            // A packet is one hop and a half, so half of some hops belongs to the next one too.
+            let voiced = spoke.view_of().any({ x => x })
+            said.drop_front(voice.FRAME)
+            while spoke.len() * mouth.HOP > said.len() + mouth.HOP - 1 { spoke.drop_front(1) }
             let sum: f32 = 0.0
             for x in frame { sum += x * x }
             let rms = std.f32.sqrt(sum / voice.FRAME.to_f32())
             peak = std.f32.max(peak, rms)
             let d = db(rms)
-            let speech = d > cap.level
-            if speech || (talking && d > cap.level - 6.0) { open_until = now + cap.delay.to_u64() * MS }
+            let speech = (voiced || music || fake) && d > cap.level
+            if speech || (talking && (voiced || music || fake) && d > cap.level - 6.0) { open_until = now + cap.delay.to_u64() * MS }
             if held { open_until = now + (if cap.talk == .Push { cap.delay.to_u64() * MS / 2 } else { 0 }) }
             let may = !muted && target.is_some()
             let send = may && match cap.talk { .Push => held || (talking && now < open_until), .Voice => now < open_until, .Always => true }
@@ -628,6 +740,17 @@ priv fn mixer(l: Lines, mic: std.sync.Shared<Ring>, ears: std.sync.Shared<Ring>,
             }
             if tape.is_some() && send { mine.append_copy(frame) }
             if testing && !send { mine.clear() }
+        }
+        if state == 2 && !fake && coming == 0 && wire.since(now, heard_at) > 2048 * MS {
+            // It opened and says nothing: some go quiet when the Mac wakes. Try it again.
+            heard_at = now
+            again = true
+        }
+        if state == 2 && cap.echo && !gear.voice && !fake && guard.echo(now / (10 * MS)) {
+            // The microphone hears the speakers. From now on macOS takes the echo away on these.
+            let uid = name_of(gear.say, "uid ")
+            guard.clear()
+            if !uid.is_empty() && !cap.aloud.contains(uid) { cap.aloud.push(uid.clone()); again = true; stage.tell(.Sound { news: .Aloud { uid } }) }
         }
         if state < 2 && talking { send_last(l, target, mut enc, mut seq); owed = 2; talking = false; stage.tell(.Sound { news: .Me { talking: false } }) }
         // The shared screen's sound.
@@ -664,6 +787,7 @@ priv fn mixer(l: Lines, mic: std.sync.Shared<Ring>, ears: std.sync.Shared<Ring>,
                 // Gently round off anything too loud, rather than cutting it.
                 for x in mut mix { if x > 0.9 || x < -0.9 { let a = std.f32.abs(x); let y = 0.9 + 0.1 * std.f32.tanh((a - 0.9) * 10.0); x = if x < 0.0 { -y } else { y } } }
                 ears.with({ r => r.push(mix) })
+                if state == 2 && !gear.voice { let sum: f32 = 0.0; for x in mix { sum += x * x }; guard.note(now / (10 * MS), true, 10.0 * std.f32.log10(std.f32.max(sum / mix.len().to_f32(), 0.0000001))) }
             }
         }
         // Publish demand only after the first block is readable. Otherwise
@@ -687,16 +811,17 @@ priv fn mixer(l: Lines, mic: std.sync.Shared<Ring>, ears: std.sync.Shared<Ring>,
         wake = if drained == 64 { now } else { now + 3600000 * MS }
         if state > 0 && !fake || again || (want != state) { wake = std.num.min(wake, std.num.max(looked + 1000 * MS, now + 8 * MS)) }
         if (sounding || playing_fx) && state > 0 { wake = std.num.min(wake, now + 16 * MS) }
-        if state == 1 && !busy { wake = std.num.min(wake, idle_from + 2000 * MS) }
+        if state == 1 && !busy { wake = std.num.min(wake, idle_from + 2048 * MS) }
         if !speakers.is_empty() { wake = std.num.min(wake, now + 1000 * MS) }
-        if muted && !resting && state == 2 { wake = std.num.min(wake, muted_at + 16000 * MS) }
+        if next.is_some() { wake = std.num.min(wake, now + 8 * MS) }
         if retry > now { wake = std.num.min(wake, retry) }
         // Someone quiet for a minute costs nothing.
         let k: u64 = 0
         while k < speakers.len() { if speakers[k].total > 0 && !speakers[k].playing && speakers[k].idle(now) { if speakers.try_remove(k) is .Some(s) { s.close() } } else { k += 1 } }
     }
     ears.with({ r => r.speech.on.store(9, .Release) })
-    shut(mut gear)
+    let _ = todo.try_send(.Shut { gear: move gear })
+    if move next is .Some(g) { let _ = todo.try_send(.Shut { gear: move g }) }
     for s in move speakers { s.close() }
     if move enc is .Some(e) { e.close() }
     if move share_enc is .Some(e) { e.close() }
@@ -825,8 +950,8 @@ priv fn stop_tape(move t: Tape) needs { std.sys.Fs } {
 
 pub fn Lines.close(move l: Lines) { let Lines { orders, net: n, waker, .. } = move l; std.sync.Receiver.release(move orders); std.sync.Sink.release(move n); net.drop_bell(move waker) }
 /// Plays the devices' part in a test, 128 frames at a time as they would, on a thread of its own.
-pub fn pretend(mic: std.sync.Shared<Ring>, ears: std.sync.Shared<Ring>, bell: mac.Obj) needs { Core, mac.Low, std.sys.Clock, std.sys.Stdio } {
-    real_time()
+pub fn pretend(mic: std.sync.Shared<Ring>, ears: std.sync.Shared<Ring>, bell: mac.Obj, mouth_bell: mac.Obj) needs { Core, mac.Low, std.sys.Clock, std.sys.Stdio } {
+    real_time(2048)
     let base = Timebase { numer: 1, denom: 1 }
     let _ = Core.timebase(mut base)
     let m = Vec.filled(128,0.0f32)
@@ -856,7 +981,7 @@ pub fn pretend(mic: std.sync.Shared<Ring>, ears: std.sync.Shared<Ring>, bell: ma
         if state % 16 == 2 {
             for i in 0..128u64 { m[i] = if trial.speaks(at) { tone[(stood * 128 + i) % 300] } else { 0.0 } }
             push_ring(mic, m)
-            if mic.with({ q => q.count() >= voice.FRAME }) { let _ = mac.Low.signal(bell) }
+            let _ = mac.Low.signal(mouth_bell)
         }
         if state % 16 > 0 {
             let on = ears.with({ q => q.speech.asked.load(.Acquire) != 0 })

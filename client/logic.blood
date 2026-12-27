@@ -541,6 +541,7 @@ pub fn App.sound_news(mut a: App, n: audio.News) {
     match n {
         .Me { talking } => if a.live() { let you = a.conns[a.at].you; a.conns[a.at].talking.retain { t => t != you }; if talking { a.conns[a.at].talking.push(you) } }
         .Level { db } => a.level = db
+        .Aloud { uid } => if !a.set.mic.aloud.contains(uid) { a.set.mic.aloud.push(uid.clone()); a.save = true }
         .Speaks { conn, who, on } => if a.conn(conn) is .Some(i) { a.conns[i].talking.retain { t => t != who }; if on { a.conns[i].talking.push(who) } }
         .Problem { mic, why } => {
             if mic { a.no_mic = if why.is_empty() || why == audio.ASKING { why.clone() } else { "Microphone unavailable" }; a.wants_devices = true; a.tell_status() }

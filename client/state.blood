@@ -13,7 +13,12 @@ namespace uplink
     pub talk: Talk = .Voice
     /// Quieter than this, in dB, is silence.
     pub level: f32 = -42.0
+    /// Takes away everything that is not the voice.
+    pub clean: bool = true
+    /// Takes away what the speakers play, where the microphone can hear them.
     pub echo: bool = true
+    /// The speakers it was found to hear, by their own names for themselves.
+    pub aloud: Vec<str> = []
     pub gain: bool = true
     /// How long the microphone stays open after the last sound, in milliseconds.
     pub delay: u32 = 256
