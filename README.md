@@ -17,7 +17,7 @@
 - Opus voice at 96 kbit/s, or 256 kbit/s stereo in music channels
 - Screen sharing at 1440p60 in hardware HEVC, with audio
 - Private calls, camera, direct messages and file sharing
-- Global push-to-talk, per-person volume and echo cancellation
+- Voice isolation, echo cancellation, global push-to-talk and per-person volume
 - Recording, pokes and spoken announcements
 - Encrypted connections
 - [Fun](docs/fun.md): Quake III Arena, Counter-Strike 1.6, Enemy Territory and Team Fortress Classic in the channel list, up to 64 players a map, without leaving the call
