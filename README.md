@@ -10,17 +10,18 @@
 <a href="https://github.com/plarza/uplink/releases">Releases</a>
 </p>
 
-<p align="center"><img src="docs/uplink.webp" width="560" alt="Uplink's main window"></p>
+<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/uplink-dark.webp"><img src="docs/uplink.webp" width="720" alt="Uplink's main window"></picture></p>
 
 ## Features
 
 - Opus voice at 96 kbit/s, or 256 kbit/s stereo in music channels
-- Screen sharing at 1440p60 in hardware HEVC, with audio
+- Screen sharing at 1440p60 in hardware HEVC, with audio and its own volume
+- Light and dark, by itself or as you choose
 - Private calls, camera, direct messages and file sharing
-- Voice isolation, echo cancellation, global push-to-talk and per-person volume
+- Voice isolation, echo cancellation, deafen, global push-to-talk and per-person volume
 - Recording, pokes and spoken announcements
 - Encrypted connections
-- [Fun](docs/fun.md): Quake III Arena, Counter-Strike 1.6, Enemy Territory and Team Fortress Classic in the channel list, up to 64 players a map, without leaving the call
+- [Fun](docs/fun.md): Quake III Arena, Counter-Strike 1.6, Enemy Territory and Team Fortress Classic in the channel list, up to 64 players a map, beside the call
 - 2.1 MB static Linux server on a single UDP port
 - Native Mac app that uses 35 MB of memory
 

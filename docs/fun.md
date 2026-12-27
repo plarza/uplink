@@ -2,13 +2,13 @@
 
 Expand **Fun** in the channel tree. Click a game or use ↑ and ↓ followed by Return. Each shortcut uses the game’s own icon, available before any download. Live maps sit beside voice channels and stay visible when you collapse the four shortcuts.
 
-![Fun shortcuts and a live Counter-Strike lobby](fun.png)
+![Counter-Strike open beside the channels, the chat and a live lobby](fun.png)
 
 The first choice downloads one archive for all four games. The bar names the destination and shows progress. Hover a failed transfer for the reason. Click **Retry** or press Return to resume. Click **×** or press Escape to stop and clear the pending join. Uplink keeps partial files for the next attempt and discards a complete copy if verification fails.
 
 Click a map to join as soon as the pack is ready. A full map shows **64/64** and accepts no new players. Click a name to see that person’s details. Both appearances of a player show the same voice status, role and sharing controls.
 
-Game menus and matches fill the window. Click the map view to capture the mouse. Escape releases it and opens the menu. Tab opens the scoreboard. Resuming requests capture again while the window has focus. The match continues behind its menu. Changing maps or leaving a match keeps you in your voice channel.
+Game menus and matches open on the right, beside the channels and the chat. Click a name to see that person over the game, for their volume, and again to put it away. Games have a volume of their own in Settings, Sound. Click the map view to capture the mouse. Escape releases it and opens the menu. Tab opens the scoreboard. Resuming requests capture again while the window has focus. The match continues behind its menu. Changing maps or leaving a match keeps you in your voice channel.
 
 Each game uses its own default keys: WASD and the mouse, number keys and the wheel for weapons, R to reload, Tab for scores. B buys and T sprays in Counter-Strike, L opens the limbo menu in Enemy Territory, and Shift opens the command menu in Team Fortress. Typed chat is Y in Counter-Strike and Team Fortress and T in the other two.
 
