@@ -2,7 +2,7 @@
 namespace wire
 
 /// This release of the app and the server.
-pub const RELEASE: str = "0.5.0"
+pub const RELEASE: str = "0.6.0"
 /// The protocol they speak.
 pub const VERSION: u32 = 3
 pub const PORT: u16 = 9987
