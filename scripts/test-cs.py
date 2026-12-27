@@ -96,8 +96,8 @@ class CS(tf.Trial):
             if w in(5,21,24,25,22,23):s.shoot(w,270,45,128,'zoomed')
             if w in(2,4,10,20):
                 was=s.me(H)['flags']&4096;s.pause(.3)
-                s.drive(H,270,45,128);s.pause(.1);s.drive(H,270,45)
-                s.until(f'switches mode {w}',lambda:s.me(H)['flags']&4096!=was);s.pause(3.3 if w in(2,4) else .4)
+                s.drive(H,270,45,128)
+                s.until(f'switches mode {w}',lambda:s.me(H)['flags']&4096!=was);s.drive(H,270,45);s.pause(3.3 if w in(2,4) else .4)
                 s.shoot(w,270,45,0,'other mode')
             if w==3:
                 s.drive(H,270,45,256);s.until('reloads',lambda:s.me(H)['flags']&2048);s.drive(H,270,45);s.until('reloaded',lambda:s.me(H)['ammo']==30,4)

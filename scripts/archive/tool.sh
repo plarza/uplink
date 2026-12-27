@@ -8,5 +8,5 @@ trap 'rm -rf "$stage"' EXIT
 cp "$here/tool.blood" "$here"/../../client/game_archive.blood "$here"/../../client/game_geometry.blood "$here"/../../client/game_image.blood "$stage/"
 echo 'Package { name: "archive", entry: "uplink.main", caps: [.Fs, .Env, .Stdio] }' > "$stage/package.blood"
 (cd "$stage" && blood build uplink.main --release -o "$stage/upa")
-cp "$stage/upa" "$1.part"
-mv "$1.part" "$1"
+cp "$stage/upa" "$1.$$"
+mv "$1.$$" "$1"

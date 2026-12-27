@@ -54,5 +54,6 @@ printf '{\n  "version": "%s",\n  "uplinkd-linux-x86_64": "%s",\n  "uplinkd-linux
 git add server/release.json && git commit -qm "chore: release $version"
 git push -q github main
 gh release create "v$version" -R plarza/uplink --title "Uplink $version" --notes-file docs/release.md "$out/Uplink.dmg" "$out/update.json" "$out/uplinkd-linux-x86_64" "$out/uplinkd-linux-arm64" "$out/uplinkd-games.tar.gz"
-# Last, because pushing here is what updates the servers.
+# Last, because pushing here is what updates the servers. With "later" that waits, for when people are talking.
+[ "${2:-}" != later ] || { echo "released; git push origin main updates the servers"; exit 0; }
 git push -q origin main
