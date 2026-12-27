@@ -7,7 +7,7 @@ fn sync_menu_music(mut a: App) needs { mac.Sys, gamerender.Metal } {
     cs_ears_sync(mut a)
     et_air_sync(mut a)
     let track = ""
-    if a.live() && a.prepared && !a.sound_muted {
+    if a.live() && a.prepared && !a.deaf {
         let c = a.conns[a.at]
         if c.choosing && !c.game_list && c.arena == wire.NO_MAP && c.title_index == 2 {
             track = "et/sound/music/menu_server"

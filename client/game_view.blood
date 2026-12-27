@@ -111,6 +111,16 @@ fn App.play(mut a: App, map: u16) {
     a.up(.Play { map, skin, pack: wire.pack_id(PACK.2) })
 }
 
+/// Shows a game's own menu. During a match of another game, that match is left first.
+fn open_title(mut a: App, game: u64) {
+    let at = a.at
+    a.conns[at].denied = ""
+    let map = a.conns[at].arena
+    if map == wire.NO_MAP { request_pack(mut a,game,wire.NO_MAP) }
+    else if (map/256).to_u64() == game { a.conns[at].game_menu = PAUSE }
+    else { a.conns[at].turn = .Some(game); a.play(wire.NO_MAP) }
+}
+
 enum FunRow {
     Root
     Title { game: u64 }
@@ -122,11 +132,11 @@ enum FunRow {
 
 // The voice tree and the lobby branch have one scroll position. Player rows
 // select the person's details. Only the map row may ask to join.
-fn fun_rows(c: Conn) -> Vec<FunRow> {
+fn fun_rows(c: Conn, ready: bool) -> Vec<FunRow> {
     let rows: Vec<FunRow> = [.Root]
     if c.choosing {
         if c.game_list && !c.denied.is_empty() { rows.push(.Problem) }
-        if c.game_list { for game in 0..4u64 { rows.push(.Title { game }) } }
+        if c.game_list || ready { for game in 0..4u64 { rows.push(.Title { game }) } }
         else { rows.push(.Transfer) }
     }
     let roster = c.playing.clone()
@@ -174,7 +184,7 @@ fn fun_row(mut k: kit.Kit, mut a: App, row: FunRow, r: gfx.Box) needs { mac.Sys 
             if online && k.click(kit.id("Fun root"),r) {
                 a.conns[at].choosing = !open
                 a.conns[at].game_list = true
-                a.conns[at].game_menu = 0
+                if a.conns[at].arena == wire.NO_MAP { a.conns[at].game_menu = 0 }
                 a.conns[at].denied = ""
                 a.conns[at].join_after = wire.NO_MAP
                 k.m.focus = if open { kit.id("tree") } else { kit.id("Fun opening") }
@@ -182,7 +192,8 @@ fn fun_row(mut k: kit.Kit, mut a: App, row: FunRow, r: gfx.Box) needs { mac.Sys 
             }
         }
         .Title { game } => {
-            let on = k.m.focus == kit.id("Fun titles") && a.conns[at].title_index == game
+            // The game whose menu is in the pane stays marked.
+            let on = a.conns[at].title_index == game && (k.m.focus == kit.id("Fun titles") || (!a.conns[at].game_list && a.conns[at].arena == wire.NO_MAP))
             k.row_face(face,on,hot && k.m.focus != kit.id("Fun titles"))
             k.icon_in(GAME_ICON[game],gfx.box(x,y-10.0,20.0,20.0),dim)
             let s = k.l.fit(TITLES[game],kit.BASE,end-x-25.0)
@@ -191,8 +202,7 @@ fn fun_row(mut k: kit.Kit, mut a: App, row: FunRow, r: gfx.Box) needs { mac.Sys 
             k.tip(kit.id("title $game"),r,note)
             if online && k.click(kit.id("title $game"),r) {
                 k.m.focus = kit.id("Fun transfer")
-                a.conns[at].denied = ""
-                request_pack(mut a,game,wire.NO_MAP)
+                open_title(mut a,game)
                 k.wake(k.now+1)
             }
         }
@@ -258,6 +268,7 @@ fn fun_row(mut k: kit.Kit, mut a: App, row: FunRow, r: gfx.Box) needs { mac.Sys 
             let .Some(n) = c.at(id) else { return }
             let selected = k.m.focus == kit.id("Fun person") && c.pick == (Pick.Client { id })
             if !person_row(mut k,a,n,r,dim,selected,false,"game") && k.pressed(r) {
+                if c.pick == (Pick.Client { id }) { a.retell() } else { a.tell() }
                 a.conns[at].pick = .Client { id }
                 k.m.focus = kit.id("Fun person")
             }

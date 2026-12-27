@@ -7,9 +7,9 @@ namespace act
     // Servers
     Connect, OpenMark { row: u64 }, Forget { row: u64 }, Disconnect, Invite, NewCode, People, EditServer, Quit, Restart, Update
     // Oneself
-    MicMute, SoundMute, Away, Nick, SetPicture, DropPicture, UseMic { id: str }, UseEars { id: str }, Record
+    MicMute, Deafen, Look { theme: uplink.Theme }, Away, Nick, SetPicture, DropPicture, UseMic { id: str }, UseEars { id: str }, Record
     // Pictures and calls
-    Screen, Camera, Watch { client: u16, kind: wire.Shown }, Call { client: u16 }, HangUp, Theatre
+    Screen, Camera, Watch { client: u16, kind: wire.Shown }, Call { client: u16 }, HangUp, Theatre, Details
     // The window
     Settings { page: u64 }, Find, Guide, About, CloseTab, Format { with: str }, Smiley { text: str }
     // A channel

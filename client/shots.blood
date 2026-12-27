@@ -25,13 +25,22 @@ pub fn scene() -> App {
     a
 }
 
-/// Draws one frame of `name` and saves its raw pixels.
-pub fn shoot(name: str, path: str, w: f32, h: f32) needs { gamerender.Metal, mac.Sys, mac.Kit, photo.Img, std.sys.Fs } fails { wire.Bad } {
+/// Draws one frame and saves its raw pixels. After the name may come what else is so, as in `main+dark+watch`.
+pub fn shoot(what: str, path: str, w: f32, h: f32) needs { gamerender.Metal, mac.Sys, mac.Kit, photo.Img, std.sys.Fs } fails { wire.Bad } {
     let gpu = gfx.Gpu.open()?
     defer gpu.close_preview()
     let icons = std.sys.Fs.read("client/res/art.z") catch { _ => fail wire.Bad { why: "run from the project's folder" } }
     let k = kit.Kit.new(gfx.Letters.open(gpu.device, 2.0, icons)?)
     let a = scene()
+    let more: Vec<str> = what.split("+")
+    let name = more[0].clone()
+    if more.contains("dark") { a.set.theme = .Dark }
+    if more.contains("watch") { a.conns[0].watching.push((2, .Screen)) }
+    if more.contains("bare") { a.set.details = false }
+    if more.contains("deaf") { a.act(.Deafen); a.conns[0].clients[0].status = a.status() }
+    if more.contains("menu") { k.open_menu(w * 0.2, h * 0.3, menus.build(a, 0)) }
+    if more.contains("told") { a.told = true }
+    if more.contains("chats") { for n in ["Magistar", "Someone with a long name", "Bo"] { a.conns[0].tabs.push(Tab.new(.Private, n)) }; a.conns[0].tabs[3].unread = 2 }
     if name == "fun-tree" || name == "fun-list" || name == "fun-pack" {
         a.conns[0].membership(2,275)
     }
@@ -143,12 +152,20 @@ pub fn shoot(name: str, path: str, w: f32, h: f32) needs { gamerender.Metal, mac
     }
     // Twice: the first frame only learns where things are.
     for n in 0..3u64 {
+        k.c.dark = a.dark()
         k.begin(w, h, 2.0, 1000000000 + n * 16000000)
-        main_window(mut k, mut a)
+        if more.contains("strip") { k.m.input.x = w * 0.7; k.m.input.y = h * 0.7; k.m.glows.insert(kit.sub_id(kit.id("strip"), 0), 1.0) }
+        if name == "settings" || name == "guide" || name == "about" || name == "share" || name == "room" {
+            if a.sheets.is_empty() { a.act(match name { "settings" => .Settings { page: std.num.parse_u64(more[1]) ?? 0 }, "guide" => .Guide, "about" => .About, "share" => .Screen, _ => .NewRoom }) }
+            let s = std.mem.replace(mut a.sheets[0], sheet(.About, ""))
+            dialog(mut k, mut a, mut s)
+            a.sheets[0] = move s
+        } else { main_window(mut k, mut a) }
         k.finish()
         k.m.input.clear()
     }
-    let px = gpu.shoot(k.c, k.l)?
+    // With `pane`, only what a match's own view shows of it, put together as the display does.
+    let px = if more.contains("pane") { gpu.shoot_pane(k.c, k.l, "dist/unified/Games/${a.conns[0].arena}")? } else { gpu.shoot(k.c, k.l)? }
     let ok = try { std.sys.Fs.write(path, px)?; true } catch { _ => false }
     if !ok { fail wire.Bad { why: "cannot write $path" } }
 }

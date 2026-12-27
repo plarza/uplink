@@ -33,6 +33,8 @@ pub enum Ev {
     GameHush
     Pack { why: str }
     Update { news: update.News }
+    /// Whether windows are dark, by the app's own choice or the Mac's.
+    Night { on: bool }
 }
 
 /// A row of the menu bar: how deep it is, its words, its key, a number to answer with, and whether it can be chosen.
@@ -56,6 +58,10 @@ pub enum Do {
     Listen
     Share { options: video.Options }
     Hide { window: mac.Obj }
+    /// Light, dark, or as the Mac is.
+    Look { theme: uplink.Theme }
+    /// Makes a window at least so large, as far as the screen allows.
+    Widen { window: mac.Obj, w: f32, h: f32 }
     /// For tests: a real event to a real window, and where its buttons are.
     Quit
 }
@@ -225,6 +231,10 @@ pub fn on_reopen(this: mac.Obj, cmd: mac.Obj, app: mac.Obj, visible: bool) -> bo
 pub fn on_urls(this: mac.Obj, cmd: mac.Obj, app: mac.Obj, urls: mac.Obj) { provide { mac.Sys } { for i in 0..mac.Sys.count(urls) { tell(.Url { url: mac.read_text(mac.Sys.url_text(mac.Sys.at(urls, i))) }) } } }
 @c_fn("uplink_pick")
 pub fn on_pick(this: mac.Obj, cmd: mac.Obj, item: mac.Obj) { provide { mac.Sys, mac.Kit } { tell(.Menu { tag: mac.Kit.tag(item) }) } }
+/// Whether what a view shows should be dark.
+priv fn night(v: mac.Obj) -> bool needs { mac.Sys, Front } { mac.read_text(Front.look_name(Front.look(v))).contains("Dark") }
+@c_fn("uplink_look")
+pub fn on_look(this: mac.Obj, cmd: mac.Obj) { provide { mac.Sys, Front } { tell(.Night { on: night(this) }) } }
 @c_fn("uplink_ready")
 pub fn on_ready(this: mac.Obj, cmd: mac.Obj, note: mac.Obj) { provide { mac.Sys, mac.Kit } { if global(BACKGROUND) == 0 { mac.Kit.activate(mac.Kit.app(mac.Kit.c_app()), true) } } }
 
@@ -277,6 +287,7 @@ pub shareable extern service Notes {
     @c_symbol("uplink_pick") fn f_pick() -> std.ffi.CFn<fn(mac.Obj, mac.Obj, mac.Obj) -> ()>;
     @c_symbol("uplink_ready") fn f_ready() -> std.ffi.CFn<fn(mac.Obj, mac.Obj, mac.Obj) -> ()>;
     @c_symbol("uplink_tap") fn f_tap() -> std.ffi.CFn<fn(u64, u32, mac.Obj, u64) -> mac.Obj>;
+    @c_symbol("uplink_look") fn f_look() -> std.ffi.CFn<fn(mac.Obj, mac.Obj) -> ()>;
     @c_symbol("uplink_do") fn f_do() -> std.ffi.CFn<fn(u64) -> ()>;
 }
 
@@ -300,6 +311,7 @@ priv fn classes() needs { mac.Sys, mac.Kit, Notes } {
         learn(c, c"characterIndexForPoint:", Notes.f_index().raw(), c"Q@:{CGPoint=dd}")
         learn(c, c"firstRectForCharacterRange:actualRange:", Notes.f_place().raw(), c"{CGRect={CGPoint=dd}{CGSize=dd}}@:{_NSRange=QQ}^v")
         learn(c, c"doCommandBySelector:", Notes.f_command().raw(), c"v@::")
+        learn(c, c"viewDidChangeEffectiveAppearance", Notes.f_look().raw(), c"v@:")
         learn(c, c"acceptsFirstResponder", Notes.f_yes().raw(), c"B@:")
         learn(c, c"acceptsFirstMouse:", Notes.f_yes().raw(), c"B@:@")
         learn(c, c"draggingEntered:", Notes.f_drag_over().raw(), c"Q@:@")
@@ -339,7 +351,7 @@ pub fn Desk.ask(d: Desk, move x: Do) needs { mac.Sys, mac.Low, Notes } {
 
 @c_fn("uplink_do")
 pub fn on_do(ctx: u64) {
-    provide { mac.Sys, mac.Kit, mac.Low, Notes, Front, video.Cap, std.sys.SystemStdio } {
+    provide { mac.Sys, mac.Kit, mac.Play, mac.Low, Notes, Front, video.Cap, std.sys.SystemStdio } {
         let id = global(JOBS)
         loop {
             let job: Option<Do> = .None
@@ -399,7 +411,7 @@ pub fn make_window(title: str, w: f32, h: f32, least: (f32, f32), size: bool) ->
 
 priv const BACKGROUND: std.ffi.CStr = c"uplink background launch"
 
-priv fn act_on(move j: Do) needs { mac.Sys, mac.Kit, mac.Low, Notes, Front, video.Cap } {
+priv fn act_on(move j: Do) needs { mac.Sys, mac.Kit, mac.Play, mac.Low, Notes, Front, video.Cap } {
     let app = mac.Kit.app(mac.Kit.c_app())
     match j {
         .Open { key, title, w, h, least, size, over } => {
@@ -408,6 +420,7 @@ priv fn act_on(move j: Do) needs { mac.Sys, mac.Kit, mac.Low, Notes, Front, vide
             mac.Kit.center(win)
             if key == 0 { let _ = mac.Kit.remember(win, mac.text("Uplink")) }
             let b = mac.Kit.bounds(mac.Kit.content(win))
+            tell(.Night { on: night(mac.Kit.content(win)) })
             tell(.Opened { key, window: win, layer, number: mac.Kit.number(win), w: b.w.to_f32(), h: b.h.to_f32(), scale: mac.Kit.scale(win).to_f32() })
             // Shown once there is something in it, so that it never flashes empty.
             let s = global(FRAME)
@@ -430,6 +443,15 @@ priv fn act_on(move j: Do) needs { mac.Sys, mac.Kit, mac.Low, Notes, Front, vide
         .Listen => listen()
         .Share { options } => video.choose(options)
         .Hide { window } => Front.hide(window, .None)
+        .Look { theme } => Front.set_look(app, match theme { .Auto => .None, .Light => Front.look_named(Front.c_look(), mac.text("NSAppearanceNameAqua")), .Dark => Front.look_named(Front.c_look(), mac.text("NSAppearanceNameDarkAqua")) })
+        .Widen { window, w, h } => if mac.Play.screen(window) is .Some(screen) {
+            let (was, room) = (mac.Kit.frame(window), Front.room(screen))
+            let (nw, nh) = (std.f64.max(was.w, std.f64.min(w.to_f64(), room.w)), std.f64.max(was.h, std.f64.min(h.to_f64(), room.h)))
+            // Its top left corner stays, unless that would leave the screen.
+            let x = std.f64.max(std.f64.min(was.x, room.x + room.w - nw), room.x)
+            let y = std.f64.max(was.y + was.h - nh, room.y)
+            if nw != was.w || nh != was.h { Front.reshape(window, mac.Rect { x, y, w: nw, h: nh }, true) }
+        }
         .Quit => mac.Kit.terminate(app, .None)
     }
 }
@@ -437,6 +459,13 @@ pub shareable extern service Front {
     @objc("keyWindow") fn key_window(a: mac.Obj) -> Option<mac.Obj>;
     @objc("orderOut:") fn hide(w: mac.Obj, from: Option<mac.Obj>);
     @objc("occlusionState") fn seen(w: mac.Obj) -> u64;
+    @objc_class("NSAppearance") fn c_look() -> mac.Obj;
+    @objc("appearanceNamed:") fn look_named(c: mac.Obj, name: mac.Obj) -> Option<mac.Obj>;
+    @objc("setAppearance:") fn set_look(app: mac.Obj, look: Option<mac.Obj>);
+    @objc("effectiveAppearance") fn look(v: mac.Obj) -> mac.Obj;
+    @objc("name") fn look_name(look: mac.Obj) -> mac.Obj;
+    @objc("visibleFrame") fn room(screen: mac.Obj) -> mac.Rect;
+    @objc("setFrame:display:") fn reshape(w: mac.Obj, move r: mac.Rect, now: bool);
 }
 
 /// Hears keys while other apps are in front, for push-to-talk. It only listens; every key still goes where it was going.

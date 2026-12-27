@@ -23,6 +23,8 @@ MIC_D = '''<path d="M4.2 27.6 h9.5" stroke="#000" stroke-opacity=".22" stroke-wi
 WAVES = ''.join(f'<path d="M{a} {b} q{c} {d} 0 {e}" fill="none" stroke="{s}" stroke-width="{w}" stroke-linecap="round"/>' for a, b, c, d, e, s, w in [(13.2, 11.6, 3.2, 4.4, 8.8, '#4b4b4b', 2.4), (17.4, 8.8, 4.6, 7.2, 14.4, '#6b6b6b', 2.4), (21.8, 6, 6, 10, 20, '#8b8b8b', 2.5), (26.2, 3.2, 7.4, 12.8, 25.6, '#a9a9a9', 2.5)])
 SPEAKER = '<rect x=".8" y="11.6" width="5.2" height="8.8" rx=".8" fill="url(#dark)" stroke="#222" stroke-width=".8"/><rect x="5.4" y="8.4" width="6" height="15.2" rx="1" fill="url(#steel)" stroke="#2c2c2c" stroke-width=".9"/><path d="M7 9.8 v12.4" stroke="#fff" stroke-opacity=".7"/>' + WAVES
 
+PHONES = '<path d="M5.4 20.6 V16.4 A11.6 11.6 0 0 1 28.6 16.4 V20.6" fill="none" stroke="#262626" stroke-width="4.4"/><path d="M5.4 20.6 V16.4 A11.6 11.6 0 0 1 28.6 16.4 V20.6" fill="none" stroke="#8b8b8b" stroke-width="2.4"/><path d="M7.4 11.2 A10.8 10.8 0 0 1 17 5.4" fill="none" stroke="#fff" stroke-opacity=".55" stroke-width="1.1" stroke-linecap="round"/>' + ''.join(f'<rect x="{x}" y="16.8" width="8" height="12.6" rx="3" fill="url(#dark)" stroke="#1d1d1d" stroke-width="1"/><path d="M{x+2.2} 19.4 v6.4" stroke="#fff" stroke-opacity=".45" stroke-width="1.2" stroke-linecap="round"/>' for x in (2.2, 23.8))
+
 def ball(c1, c2, c3, edge):
     return f'''<defs><radialGradient id="b" cx=".5" cy=".82" r=".85"><stop offset="0" stop-color="{c1}"/><stop offset=".55" stop-color="{c2}"/><stop offset="1" stop-color="{c3}"/></radialGradient>
 <linearGradient id="s" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".78"/><stop offset="1" stop-color="#fff" stop-opacity=".06"/></linearGradient></defs>
@@ -58,6 +60,7 @@ ICONS = {
  # name: (points, view, body)
  'mic': (34, 33, MIC_D), 'mic_off': (34, 33, MIC_D + CROSS),
  'speaker': (34, 33, SPEAKER), 'speaker_off': (34, 33, SPEAKER + CROSS),
+ 'phones': (34, 34, PHONES), 'phones_off': (34, 34, PHONES + CROSS),
  'screen': (34, 34, '''<rect x="1.8" y="1.8" width="30.4" height="24" rx="1.4" fill="#fdfdfd" stroke="#141414" stroke-width="1.7"/><rect x="5.2" y="5.2" width="23.6" height="17" fill="url(#blue)" stroke="#2a2a2a" stroke-width="1.1"/>
 <path d="M6 21.4 L22 6 H28 V12 L17 21.4 Z" fill="#fff" fill-opacity=".14"/><path d="M13.8 26 h6.4 v2.6 h-6.4 z" fill="#c9c9c9" stroke="#1a1a1a" stroke-width="1"/><path d="M9.4 32 q.4 -3.2 4 -3.2 h7.2 q3.6 0 4 3.2 z" fill="#f0f0f0" stroke="#141414" stroke-width="1.4" stroke-linejoin="round"/>'''),
  'camera': (40, 40, '''<path d="M31.4 9 L38.6 4.4 V19.4 L31.4 15.6 Z" fill="url(#steel)" stroke="#474747" stroke-width="1.2" stroke-linejoin="round"/><path d="M20 10 q0 -6.6 5 -6.6 h3 q3.4 0 3.4 4 v3" fill="none" stroke="#565656" stroke-width="3.4"/><path d="M20 10 q0 -6.6 5 -6.6 h3 q3.4 0 3.4 4" fill="none" stroke="#d4d4d4" stroke-width="1.2"/>
@@ -98,5 +101,5 @@ ICONS = {
  'trash': (18, 32, '<path d="M7 9 h18 l-1.6 19 q-.2 2 -2 2 h-10.8 q-1.8 0 -2 -2 z" fill="url(#steel)" stroke="#4c4c4c" stroke-width="1.5"/><path d="M12.4 13 v12 M16 13 v12 M19.6 13 v12" stroke="#4c4c4c" stroke-width="1.5"/><path d="M5 8 h22 M12.6 7.6 V4 h6.8 V7.6" fill="none" stroke="#4c4c4c" stroke-width="2.4"/>'),
 }
 for n in range(5): ICONS[f'wifi_{n}'] = (22, 32, wifi(n))
-for big, small in [('mic_off', 'mic_off_s'), ('speaker_off', 'speaker_off_s'), ('mic', 'mic_s'), ('speaker', 'speaker_s'), ('screen', 'screen_s'), ('camera', 'camera_s')]:
+for big, small in [('mic_off', 'mic_off_s'), ('speaker_off', 'speaker_off_s'), ('phones_off', 'phones_off_s'), ('mic', 'mic_s'), ('speaker', 'speaker_s'), ('screen', 'screen_s'), ('camera', 'camera_s')]:
     ICONS[small] = (20,) + ICONS[big][1:]

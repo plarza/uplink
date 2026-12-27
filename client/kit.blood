@@ -160,13 +160,15 @@ pub fn Kit.text(mut k: Kit, s: str, x: f32, y: f32, t: gfx.Type, i: gfx.Ink) -> 
 }
 /// Text whose middle is at height `y`.
 pub fn Kit.mid(mut k: Kit, s: str, x: f32, y: f32, t: gfx.Type, i: gfx.Ink) -> f32 needs { mac.Sys } { k.text(s, x, y + t.size * 0.36, t, i) }
+/// Pictures drawn in black and grey, which a dark window needs in white.
+fn inky(name: str) -> bool { match name { "mic" | "mic_s" | "mic_off" | "mic_off_s" | "speaker" | "speaker_s" | "speaker_off" | "speaker_off_s" | "phones" | "phones_off" | "phones_off_s" | "local_mute" | "wifi_0" | "wifi_1" | "wifi_2" | "wifi_3" | "wifi_4" | "drop" | "scroll_up" | "scroll_down" | "sub_right" | "tick" | "house" | "grip" | "water_chat" => true, _ => false } }
 pub fn Kit.icon(mut k: Kit, name: str, x: f32, y: f32, alpha: f32) {
     let a = art.find(name)
-    k.c.art(gfx.box(x, y, a.2.to_f32() / 2.0, a.3.to_f32() / 2.0), a, alpha, .None)
+    k.c.art(gfx.box(x, y, a.2.to_f32() / 2.0, a.3.to_f32() / 2.0), a, alpha, .None, k.c.dark && inky(name))
 }
 pub fn Kit.icon_in(mut k: Kit, name: str, b: gfx.Box, alpha: f32) {
     let a = art.find(name)
-    if a.2 > 0 { k.c.art(b, a, alpha, .None) }
+    if a.2 > 0 { k.c.art(b, a, alpha, .None, k.c.dark && inky(name)) }
 }
 
 /// Shows `text` beside the pointer once it has rested on `b`.
@@ -254,7 +256,10 @@ pub fn Kit.slider(mut k: Kit, name: str, b: gfx.Box, mut value: f32, low: f32, h
     }
     let x = b.x + (value - low) / (high - low) * b.w
     let q = gfx.box(x - 5.5, mid - 10.0, 11.0, 20.0)
-    k.plate(i, q, k.over(q) || k.m.grip == i, false, true, false)
+    let hot = k.over(q) || k.m.grip == i
+    k.plate(i, q, hot, false, true, false)
+    // At night the handle has to stand out from its groove.
+    if k.c.dark { k.c.dark = false; k.c.panel(q.shrink(1.0), gfx.ink(if hot { 0x9fb8cc } else { 0x85898f }), gfx.ink(if hot { 0x7593ab } else { 0x64686d }), 2.0, gfx.NONE, 0.0); k.c.dark = true }
     value != was
 }
 

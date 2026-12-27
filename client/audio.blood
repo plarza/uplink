@@ -11,7 +11,8 @@ pub enum Order {
     /// The server to talk on, and whether its channel is for music.
     Target { conn: Option<u32>, music: bool }
     Gate { muted: bool, held: bool, deaf: bool }
-    Loud { conn: u32, who: u16, db: f32, muted: bool }
+    /// How loud someone is or, with `share`, the sound of the screen they share.
+    Loud { conn: u32, who: u16, share: bool, db: f32, muted: bool }
     Gone { conn: u32, who: Option<u16> }
     CsLoops { samples: Vec<CsLoop> }
     CsLevels { levels: Vec<(u64,f32,f32)> }
@@ -437,7 +438,8 @@ priv fn spoken(name: str) -> bool { !(name.starts_with("chat_") || name.starts_w
 pub struct Lines { pub orders: std.sync.Receiver<Order>, pub net: std.sync.Sink<net.Order>, pub bell: mac.Obj, pub mouth_bell: mac.Obj, pub waker: net.Bell }
 
 priv fn db(x: f32) -> f32 { 20.0 * std.f32.log10(std.f32.max(x, 0.00001)) }
-priv fn factor(d: f32) -> f32 { std.f32.pow(10.0, d / 20.0) }
+/// A volume as a factor; the bottom of a slider is silence.
+priv fn factor(d: f32) -> f32 { if d <= -60.0 { 0.0 } else { std.f32.pow(10.0, d / 20.0) } }
 
 priv struct Tape { path: str, frames: u64, held: std.bytes.Bytes }
 
@@ -500,7 +502,7 @@ priv fn mixer(l: Lines, raw: std.sync.Shared<Ring>, mic: std.sync.Shared<Ring>, 
     let share: Option<u32> = .None
     let share_pcm: Vec<f32> = []
     let (seq, share_seq): (u16, u16) = (0, 0)
-    let loud: Vec<(u32, u16, f32, bool)> = []
+    let loud: Vec<(u32, u16, bool, f32, bool)> = []
     let pre: Vec<Vec<f32>> = []
     let open_until: u64 = 0
     let talking = false
@@ -530,6 +532,7 @@ priv fn mixer(l: Lines, raw: std.sync.Shared<Ring>, mic: std.sync.Shared<Ring>, 
     let ring_at: u64 = 0
     let frame: Vec<f32> = Vec.filled(voice.FRAME, 0.0f32)
     let mix: Vec<f32> = Vec.filled(PIECE * 2, 0.0f32)
+    let cast: Vec<f32> = Vec.filled(PIECE * 2, 0.0f32)
     let sounding = false
     let wake: u64 = 0
     let on: Vec<(u32, u16)> = []
@@ -566,7 +569,7 @@ priv fn mixer(l: Lines, raw: std.sync.Shared<Ring>, mic: std.sync.Shared<Ring>, 
                     if i.is_none() {
                         if voice.Speaker.open(conn, h.who, stream, stereo) is .Some(s) {
                             let n = move s
-                            for x in loud { if x.0 == conn && x.1 == h.who { n.gain = if x.3 { 0.0 } else { factor(x.2) } } }
+                            for x in loud { if x.0 == conn && x.1 == h.who && x.2 == stream { n.gain = if x.4 { 0.0 } else { factor(x.3) } } }
                             speakers.push(move n)
                             i = .Some(speakers.len() - 1)
                         }
@@ -581,7 +584,7 @@ priv fn mixer(l: Lines, raw: std.sync.Shared<Ring>, mic: std.sync.Shared<Ring>, 
                     music = m
                 }
                 .Gate { muted: b, held: c, deaf: d } => { muted = b; held = c; deaf = d }
-                .Loud { conn, who, db: d, muted: m } => { loud.retain { x => !(x.0 == conn && x.1 == who) }; loud.push((conn, who, d, m)); for s in mut speakers { if s.conn == conn && s.who == who { s.gain = if m { 0.0 } else { factor(d) } } } }
+                .Loud { conn, who, share: z, db: d, muted: m } => { loud.retain { x => !(x.0 == conn && x.1 == who && x.2 == z) }; loud.push((conn, who, z, d, m)); for s in mut speakers { if s.conn == conn && s.who == who && s.stream == z { s.gain = if m { 0.0 } else { factor(d) } } } }
                 .Gone { conn, who } => {
                     let k: u64 = 0
                     while k < speakers.len() { if speakers[k].conn == conn && (who.is_none() || who == .Some(speakers[k].who)) { if speakers.try_remove(k) is .Some(s) { s.close() } } else { k += 1 } }
@@ -768,19 +771,21 @@ priv fn mixer(l: Lines, raw: std.sync.Shared<Ring>, mic: std.sync.Shared<Ring>, 
             let need = ears.with({ r => r.speech.last.load(.Relaxed) }) + AHEAD
             while ears.with({ r => r.count() }) / 2 < need {
                 for x in mut mix { x = 0.0 }
+                for x in mut cast { x = 0.0 }
                 let k: u64 = 0
                 while k < speakers.len() {
+                    // Shared screens have a volume of their own.
+                    if speakers[k].stream { let _ = speakers[k].play(past, mut cast, PIECE, now); k += 1; continue }
                     let was = on.contains((speakers[k].conn, speakers[k].who))
                     let now_on = speakers[k].play(past, mut mix, PIECE, now)
-                    if speakers[k].stream { k += 1; continue }
                     if now_on != was {
                         if now_on { on.push((speakers[k].conn, speakers[k].who)) } else { let w = (speakers[k].conn, speakers[k].who); on.retain { x => x != w } }
                         stage.tell(.Sound { news: .Speaks { conn: speakers[k].conn, who: speakers[k].who, on: now_on } })
                     }
                     k += 1
                 }
-                let v = if deaf { 0.0 } else { factor(play.voice) }
-                for x in mut mix { x *= v }
+                let (v, c) = if deaf { (0.0f32, 0.0f32) } else { (factor(play.voice), factor(play.shares)) }
+                for i in 0..mix.len() { mix[i] = mix[i] * v + cast[i] * c }
                 if ringing && now >= ring_at { ring_at = now + 3000 * MS; ui.clips.push(Clip { name: "~ring", at: 0, left: std.u64.MAX }) }
                 if !ui.clips.is_empty() { play_clips(mut ui.clips, ui.sounds, mut mix, factor(play.sounds)) }
                 if tape.is_some() { let w = std.bytes.Bytes.with_capacity(PIECE * 4); for i in 0..PIECE * 2 { let m: f32 = if i / 2 < mine.len() { mine[i / 2] } else { 0.0 }; w.push_u16_le((std.f32.clamp(mix[i] + m, -1.0, 1.0) * 32767.0).to_i16().to_u16()) }; let q = std.mem.replace(mut tape, .None); if move q is .Some(y) { let z = move y; tape_add(mut z, w, false); tape = .Some(move z) }; mine.drop_front(std.num.min(PIECE, mine.len())) }
@@ -799,9 +804,10 @@ priv fn mixer(l: Lines, raw: std.sync.Shared<Ring>, mic: std.sync.Shared<Ring>, 
             let need = ears.with({ r => r.speech.last.load(.Relaxed) }) + AHEAD
             while (ambient || !arena.idle() || !games.clips.is_empty()) && ears.with({ r => r.game.count() }) / 2 < need {
                 for x in mut probe { x = 0.0 }
-                if ambient { ambient = cs_mix(mut rooms,mut probe,factor(play.sounds)) }
-                play_clips(mut games.clips, games.sounds, mut probe, factor(play.sounds))
-                arena.mix(mut probe, factor(play.sounds))
+                let v = if deaf { 0.0 } else { factor(play.games) }
+                if ambient { ambient = cs_mix(mut rooms,mut probe,v) }
+                play_clips(mut games.clips, games.sounds, mut probe, v)
+                arena.mix(mut probe, v)
                 if fake && probe.view_of().any({ x => x != 0.0 }) { effects += 1 }
                 ears.with({ r => r.game.push(probe) })
             }

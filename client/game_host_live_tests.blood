@@ -42,3 +42,23 @@ test "game host renderer retries back off and saturate" {
     for _ in 0..16 { r.failed(0) }
     assert r.at == 8192000000 && r.delay == 8192
 }
+
+// A real window, never put on the screen. Its pane is measured from the top, AppKit's views from the bottom.
+test "a match is drawn in its pane of the window and follows it" {
+    provide { mac.Sys, mac.Kit, std.sys.SystemStdio } {
+        let pool = mac.Sys.pool_push()
+        let _ = mac.Kit.app(mac.Kit.c_app())
+        let (win, _) = stage.make_window("Uplink", 1280.0, 832.0, (768.0, 512.0), true)
+        let tall = mac.Kit.bounds(mac.Kit.content(win)).h
+        for (x, w) in [(377.0f64, 886.0f64), (448.0, 815.0)] {
+            if std.hot.try_box_new_shared<Layout>(Layout { window: win, rect: mac.Rect { x, y: 119.0, w, h: 671.0 } }) is .Ok(id) { let _ = mac.Sys.retain(win); layout(id) }
+            let v = mac.Sys.kept(mac.Sys.c_object(), VIEW)
+            assert v != 0
+            let r = mac.Kit.frame(mac.from_id(v))
+            assert r.x == x && r.w == w && r.h == 671.0 && r.y == tall - 119.0 - 671.0
+        }
+        layout(0)
+        assert mac.Sys.kept(mac.Sys.c_object(), VIEW) == 0
+        mac.Sys.pool_pop(pool)
+    }
+}

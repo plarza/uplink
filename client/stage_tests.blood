@@ -1,0 +1,22 @@
+namespace stage
+
+// A real window, never put on the screen.
+test "a window follows the look that is chosen, and grows" {
+    provide { mac.Sys, mac.Kit, mac.Play, mac.Low, Notes, Front, std.sys.SystemStdio } {
+        let pool = mac.Sys.pool_push()
+        classes()
+        let app = mac.Kit.app(mac.Kit.c_app())
+        let (win, _) = make_window("Uplink", 1280.0, 832.0, (768.0, 512.0), true)
+        let view = mac.Kit.content(win)
+        Front.set_look(app, Front.look_named(Front.c_look(), mac.text("NSAppearanceNameDarkAqua")))
+        assert night(view)
+        Front.set_look(app, Front.look_named(Front.c_look(), mac.text("NSAppearanceNameAqua")))
+        assert !night(view)
+        Front.set_look(app, .None)
+        on_look(view, view)
+        let was = mac.Kit.frame(win)
+        Front.reshape(win, mac.Rect { x: was.x, y: was.y, w: was.w + 64.0, h: was.h }, true)
+        assert mac.Kit.frame(win).w == was.w + 64.0
+        mac.Sys.pool_pop(pool)
+    }
+}

@@ -87,9 +87,9 @@ pub fn App.dial(mut a: App, i: u64) {
     // The address at home comes first: a home router rarely lets its own public address be used from inside.
     a.orders.push(.Open { conn: a.conns[i].id, places: [c.lan.clone(), c.address.clone()], key: c.key.clone(), secret: a.set.secret.clone(), hello })
 }
-pub fn App.status(a: App) -> wire.Status { wire.Status { mic_muted: a.mic_muted, sound_muted: a.sound_muted, no_mic: !a.no_mic.is_empty(), away: a.away, recording: a.recording } }
+pub fn App.status(a: App) -> wire.Status { wire.Status { mic_muted: a.mic_muted, sound_muted: a.deaf, no_mic: !a.no_mic.is_empty(), away: a.away, recording: a.recording } }
 fn App.tell_status(mut a: App) { if a.live() { let status = a.status(); a.up(.Now { status }) }; a.gate() }
-pub fn App.gate(mut a: App) { a.sounds.push(.Gate { muted: a.mic_muted || a.held.contains(Deed.PushToMute), held: a.held.contains(Deed.PushToTalk), deaf: a.sound_muted }) }
+pub fn App.gate(mut a: App) { a.sounds.push(.Gate { muted: a.mic_muted || a.held.contains(Deed.PushToMute), held: a.held.contains(Deed.PushToTalk), deaf: a.deaf }) }
 fn App.setup(mut a: App) { a.save = true; a.sounds.push(.Setup { capture: a.set.mic.clone(), playback: a.set.ears.clone() }) }
 
 /// Forgets who was there.
@@ -152,8 +152,8 @@ pub fn App.net_news(mut a: App, conn: u32, move news: net.News) {
         .Game { map, data } => if map == a.conns[i].arena && map != wire.NO_MAP {
             let state: Option<wire.GameFrame> = wire.decode_frame(data)
             if move state is .Some(frame) {
-                if a.at == i && a.set.sounds != 0 {
-                    if !a.sound_muted { if map < 256 { a.q3_sounds(i, frame) } else if map / 256 == 2 { a.et_heard(i, frame) } else if map / 256 == 3 { a.tfc_sounds(i, frame) } else if map / 256 == 1 { a.cs_sounds(i, frame) } else { game_sounds(mut a.sounds, (map / 256).to_u8(), a.conns[i].you, a.conns[i].snapshot, frame) } }
+                if a.at == i {
+                    if !a.deaf { if map < 256 { a.q3_sounds(i, frame) } else if map / 256 == 2 { a.et_heard(i, frame) } else if map / 256 == 3 { a.tfc_sounds(i, frame) } else if map / 256 == 1 { a.cs_sounds(i, frame) } else { game_sounds(mut a.sounds, (map / 256).to_u8(), a.conns[i].you, a.conns[i].snapshot, frame) } }
                 }
                 a.conns[i].et_count_shots(frame)
                 a.conns[i].snapshot = move frame
@@ -186,7 +186,7 @@ fn App.heard(mut a: App, i: u64, move down: wire.Down) {
     match down {
         .Playing { id: who, map } => a.conns[i].membership(who, map)
         .GameSaid { from, map, text, side, dead } => if a.conns[i].arena == map && a.conns[i].heard.len() < 64 { a.conns[i].heard.push(Heard { from, text: move text, side, dead }) }
-        .GameDenied { why, .. } => { a.conns[i].denied = move why; a.conns[i].choosing = true }
+        .GameDenied { why, .. } => { a.conns[i].denied = move why; a.conns[i].choosing = true; if a.conns[i].arena != wire.NO_MAP { a.conns[i].game_list = false } }
         .Welcome { you: me, server, code, channels, clients, pack } => {
             a.conns[i].closed = games_closed(pack)
             a.conns[i].reset_games()
@@ -404,7 +404,11 @@ fn App.unwatch(mut a: App, i: u64, who: u16, kind: wire.Shown) {
     a.shows.push(.Watch { conn: id, who, kind, on: false })
     if a.conns[i].watching.is_empty() { a.apart = false }
 }
-fn App.voice_of(mut a: App, i: u64, p: wire.Client) { a.sounds.push(.Loud { conn: a.conns[i].id, who: p.id, db: a.set.db_of(p.uid), muted: a.set.is_muted(p.uid) }) }
+fn App.voice_of(mut a: App, i: u64, p: wire.Client) {
+    a.sounds.push(.Loud { conn: a.conns[i].id, who: p.id, share: false, db: a.set.db_of(p.uid), muted: a.set.is_muted(p.uid) })
+    let (db, muted) = a.set.share_of(p.uid)
+    a.sounds.push(.Loud { conn: a.conns[i].id, who: p.id, share: true, db, muted })
+}
 fn App.face(mut a: App, conn: u32, p: wire.Client) { for f in a.faces { if f.uid == p.uid && f.stamp == p.avatar { return } }; a.orders.push(.Say { conn, up: .GetAvatar { uid: p.uid.clone() } }) }
 fn App.miss(mut a: App) { a.missed += 1; if a.set.notify { a.jobs.push(.Attention) }; if a.set.dock_badge { a.jobs.push(.Badge { text: "${a.missed}" }) } }
 /// The chat with someone, there or not. `nick` is for when they are not.
@@ -443,8 +447,19 @@ pub fn App.act(mut a: App, c: act.Cmd) {
         .Quit => a.jobs.push(.Quit)
         .Restart => { a.restart = true; a.jobs.push(.Quit) }
         .Update => a.checks.push(.Check)
-        .MicMute => { a.mic_muted = !a.mic_muted; a.sound(if a.mic_muted { "mic_muted" } else { "mic_activated" }); a.tell_status() }
-        .SoundMute => { if !a.sound_muted { a.sound("sound_muted") }; a.sound_muted = !a.sound_muted; if !a.sound_muted { a.sound("sound_resumed") }; a.tell_status() }
+        .MicMute => {
+            // Speaking again means hearing again: nobody talks to people they cannot hear.
+            if a.deaf { a.deaf = false; a.mic_muted = false } else { a.mic_muted = !a.mic_muted }
+            a.sound(if a.mic_muted { "mic_muted" } else { "mic_activated" })
+            a.tell_status()
+        }
+        .Deafen => {
+            a.deaf = !a.deaf
+            if a.deaf { a.mic_before = a.mic_muted; a.mic_muted = true } else { a.mic_muted = a.mic_before }
+            a.sound(if a.deaf { "sound_muted" } else { "sound_resumed" })
+            a.tell_status()
+        }
+        .Look { theme } => { a.set.theme = theme; a.save = true; a.jobs.push(.Look { theme }) }
         .Away => { a.away = !a.away; a.sound(if a.away { "away_activated" } else { "away_deactivated" }); a.tell_status() }
         .Nick => a.prompt("Change Nickname", "Nickname", a.set.nick, "Save", .Nick)
         .SetPicture => { a.picking.push((1, .SetPicture)); a.jobs.push(.PickFile { id: 1 }) }
@@ -458,9 +473,10 @@ pub fn App.act(mut a: App, c: act.Cmd) {
         .Watch { client, kind } => if a.live() {
             let id = a.conns[at].id
             if a.conns[at].watching.contains((client, kind)) { a.unwatch(at, client, kind); if client == a.conns[at].you { a.shows.push(.Preview { kind, on: false }) } else { a.up(.Watch { client, kind, on: false }) } }
-            else { a.conns[at].watching.push((client, kind)); if client == a.conns[at].you { a.shows.push(.Preview { kind, on: true }) } else { a.shows.push(.Watch { conn: id, who: client, kind, on: true }); a.up(.Watch { client, kind, on: true }) } }
+            else { a.conns[at].watching.push((client, kind)); if client == a.conns[at].you { a.shows.push(.Preview { kind, on: true }) } else { a.shows.push(.Watch { conn: id, who: client, kind, on: true }); a.up(.Watch { client, kind, on: true }) }; a.conns[at].pick = .Client { id: client } }
         }
         .Theatre => a.apart = !a.apart
+        .Details => { a.set.details = !a.set.details; a.save = true }
         .Call { client } => if a.live() && !a.conns[at].ringing.contains(client) { a.conns[at].ringing.push(client); a.up(.Call { client }); a.ringer() }
         .HangUp => if a.live() {
             for who in a.conns[at].ringing.clone() { a.up(.Answer { client: who, yes: false }) }
@@ -499,7 +515,7 @@ pub fn App.act(mut a: App, c: act.Cmd) {
         .Unban { uid } => a.up(.Ban { uid, on: false })
         .SetRole { uid, role } => a.up(.SetRole { uid, role })
         .Bring { client } => if has { let to = a.conns[at].here(); a.up(.Join { client, channel: to }) }
-        .Mute { client } => if has { if a.conns[at].client(client) is .Some(p) { a.loudness(at, p, .None, true) } }
+        .Mute { client } => if has { if a.conns[at].client(client) is .Some(p) { a.loudness(at, p, false, .None, true) } }
         .CopyText { text } => a.jobs.push(.Copy { text })
         .OpenUrl { url } => if url.starts_with("uplink://") { let (m, t) = read_link(url); a.connect(m, t) } else if rich.read_file_link(url) is .Some(f) { if a.live() { a.want_file = (a.conns[a.at].id, f.0, "/${f.2}", f.1); a.picking.push((3, .Files { channel: f.0 })); a.jobs.push(.SaveFile { id: 3, name: f.2.clone() }) } } else { a.jobs.push(.Url { url }) }
     }
@@ -511,13 +527,14 @@ pub fn App.stop_showing(mut a: App, kind: wire.Shown) {
     if kind == .Screen { a.sounds.push(.Share { conn: .None }) }
     if a.live() { a.up(.Show { showing: wire.Showing { kind, w: 0, h: 0, fps: 0, sound: false }, on: false }); let you = a.conns[a.at].you; a.unwatch(a.at, you, kind) }
 }
-pub fn App.loudness(mut a: App, i: u64, p: wire.Client, db: Option<f32>, flip: bool) {
-    let was = Loudness { uid: p.uid.clone(), db: 0.0, muted: false }
+/// Turns someone, or with `share` the sound of their screen, up or down, or silences it.
+pub fn App.loudness(mut a: App, i: u64, p: wire.Client, share: bool, db: Option<f32>, flip: bool) {
+    let was = Loudness { uid: p.uid.clone() }
     for l in a.set.loud { if l.uid == p.uid { was = l.clone() } }
-    if db is .Some(d) { was.db = d }
-    if flip { was.muted = !was.muted }
+    if db is .Some(d) { if share { was.share = d } else { was.db = d } }
+    if flip { if share { was.hushed = !was.hushed } else { was.muted = !was.muted } }
     a.set.loud.retain { l => l.uid != p.uid }
-    if was.db != 0.0 || was.muted { a.set.loud.push(was) }
+    if was != (Loudness { uid: p.uid.clone() }) { a.set.loud.push(was) }
     a.save = true
     a.voice_of(i, p)
 }

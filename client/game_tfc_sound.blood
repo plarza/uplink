@@ -378,7 +378,7 @@ fn tfc_loops(e: TfcEar, frame: wire.GameFrame) -> Vec<(str,f32,f32)> {
 /// Loading the bank, and silence on the way out.
 fn tfc_room_sync(mut a: App) needs { mac.Sys, gamerender.Metal } {
     let map = if a.live() { a.conns[a.at].arena } else { wire.NO_MAP }
-    let on = a.prepared && !a.sound_muted && a.set.sounds != 0 && map != wire.NO_MAP && map/256 == 3
+    let on = a.prepared && !a.deaf && map != wire.NO_MAP && map/256 == 3
     if !on {
         if !a.tfc_room.quiet { a.tfc_room = TfcRoom { asked: a.tfc_room.asked }; a.sounds.push(.Q3Loops { list: [] }) }
         return

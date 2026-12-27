@@ -24,7 +24,7 @@ pub struct Lines {
 }
 
 /// A window on screen.
-priv struct Win { playing: bool = false, overlay: bool = false, key: u32, kind: Kind, sheet: u32, window: Option<mac.Obj>, layer: Option<mac.Obj>, number: i64, w: f32, h: f32, scale: f32, mem: kit.Mem, dirty: bool, wake: u64, last: u64, seen: bool, sized: (f32, f32, f32), shown: bool, cursor: kit.Cursor }
+priv struct Win { playing: bool = false, overlay: bool = false, free: bool = false, roomy: bool = false, key: u32, kind: Kind, sheet: u32, window: Option<mac.Obj>, layer: Option<mac.Obj>, number: i64, w: f32, h: f32, scale: f32, mem: kit.Mem, dirty: bool, wake: u64, last: u64, seen: bool, sized: (f32, f32, f32), shown: bool, cursor: kit.Cursor }
 /// Pictures the GPU may still be reading.
 priv struct Held { image: mac.Obj, luma: mac.Obj, chroma: mac.Obj, until: u64 }
 
@@ -66,6 +66,7 @@ pub fn ui(l: Lines) needs { gamerender.Metal, std.sys.Process, mac.Sys, mac.Kit,
     a.wants_devices = true
     let wins: Vec<Win> = []
     let next_key: u32 = 0
+    if a.set.theme != .Auto { l.desk.ask(.Look { theme: a.set.theme }) }
     open_window(l, mut wins, mut next_key, .Main, "Uplink", (a.set.width, a.set.height))
     let held: Vec<Held> = []
     let rows: Vec<stage.Row> = []
@@ -129,7 +130,9 @@ pub fn ui(l: Lines) needs { gamerender.Metal, std.sys.Process, mac.Sys, mac.Kit,
                 }
                 .Key { window, key } => {
                     if a.catching { continue }
-                    if a.live() && a.conns[a.at].arena != wire.NO_MAP && wins.view_of().any({ w => w.kind == .Main && w.number == window }) {
+                    // Someone writing beside a match means what they type for the chat.
+                    let gaming = a.live() && a.conns[a.at].arena != wire.NO_MAP && wins.view_of().any({ w => w.kind == .Main && w.number == window && !writing(w.mem) })
+                    if gaming {
                         let title = (a.conns[a.at].arena/256).to_u64()+1
                         if a.conns[a.at].typing.is_some() {
                             if key.mods.main() && key.text == "v" { paste_to = window; l.desk.ask(.Read); continue }
@@ -137,16 +140,16 @@ pub fn ui(l: Lines) needs { gamerender.Metal, std.sys.Process, mac.Sys, mac.Kit,
                             all_dirty(mut wins)
                             continue
                         }
-                        if !key.again && !key.mods.main() && !a.conns[a.at].choosing && a.conns[a.at].game_menu == 0 {
+                        if !key.again && !key.mods.main() && !menu_up(a.conns[a.at]) {
                             if say_key(key.code,title) is .Some(side) { a.conns[a.at].typing = .Some(Typing { side }); a.skip_letter = true; all_dirty(mut wins); continue }
                         }
                     }
                     // Before the first click, or after a focus change, AppKit
                     // delivers keys to the content view. Keep menu keys live.
                     let page = game_host.menu_page(key.code,if a.live() && a.conns[a.at].arena != wire.NO_MAP { (a.conns[a.at].arena/256).to_u64()+1 } else { 0 })
-                    if page != 0 && a.live() && a.conns[a.at].arena != wire.NO_MAP && wins.view_of().any({ w => w.kind == .Main && w.number == window }) {
+                    if page != 0 && gaming {
                         if key.again { continue }
-                        if !a.conns[a.at].choosing && a.conns[a.at].game_menu == 0 {
+                        if !menu_up(a.conns[a.at]) {
                             a.conns[a.at].game_menu = page
                             all_dirty(mut wins)
                             continue
@@ -155,17 +158,17 @@ pub fn ui(l: Lines) needs { gamerender.Metal, std.sys.Process, mac.Sys, mac.Kit,
                     if key.mods.main() && key.text == "v" { paste_to = window; l.desk.ask(.Read); continue }
                     if wins.find_index({ q => q.number == window }) is .Some(i) { wins[i].mem.input.mods = key.mods; wins[i].mem.input.keys.push(key); pass(l, mut k, mut a, mut wins, i, tags) }
                 }
-                .Text { window, text } => if a.live() && a.conns[a.at].typing.is_some() {
+                .Text { window, text } => if says(a, wins, window) {
                     // The letter of the key that opened the line is not part of it.
                     let first = std.mem.replace(mut a.skip_letter,false)
                     if !first { if std.mem.replace(mut a.conns[a.at].typing,.None) is .Some(t) { t.push(text,(a.conns[a.at].arena/256).to_u8()); t.marked = ""; a.conns[a.at].typing = .Some(move t) } }
                     all_dirty(mut wins)
                 } else if !a.catching { if wins.find_index({ q => q.number == window }) is .Some(i) { wins[i].mem.input.typed.push(text); pass(l, mut k, mut a, mut wins, i, tags) } }
-                .Marked { window, text } => if a.live() && a.conns[a.at].typing.is_some() {
+                .Marked { window, text } => if says(a, wins, window) {
                     if std.mem.replace(mut a.conns[a.at].typing,.None) is .Some(t) { t.marked = text.clone(); a.conns[a.at].typing = .Some(move t) }
                     all_dirty(mut wins)
                 } else { for x in mut wins { if x.number == window { x.mem.input.marked = text.clone(); x.dirty = true } } }
-                .Clip { text } => if a.live() && a.conns[a.at].typing.is_some() {
+                .Clip { text } => if says(a, wins, paste_to) {
                     if std.mem.replace(mut a.conns[a.at].typing,.None) is .Some(t) { t.push(text,(a.conns[a.at].arena/256).to_u8()); a.conns[a.at].typing = .Some(move t) }
                     all_dirty(mut wins)
                 } else { k.clip = text; if wins.find_index({ q => q.number == paste_to }) is .Some(i) { wins[i].mem.input.keys.push(kit.Key { code: 9, text: "v", mods: kit.Mods { cmd: true }, again: false }); pass(l, mut k, mut a, mut wins, i, tags) } }
@@ -187,7 +190,12 @@ pub fn ui(l: Lines) needs { gamerender.Metal, std.sys.Process, mac.Sys, mac.Kit,
                 .File { id, path } => { picked(mut a, id, path); all_dirty(mut wins) }
                 .Dropped { path } => { drop_file(mut a, path); all_dirty(mut wins) }
                 .Quit => a.quit = true
-                .GameCapture => all_dirty(mut wins)
+                .GameCapture => {
+                    // The keys are the game's now, and nothing stays open over it.
+                    if game_host.captured() { for x in mut wins { if x.kind == .Main { x.mem.focus = 0; x.mem.popup = .None } } }
+                    all_dirty(mut wins)
+                }
+                .Night { on } => { a.night = on; all_dirty(mut wins) }
                 .GameSay { side } => {
                     if a.live() && a.conns[a.at].arena != wire.NO_MAP && a.conns[a.at].game_menu == 0 { a.skip_letter = false; a.conns[a.at].typing = .Some(Typing { side }) } else { game_host.typed() }
                     all_dirty(mut wins)
@@ -303,6 +311,10 @@ pub fn ui(l: Lines) needs { gamerender.Metal, std.sys.Process, mac.Sys, mac.Kit,
     }
 }
 
+/// Whether the keys of a window go into something being written beside a match.
+priv fn writing(m: kit.Mem) -> bool { m.focus == kit.id("say") || m.focus == kit.id("find") }
+/// Whether what is typed is said in the match.
+priv fn says(a: App, wins: Vec<Win>, window: i64) -> bool { a.live() && a.conns[a.at].typing.is_some() && !wins.view_of().any({ w => w.kind == .Main && w.number == window && writing(w.mem) }) }
 /// What of the numbers that come by themselves is on show, to tell when it changed.
 priv fn standing_of(a: App) -> (u32, u64) { if a.conns.is_empty() { (0, 0) } else { let n: u64 = 0; for j in a.conns[a.at].jobs { if !j.over && j.size > 0 { n += j.done * 100 / j.size + 1 } }; (a.conns[a.at].ping, n) } }
 priv fn all_dirty(mut wins: Vec<Win>) { for w in mut wins { w.dirty = true } }
@@ -312,7 +324,7 @@ priv fn open_window(l: Lines, mut wins: Vec<Win>, mut next: u32, kind: Kind, tit
     next += 1
     wins.push(new_win(key, kind, 0))
     let r = room_for(kind)
-    l.desk.ask(.Open { key, title: title.clone(), w: size.0, h: size.1, least: if kind == .Main { (610.0, 640.0) } else { (480.0, 300.0) }, size: r.2, over: 0 })
+    l.desk.ask(.Open { key, title: title.clone(), w: size.0, h: size.1, least: if kind == .Main { (768.0, 512.0) } else { (480.0, 300.0) }, size: r.2, over: 0 })
 }
 priv fn open_sheet(l: Lines, mut wins: Vec<Win>, mut next: u32, mut s: Sheet, size: (f32, f32)) needs { mac.Sys, mac.Low, stage.Notes } {
     let key = next
@@ -338,25 +350,32 @@ priv fn pass(l: Lines, mut k: kit.Kit, mut a: App, mut wins: Vec<Win>, i: u64, t
     wins[i].last = now
     let busy = k.m.input.press || k.m.input.release || k.m.input.right || !k.m.input.keys.is_empty() || !k.m.input.typed.is_empty()
     let playing = wins[i].kind == .Main && a.live() && a.conns[a.at].arena != wire.NO_MAP
-    if playing { k.m.popup = .None }
+    if playing && !wins[i].playing { k.m.focus = 0 }
+    k.c.dark = a.dark()
     k.begin(wins[i].w, wins[i].h, wins[i].scale, now)
     if wins[i].kind == .Main {
         a.viewport = .None
         // Opening and dismissing can land in the same event batch, before
         // even one menu frame has been published.
-        let in_menu = playing && (a.conns[a.at].game_menu != 0 || a.conns[a.at].choosing)
+        let in_menu = playing && menu_up(a.conns[a.at])
         main_window(mut k, mut a)
-        let was_menu = wins[i].overlay
+        let was_free = wins[i].free
+        // A game is for a pane it can be seen in: a narrow window grows once, when one opens.
+        let gaming = title_page(a) != 0
+        if gaming && !wins[i].roomy { if wins[i].window is .Some(o) { a.jobs.push(.Widen { window: o, w: a.set.side + 720.0, h: 640.0 }) } }
+        wins[i].roomy = gaming
         wins[i].playing = a.viewport.is_some()
-        wins[i].overlay = wins[i].playing && a.live() && (a.conns[a.at].game_menu != 0 || a.conns[a.at].choosing)
+        wins[i].overlay = wins[i].playing && a.live() && menu_up(a.conns[a.at])
         if !l.desk.hidden && a.viewport != a.displayed {
             a.displayed = a.viewport
             if a.viewport is .Some(b) && wins[i].window is .Some(w) { game_host.show(w, b.x, b.y, b.w, b.h) }
             else { game_host.hide() }
         }
         let resume = in_menu && busy && !wins[i].overlay
-        if !l.desk.hidden && wins[i].playing && (was_menu != wins[i].overlay || resume) {
-            game_host.pointer(wins[i].overlay, resume)
+        // The pointer is the window's while a menu is open, the game's or one of the window's own over it.
+        wins[i].free = wins[i].overlay || k.m.popup.is_some()
+        if !l.desk.hidden && wins[i].playing && (was_free != wins[i].free || resume) {
+            game_host.pointer(wins[i].free, resume)
         }
     } else if wins[i].kind == .Theatre { let s = sheet(.Theatre, ""); dialog(mut k, mut a, mut s) }
     else {
@@ -391,18 +410,14 @@ priv fn show(l: Lines, mut gpu: gfx.Gpu, k: kit.Kit, mut w: Win) needs { gameren
     if l.desk.hidden && !w.mem.input.active { return }
     if w.kind == .Main && !l.desk.hidden {
         if w.playing { gpu.close_preview() }
-        gpu.publish(k.c, k.l, w.overlay)
-        // The game owns the entire surface. Keep the previous app drawable
-        // behind it until the first match frame is ready.
-        if w.playing {
-            if !w.shown { w.shown = true; let _ = mac.Low.signal(l.desk.frame) }
-            return
-        }
+        gpu.publish(k.c, k.l)
+        // A match asks for a look several times a second. What has not changed beside it is not drawn again.
+        if w.playing { if gpu.same(k.c) && w.shown { return } } else { gpu.changed() }
     }
     let .Some(layer) = w.layer else { return }
     if w.sized != (w.w, w.h, w.scale) { w.sized = (w.w, w.h, w.scale); mac.Sys.set_drawable(layer, mac.Pair { x: (w.w * w.scale).to_f64(), y: (w.h * w.scale).to_f64() }) }
     let .Some(d) = mac.Sys.next_drawable(layer) else { return }
-    if gpu.encode(k.c, k.l, mac.Sys.target(d), false) is .Some(cmd) {
+    if gpu.encode(k.c, k.l, mac.Sys.target(d), false, l.desk.hidden) is .Some(cmd) {
         mac.Sys.present(cmd, d)
         mac.Sys.commit(cmd)
         // macOS is waiting to show a new window, or to move the edge of one.
@@ -514,7 +529,7 @@ pub fn shortcut(mut a: App, key: kit.Key) {
     if m.alt && !m.main() && key.code == 35 { a.act(.Settings { page: 0 }); return }
     if !m.main() || m.alt { return }
     let c: act.Cmd = if m.shift {
-        match key.code { 46 => .MicMute, 2 => .SoundMute, 1 => .Screen, 15 => .Record, _ => return }
+        match key.code { 46 => .MicMute, 2 => .Deafen, 1 => .Screen, 15 => .Record, _ => return }
     } else {
         match key.code { 1 => .Connect, 2 => .Disconnect, 12 => .Quit, 13 => .CloseTab, 3 => .Find, 43 => .Settings { page: 0 }, 120 => .People, _ => return }
     }
@@ -561,7 +576,7 @@ fn global_key(mut a: App, code: u16, mods: kit.Mods, down: bool) {
             a.aim_voice()
         } else if down {
             match h.deed {
-                .MuteMic => a.act(.MicMute), .MuteSound => a.act(.SoundMute), .Away => a.act(.Away), .HangUp => a.act(.HangUp)
+                .MuteMic => a.act(.MicMute), .Deafen => a.act(.Deafen), .Away => a.act(.Away), .HangUp => a.act(.HangUp)
                 .Volume | .VolumeDown => { a.set.ears.voice = std.f32.clamp(a.set.ears.voice + (if h.deed == .Volume { 2.0 } else { -2.0 }), -40.0, 6.0); a.setup() }
                 _ => {}
             }
@@ -752,7 +767,9 @@ priv fn play(l: Lines, mut gpu: gfx.Gpu, mut k: kit.Kit, mut a: App, mut wins: V
         "leave" => a.act(.Quit)
         "mute" => a.act(.MicMute)
         "hangup" => a.act(.HangUp)
-        "deaf" => a.act(.SoundMute)
+        "deaf" => a.act(.Deafen)
+        "look" => a.act(.Look { theme: match rest { "dark" => .Dark, "light" => .Light, _ => .Auto } })
+        "details" => a.set.details = rest == "on"
         "away" => a.act(.Away)
         _ => std.sys.Stdio.eprintln("unknown: $line")
     }

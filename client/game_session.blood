@@ -3,6 +3,7 @@ namespace uplink
 fn Conn.reset_games(mut c: Conn) {
     c.playing.clear()
     c.arena = wire.NO_MAP
+    c.turn = .None
     c.snapshot = wire.GameFrame {}
     c.choosing = false
     c.join_after = wire.NO_MAP
@@ -24,6 +25,7 @@ fn Conn.membership(mut c: Conn, who: u16, map: u16) {
         c.weapon_request = 0
         c.join_after = wire.NO_MAP
         c.snapshot = wire.GameFrame {}
+        if std.mem.replace(mut c.turn, .None) is .Some(game) { if map == wire.NO_MAP { c.choosing = true; c.game_list = false; c.title_index = game } }
     }
 }
 

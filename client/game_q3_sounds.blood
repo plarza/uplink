@@ -236,10 +236,10 @@ fn q3_room_sync(mut a: App) needs { mac.Sys, gamerender.Metal } {
         let page = if c.arena < 256 || (c.choosing && c.title_index == 0) { c.game_menu } else { 0u8 }
         if page != a.q3_room.page {
             a.q3_room.page = page
-            if !a.sound_muted && a.set.sounds != 0 { menu_sound(mut a,if page == 0 { "fx0_menu3" } else { "fx0_menu1" }) }
+            if !a.deaf { menu_sound(mut a,if page == 0 { "fx0_menu3" } else { "fx0_menu1" }) }
         }
     }
-    let on = a.live() && a.prepared && !a.sound_muted && a.set.sounds != 0 && a.conns[a.at].arena < 256
+    let on = a.live() && a.prepared && !a.deaf && a.conns[a.at].arena < 256
     if !on {
         if !a.q3_room.quiet { a.q3_room.quiet = true; a.q3_room.map = wire.NO_MAP; a.sounds.push(.Q3Loops { list: [] }) }
         return

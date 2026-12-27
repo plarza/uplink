@@ -9,6 +9,57 @@ pub fn Ink.fade(i: Ink, a: f32) -> Ink { Ink { a: i.a * a, ..i } }
 pub fn Ink.mix(a: Ink, b: Ink, t: f32) -> Ink { Ink { r: a.r + (b.r - a.r) * t, g: a.g + (b.g - a.g) * t, b: a.b + (b.b - a.b) * t, a: a.a + (b.a - a.a) * t } }
 pub const NONE: Ink = Ink { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
 
+// ---- Night ----
+
+// Every colour is chosen once, for the light window. The dark one is worked out from it in Oklab, where a step of
+// lightness looks as large in any hue: paper turns dark, ink turns light, and what is red stays red.
+fn linear(x: f32) -> f32 { if x <= 0.04045 { x / 12.92 } else { std.f32.pow((x + 0.055) / 1.055, 2.4) } }
+fn coded(x: f32) -> f32 { let y = std.f32.clamp(x, 0.0, 1.0); if y <= 0.0031308 { y * 12.92 } else { 1.055 * std.f32.pow(y, 1.0 / 2.4) - 0.055 } }
+fn root(x: f32) -> f32 { std.f32.pow(std.f32.max(x, 0.0), 1.0 / 3.0) }
+fn lab(i: Ink) -> (f32, f32, f32) {
+    let (r, g, b) = (linear(i.r), linear(i.g), linear(i.b))
+    let l = root(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
+    let m = root(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
+    let s = root(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
+    (0.2104542553 * l + 0.793617785 * m - 0.0040720468 * s, 1.9779984951 * l - 2.428592205 * m + 0.4505937099 * s, 0.0259040371 * l + 0.7827717662 * m - 0.808675766 * s)
+}
+fn unlab(c: (f32, f32, f32), a: f32) -> Ink {
+    let l = c.0 + 0.3963377774 * c.1 + 0.2158037573 * c.2
+    let m = c.0 - 0.1055613458 * c.1 - 0.0638541728 * c.2
+    let s = c.0 - 0.0894841775 * c.1 - 1.291485548 * c.2
+    let (x, y, z) = (l * l * l, m * m * m, s * s * s)
+    Ink { r: coded(4.0767416621 * x - 3.3077115913 * y + 0.2309699292 * z), g: coded(-1.2684380046 * x + 2.6097574011 * y - 0.3413193965 * z), b: coded(-0.0041960863 * x - 0.7034186147 * y + 1.707614701 * z), a }
+}
+/// Where lightness goes at night: pairs of day and night, from black to white. Lines are quieter than ink of their tone.
+priv const TONES: [(f32, f32); 8] = [(0.0, 0.94), (0.25, 0.9), (0.45, 0.76), (0.62, 0.62), (0.78, 0.42), (0.9, 0.315), (0.96, 0.27), (1.0, 0.225)]
+priv const LINES: [(f32, f32); 5] = [(0.0, 0.94), (0.3, 0.62), (0.55, 0.47), (0.8, 0.4), (1.0, 0.3)]
+fn curve(points: [(f32, f32)], x: f32) -> f32 {
+    for n in 1..points.len() { let (p, q) = (points[n - 1], points[n]); if x <= q.0 { return p.1 + (q.1 - p.1) * (x - p.0) / (q.0 - p.0) } }
+    points[points.len() - 1].1
+}
+fn night(i: Ink, points: [(f32, f32)]) -> Ink {
+    if i.a <= 0.0 { return i }
+    // White that is seen through is light falling on something, and there is less of it.
+    if i.r == 1.0 && i.g == 1.0 && i.b == 1.0 && i.a < 0.85 { return i.fade(0.1) }
+    let c = lab(i)
+    let to = curve(points, c.0)
+    // Pale tints would be lost in the dark, and strong ones would glare as letters.
+    let tint = std.f32.sqrt(c.1 * c.1 + c.2 * c.2)
+    let more: f32 = if tint < 0.006 { 0.0 } else if c.0 > 0.8 { 1.35 } else if to > 0.7 { 0.72 } else { 0.95 }
+    unlab((to, c.1 * more, c.2 * more), i.a)
+}
+
+test "night turns paper dark and ink light, and keeps the hue" {
+    let (paper, words) = (night(ink(0xffffff), TONES), night(ink(0x050508), TONES))
+    assert paper.r < 0.16 && words.r > 0.85
+    let red = night(ink(0xc90709), TONES)
+    assert red.r > red.g + 0.2 && red.r > red.b + 0.2
+    let blue = night(ink(0x0645c8), TONES)
+    assert blue.b > blue.r + 0.1 && lab(blue).0 > 0.65
+    let same = unlab(lab(ink(0x3399ff)), 1.0)
+    assert std.f32.abs(same.r - 0.2) < 0.01 && std.f32.abs(same.g - 0.6) < 0.01 && std.f32.abs(same.b - 1.0) < 0.01
+}
+
 @derive(Copy, Eq) pub struct Box { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
 pub fn box(x: f32, y: f32, w: f32, h: f32) -> Box { Box { x, y, w, h } }
 pub fn Box.has(b: Box, x: f32, y: f32) -> bool { x >= b.x && y >= b.y && x < b.x + b.w && y < b.y + b.h }
@@ -26,13 +77,13 @@ priv const SHADER: str = r#"
 using namespace metal;
 struct Q { float4 rect, clip, uv, top, low, edge, p; };
 struct V { float4 at [[position]]; float2 px, uv; uint i [[flat]]; };
-vertex V vs(uint v [[vertex_id]], uint n [[instance_id]], const device Q *q [[buffer(0)]], constant float4 &view [[buffer(1)]]) {
+vertex V vs(uint v [[vertex_id]], uint n [[instance_id]], const device Q *q [[buffer(0)]], constant float4 *view [[buffer(1)]]) {
     Q a = q[n];
     float2 c = float2(v & 1, v >> 1);
     float grow = a.p.z == 3 ? a.p.w * 2 : 0;
     float2 px = a.rect.xy - grow + c * (a.rect.zw + grow * 2);
     V o;
-    o.at = float4(px.x * view.x * 2 - 1, 1 - px.y * view.y * 2, 0, 1);
+    o.at = float4((px.x - view[1].x) * view[0].x * 2 - 1, 1 - (px.y - view[1].y) * view[0].y * 2, 0, 1);
     o.px = px; o.uv = mix(a.uv.xy, a.uv.zw, c); o.i = n;
     return o;
 }
@@ -47,7 +98,17 @@ fragment float4 fs(V v [[stage_in]], const device Q *q [[buffer(0)]], constant f
     Q a = q[v.i];
     if (v.px.x < a.clip.x || v.px.y < a.clip.y || v.px.x >= a.clip.z || v.px.y >= a.clip.w) discard_fragment();
     if (a.p.z == 1) { float c = letters.sample(near, v.uv).r * a.top.a; return float4(a.top.rgb * c, c); }
-    if (a.p.z == 2) { float4 c = art.sample(soft, v.uv); return mix(c, float4(a.top.rgb * c.a, c.a), a.p.w) * a.top.a; }
+    if (a.p.z == 2) {
+        float4 c = art.sample(soft, v.uv);
+        // A picture drawn in black for a light window: its greys are turned over, its colours stay.
+        if (a.p.x == 1 && c.a > 0) {
+            float3 k = c.rgb / c.a;
+            float high = max3(k.r, k.g, k.b), low = min3(k.r, k.g, k.b);
+            k = mix(float3(1 - (high + low) * 0.46), k, smoothstep(0.15, 0.4, high - low));
+            c.rgb = k * c.a;
+        }
+        return mix(c, float4(a.top.rgb * c.a, c.a), a.p.w) * a.top.a;
+    }
     if (a.p.z == 6) {
         float4 c = a.p.x == 1 ? luma.sample(near, v.uv) : luma.sample(soft, v.uv);
         return float4(c.rgb * a.top.rgb, a.p.w == 1 ? 0.0 : c.a) * a.top.a;
@@ -316,6 +377,11 @@ pub fn Letters.wrap(mut l: Letters, s: str, t: Type, w: f32) -> Vec<(u64, u64)> 
 pub struct Canvas {
     quads: std.bytes.Bytes
     n: u64
+    /// Whether colours are turned to the dark ones as they come.
+    pub dark: bool = false
+    /// The part of the window a game draws in by itself, and the first and last of the boxes meant for it alone.
+    /// What comes later may lie over both.
+    pane: Option<(Box, u64, u64)> = .None
     models: Vec<Preview> = []
     films: Vec<(u64, Film)>
     clips: Vec<Box>
@@ -327,7 +393,18 @@ pub struct Canvas {
 priv const QUAD: u64 = 112
 
 pub fn Canvas.new() -> Canvas { Canvas { quads: std.bytes.Bytes.with_capacity(65536), n: 0, films: [], clips: [], clip: box(0.0, 0.0, 0.0, 0.0), w: 0.0, h: 0.0, scale: 2.0 } }
-pub fn Canvas.begin(mut c: Canvas, w: f32, h: f32, scale: f32) { c.quads.clear(); c.n = 0; c.films.clear(); c.models.clear(); c.clips.clear(); c.clip = box(0.0, 0.0, w, h); c.w = w; c.h = h; c.scale = scale }
+/// From here on it is the game's, until `shut_pane`.
+pub fn Canvas.open_pane(mut c: Canvas, b: Box) { c.pane = .Some((b, c.n, c.n)) }
+pub fn Canvas.shut_pane(mut c: Canvas) { if c.pane is .Some(p) { c.pane = .Some((p.0, p.1, c.n)) } }
+fn Canvas.tone(c: Canvas, i: Ink) -> Ink { if c.dark { night(i, TONES) } else { i } }
+fn Canvas.line(c: Canvas, i: Ink) -> Ink { if c.dark { night(i, LINES) } else { i } }
+/// Two tones of one face. Light still falls from above at night, so the lighter of them stays on top.
+fn Canvas.face(c: Canvas, top: Ink, low: Ink) -> (Ink, Ink) {
+    if !c.dark { return (top, low) }
+    let (a, b) = (c.tone(top), c.tone(low))
+    if top.a == low.a && (lab(top).0 > lab(low).0) != (lab(a).0 > lab(b).0) { (b, a) } else { (a, b) }
+}
+pub fn Canvas.begin(mut c: Canvas, w: f32, h: f32, scale: f32) { c.pane = .None; c.quads.clear(); c.n = 0; c.films.clear(); c.models.clear(); c.clips.clear(); c.clip = box(0.0, 0.0, w, h); c.w = w; c.h = h; c.scale = scale }
 pub fn Canvas.push_clip(mut c: Canvas, b: Box) { c.clips.push(c.clip); c.clip = c.clip.meet(b) }
 pub fn Canvas.pop_clip(mut c: Canvas) { if c.clips.try_pop() is .Some(b) { c.clip = b } }
 pub fn Canvas.shows(c: Canvas, b: Box) -> bool { b.bottom() > c.clip.y && b.y < c.clip.bottom() && b.right() > c.clip.x && b.x < c.clip.right() }
@@ -346,13 +423,17 @@ priv fn Canvas.quad(mut c: Canvas, r: Box, uv: (f32, f32, f32, f32), top: Ink, l
     c.n += 1
 }
 priv const NO_UV: (f32, f32, f32, f32) = (0.0, 0.0, 0.0, 0.0)
-pub fn Canvas.fill(mut c: Canvas, b: Box, i: Ink) { c.quad(b, NO_UV, i, i, NONE, (0.0, 0.0, 0.0, 0.0)) }
+pub fn Canvas.fill(mut c: Canvas, b: Box, i: Ink) { let t = if b.w <= 1.5 || b.h <= 1.5 { c.line(i) } else { c.tone(i) }; c.quad(b, NO_UV, t, t, NONE, (0.0, 0.0, 0.0, 0.0)) }
 /// A box fading from `top` to `low`, with rounded corners and an edge.
-pub fn Canvas.panel(mut c: Canvas, b: Box, top: Ink, low: Ink, r: f32, edge: Ink, wide: f32) { c.quad(b, NO_UV, top, low, edge, (r, wide, 0.0, 0.0)) }
-pub fn Canvas.across(mut c: Canvas, b: Box, left: Ink, right: Ink) { c.quad(b, NO_UV, left, right, NONE, (0.0, 0.0, 0.0, 1.0)) }
+pub fn Canvas.panel(mut c: Canvas, b: Box, top: Ink, low: Ink, r: f32, edge: Ink, wide: f32) { let (t, l) = c.face(top, low); c.quad(b, NO_UV, t, l, c.line(edge), (r, wide, 0.0, 0.0)) }
+pub fn Canvas.across(mut c: Canvas, b: Box, left: Ink, right: Ink) { c.quad(b, NO_UV, c.tone(left), c.tone(right), NONE, (0.0, 0.0, 0.0, 1.0)) }
 /// Glass: `top` to half way, then `mid` to `low`.
-pub fn Canvas.glass(mut c: Canvas, b: Box, top: Ink, mid: Ink, low: Ink, r: f32, edge: Ink) { c.quad(b, (mid.r, mid.g, mid.b, mid.a), top, low, edge, (r, 1.0, 0.0, 2.0)) }
-pub fn Canvas.frame(mut c: Canvas, b: Box, i: Ink, r: f32) { c.quad(b, NO_UV, i.fade(0.0), i.fade(0.0), i, (r, 1.0, 0.0, 0.0)) }
+pub fn Canvas.glass(mut c: Canvas, b: Box, top: Ink, mid: Ink, low: Ink, r: f32, edge: Ink) {
+    let (t, l) = c.face(top, low)
+    let m = c.tone(mid)
+    c.quad(b, (m.r, m.g, m.b, m.a), t, l, c.line(edge), (r, 1.0, 0.0, 2.0))
+}
+pub fn Canvas.frame(mut c: Canvas, b: Box, i: Ink, r: f32) { let t = c.line(i); c.quad(b, NO_UV, t.fade(0.0), t.fade(0.0), t, (r, 1.0, 0.0, 0.0)) }
 pub fn Canvas.shadow(mut c: Canvas, b: Box, i: Ink, r: f32, blur: f32) { c.quad(b, NO_UV, i, i, NONE, (r, 0.0, 3.0, blur)) }
 pub fn Canvas.film(mut c: Canvas, b: Box, f: Film, r: f32) {
     c.films.push((c.n, f))
@@ -374,14 +455,15 @@ pub fn Canvas.photo(mut c: Canvas, b: Box, t: mac.Obj) {
     c.quad(b, (0.0, 0.0, 1.0, 1.0), ink(0xffffff), NONE, NONE, (3.0, 0.0, 5.0, 0.0))
     if c.n == n { let _ = c.films.try_pop() }
 }
-/// Part of the art sheet, in its pixels. `tint` draws its shape in that colour instead.
-pub fn Canvas.art(mut c: Canvas, b: Box, from: (u32, u32, u32, u32), alpha: f32, tint: Option<Ink>) {
+/// Part of the art sheet, in its pixels. `tint` draws its shape in that colour instead, and `turn` its greys turned over.
+pub fn Canvas.art(mut c: Canvas, b: Box, from: (u32, u32, u32, u32), alpha: f32, tint: Option<Ink>, turn: bool) {
     let k = 1.0 / ART.to_f32()
     let i = match tint { .Some(t) => Ink { a: alpha, ..t }, .None => Ink { r: 0.0, g: 0.0, b: 0.0, a: alpha } }
-    c.quad(b, (from.0.to_f32() * k, from.1.to_f32() * k, (from.0 + from.2).to_f32() * k, (from.1 + from.3).to_f32() * k), i, NONE, NONE, (0.0, 0.0, 2.0, if tint.is_some() { 1.0 } else { 0.0 }))
+    c.quad(b, (from.0.to_f32() * k, from.1.to_f32() * k, (from.0 + from.2).to_f32() * k, (from.1 + from.3).to_f32() * k), i, NONE, NONE, (if turn { 1.0 } else { 0.0 }, 0.0, 2.0, if tint.is_some() { 1.0 } else { 0.0 }))
 }
 /// Writes `s` with its baseline at `y` and returns where it ends.
-pub fn Canvas.write(mut c: Canvas, mut l: Letters, s: str, x: f32, y: f32, t: Type, i: Ink) -> f32 needs { mac.Sys } {
+pub fn Canvas.write(mut c: Canvas, mut l: Letters, s: str, x: f32, y: f32, t: Type, colour: Ink) -> f32 needs { mac.Sys } {
+    let i = c.tone(colour)
     let at = x
     let n: u64 = 0
     let k = 1.0 / SHEET.to_f32()
@@ -391,7 +473,7 @@ pub fn Canvas.write(mut c: Canvas, mut l: Letters, s: str, x: f32, y: f32, t: Ty
         if g.w > 0 {
             let px = std.f32.round(at * c.scale) + g.left.to_f32()
             let b = box(px / c.scale, (base + g.top.to_f32()) / c.scale, g.w.to_f32() / c.scale, g.h.to_f32() / c.scale)
-            if g.art { c.art(b, (g.x, g.y, g.w, g.h), i.a, .None) }
+            if g.art { c.art(b, (g.x, g.y, g.w, g.h), i.a, .None, false) }
             else { c.quad(b, (g.x.to_f32() * k, g.y.to_f32() * k, (g.x + g.w).to_f32() * k, (g.y + g.h).to_f32() * k), i, NONE, NONE, (0.0, 0.0, 1.0, 0.0)) }
         }
         at += g.step
@@ -400,7 +482,7 @@ pub fn Canvas.write(mut c: Canvas, mut l: Letters, s: str, x: f32, y: f32, t: Ty
     at
 }
 
-pub struct Gpu { preview: Vec<gamerender.Renderer> = [], preview_dir: str = "", pub device: mac.Obj, queue: mac.Obj, pipe: mac.Obj }
+pub struct Gpu { preview: Vec<gamerender.Renderer> = [], preview_dir: str = "", last: std.bytes.Bytes = std.bytes.Bytes.new(), pub device: mac.Obj, queue: mac.Obj, pipe: mac.Obj }
 
 pub fn Gpu.open() -> Gpu needs { mac.Sys } fails { wire.Bad } {
     let .Some(device) = mac.Sys.gpu() else { fail wire.Bad { why: "no GPU" } }
@@ -421,9 +503,10 @@ pub fn Gpu.open() -> Gpu needs { mac.Sys } fails { wire.Bad } {
 }
 
 /// Draws `c` into `target` and returns the commands, not yet sent.
-pub fn Gpu.encode(mut g: Gpu, c: Canvas, l: Letters, target: mac.Obj, clear: bool) -> Option<mac.Obj> needs { mac.Sys,gamerender.Metal } {
+/// Without `whole`, what a game draws by itself is left out.
+pub fn Gpu.encode(mut g: Gpu, c: Canvas, l: Letters, target: mac.Obj, clear: bool, whole: bool) -> Option<mac.Obj> needs { mac.Sys,gamerender.Metal } {
     let .Some(cmd) = mac.Sys.commands(g.queue) else { return .None }
-    if !c.models.is_empty() { g.previews(c,cmd) }
+    if !c.models.is_empty() && (whole || c.pane.is_none()) { g.previews(c,cmd) }
     let pass = mac.Sys.pass(mac.Sys.c_pass())
     let a = mac.Sys.slot(mac.Sys.attachments(pass), 0)
     mac.Sys.set_target(a, target)
@@ -431,7 +514,7 @@ pub fn Gpu.encode(mut g: Gpu, c: Canvas, l: Letters, target: mac.Obj, clear: boo
     mac.Sys.set_store(a, 1)
     mac.Sys.set_clear(a, mac.Clear { r: 0.0, g: 0.0, b: 0.0, a: if clear { 0.0 } else { 1.0 } })
     let .Some(e) = mac.Sys.encoder(cmd, pass) else { return .None }
-    if g.commands(c,l) is .Some(m) {
+    if g.commands(c,l,if whole { .Whole } else { .Window }) is .Some(m) {
         m.draw(e)
         mac.Sys.release(m.buffer)
     }
@@ -444,12 +527,37 @@ pub fn Gpu.shoot(mut g: Gpu, c: Canvas, l: Letters) -> Vec<u8> needs { mac.Sys,g
     let (w, h) = ((c.w * c.scale).to_u64(), (c.h * c.scale).to_u64())
     let t = new_texture(g.device, 80, w, h, 5)?
     let px: Vec<u8> = Vec.filled(w * h * 4, 0u8)
-    if g.encode(c, l, t, true) is .Some(cmd) {
+    if g.encode(c, l, t, true, true) is .Some(cmd) {
         mac.Sys.commit(cmd)
         mac.Sys.wait_done(cmd)
         mac.Sys.read(t, mut px, w * 4, mac.Region { x: 0, y: 0, z: 0, w, h, d: 1 }, 0)
     }
     mac.Sys.release(t)
+    px
+}
+
+/// What the game's pane alone shows over its match, on green.
+pub fn Gpu.shoot_pane(g: Gpu, c: Canvas, l: Letters, dir: str) -> Vec<u8> needs { mac.Sys, gamerender.Metal } fails { wire.Bad } {
+    let .Some(p) = c.pane else { fail wire.Bad { why: "no match on show" } }
+    let (w, h) = ((p.0.w * c.scale).to_u64(), (p.0.h * c.scale).to_u64())
+    let t = new_texture(g.device, 80, w, h, 5)?
+    let r = gamerender.open(g.device, dir)?
+    g.publish(c, l)
+    let .Some(cmd) = mac.Sys.commands(g.queue) else { fail wire.Bad { why: "no commands" } }
+    let pass = mac.Sys.pass(mac.Sys.c_pass())
+    let a = mac.Sys.slot(mac.Sys.attachments(pass), 0)
+    mac.Sys.set_target(a, t)
+    mac.Sys.set_load(a, 2)
+    mac.Sys.set_store(a, 1)
+    mac.Sys.set_clear(a, mac.Clear { r: 0.0, g: 0.4, b: 0.0, a: 1.0 })
+    if mac.Sys.encoder(cmd, pass) is .Some(e) { mac.Sys.end_encoding(e) }
+    composite(cmd, t, mut r)
+    mac.Sys.commit(cmd)
+    mac.Sys.wait_done(cmd)
+    let px: Vec<u8> = Vec.filled(w * h * 4, 0u8)
+    mac.Sys.read(t, mut px, w * 4, mac.Region { x: 0, y: 0, z: 0, w, h, d: 1 }, 0)
+    mac.Sys.release(t)
+    gamerender.close(move r)
     px
 }
 
@@ -459,11 +567,42 @@ struct MenuDraw {
     models: Vec<Preview>
     pipe: mac.Obj, sheet: mac.Obj, art: mac.Obj, buffer: mac.Obj
     w: f32, h: f32, scale: f32, n: u64, films: Vec<(u64, Film)>
+    /// Where in the window the target is.
+    x: f32 = 0.0, y: f32 = 0.0
 }
-fn Gpu.commands(g: Gpu, c: Canvas, l: Letters) -> Option<MenuDraw> needs { mac.Sys } {
-    if c.n == 0 { return .None }
-    let .Some(buffer) = mac.Sys.buffer(g.device,c.quads,c.n*QUAD,0) else { return .None }
-    .Some(MenuDraw { models: c.models.clone(), pipe: g.pipe, sheet: l.sheet, art: l.art, buffer, w: c.w, h: c.h, scale: c.scale, n: c.n, films: c.films.clone() })
+pub fn Gpu.changed(mut g: Gpu) { g.last.clear() }
+/// Whether the window outside the game's pane is as it was when last asked.
+pub fn Gpu.same(mut g: Gpu, c: Canvas) -> bool {
+    let (from, to) = match c.pane { .Some(p) => (p.1, p.2), .None => (c.n, c.n) }
+    let q = std.bytes.Bytes.with_capacity(c.quads.len())
+    four(mut q, c.w, c.h, c.scale, 0.0)
+    q.push_bytes(c.quads.view_range(0, from * QUAD))
+    q.push_bytes(c.quads.view_range(to * QUAD, c.n * QUAD))
+    let same = q.view_of() == g.last.view_of() && c.films.is_empty()
+    g.last = move q
+    same
+}
+/// Everything, all but the game's own boxes, or the game's and what lies over it.
+priv enum Part { Whole, Window, Pane }
+fn Gpu.commands(g: Gpu, c: Canvas, l: Letters, part: Part) -> Option<MenuDraw> needs { mac.Sys } {
+    let (from, to) = match c.pane { .Some(p) => (p.1, p.2), .None => (c.n, c.n) }
+    let (b, n) = match part { .Pane => (match c.pane { .Some(p) => p.0, .None => return .None }, c.n - from), _ => (box(0.0, 0.0, c.w, c.h), if part is .Whole { c.n } else { c.n - (to - from) }) }
+    if n == 0 { return .None }
+    let films = c.films.clone()
+    let made = match part {
+        .Whole => mac.Sys.buffer(g.device, c.quads, n * QUAD, 0)
+        .Pane => { films.retain { f => f.0 >= from }; for f in mut films { f.0 -= from }; mac.Sys.buffer(g.device, c.quads.view_range(from * QUAD, c.n * QUAD), n * QUAD, 0) }
+        .Window => {
+            films.retain { f => f.0 < from || f.0 >= to }
+            for f in mut films { if f.0 >= to { f.0 -= to - from } }
+            let q = std.bytes.Bytes.with_capacity(n * QUAD)
+            q.push_bytes(c.quads.view_range(0, from * QUAD))
+            q.push_bytes(c.quads.view_range(to * QUAD, c.n * QUAD))
+            mac.Sys.buffer(g.device, q, n * QUAD, 0)
+        }
+    }
+    let .Some(buffer) = made else { return .None }
+    .Some(MenuDraw { models: c.models.clone(), pipe: g.pipe, sheet: l.sheet, art: l.art, buffer, w: b.w, h: b.h, scale: c.scale, n, films, x: b.x, y: b.y })
 }
 fn MenuDraw.draw(m: MenuDraw, e: mac.Obj) needs { mac.Sys } {
     mac.Sys.use_pipeline(e, m.pipe)
@@ -471,7 +610,8 @@ fn MenuDraw.draw(m: MenuDraw, e: mac.Obj) needs { mac.Sys } {
     mac.Sys.fragment_buffer(e, m.buffer, 0, 0)
     let view = std.bytes.Bytes.new()
     four(mut view, 1.0 / m.w, 1.0 / m.h, m.scale, 0.0)
-    mac.vertex_bytes(e, view, 16, 1)
+    four(mut view, m.x, m.y, 0.0, 0.0)
+    mac.vertex_bytes(e, view, 32, 1)
     mac.fragment_bytes(e, view, 16, 1)
     mac.Sys.use_texture(e, .Some(m.sheet), 0)
     mac.Sys.use_texture(e, .Some(m.art), 1)
@@ -513,7 +653,8 @@ priv const OPEN: std.ffi.CStr = c"uplink.game.overlay"
 
 // Single UI writer. The shared slot lives for the process, including while
 // hidden. A transition must survive contention even if there's no next repaint.
-pub fn Gpu.publish(g: Gpu, c: Canvas, l: Letters, active: bool) needs { mac.Sys } {
+pub fn Gpu.publish(g: Gpu, c: Canvas, l: Letters) needs { mac.Sys } {
+    let active = c.pane is .Some(p) && c.n > p.1
     let root = mac.Sys.c_object()
     if !active && mac.Sys.kept(root, OPEN) == 0 { return }
     let id = mac.Sys.kept(root, MENU)
@@ -524,7 +665,7 @@ pub fn Gpu.publish(g: Gpu, c: Canvas, l: Letters, active: bool) needs { mac.Sys 
     }
     let next: Option<MenuDraw> = .None
     if active {
-        let .Some(m) = g.commands(c, l) else { return }
+        let .Some(m) = g.commands(c, l, .Pane) else { return }
         m.hold()
         mac.Sys.release(m.buffer)
         next = .Some(move m)

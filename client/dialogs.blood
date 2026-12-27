@@ -4,8 +4,8 @@ namespace uplink
 /// How large each opens, and whether it can be stretched.
 pub fn room_for(k: Kind) -> (f32, f32, bool) {
     match k {
-        .Main => (720.0, 820.0, true), .Theatre => (1280.0, 780.0, true)
-        .Connect => (480.0, 186.0, false), .Settings => (640.0, 484.0, false), .RoomEdit => (500.0, 480.0, false), .ServerEdit => (520.0, 400.0, false)
+        .Main => (1280.0, 832.0, true), .Theatre => (1280.0, 780.0, true)
+        .Connect => (480.0, 186.0, false), .Settings => (640.0, 520.0, false), .RoomEdit => (500.0, 480.0, false), .ServerEdit => (520.0, 400.0, false)
         .People => (680.0, 460.0, true), .Files => (680.0, 460.0, true), .Share => (440.0, 252.0, false), .Invite => (540.0, 174.0, false)
         .Ring => (400.0, 190.0, false), .Poked => (420.0, 176.0, false), .Prompt => (440.0, 184.0, false), .Confirm => (440.0, 184.0, false), .Guide => (600.0, 552.0, false), .About => (420.0, 320.0, false)
     }
@@ -248,13 +248,13 @@ fn guide(mut k: kit.Kit, b: gfx.Box) needs { mac.Sys } {
     let half = b.w / 2.0
     let _ = k.mid("People", x, y, kit.BOLD, gfx.ink(0x003399))
     let _ = k.mid("Channels", x + half, y, kit.BOLD, gfx.ink(0x003399))
-    let left = [("ball_off", "Online"), ("ball_on", "Talking"), ("o_away", "Away"), ("mic_off_s", "Muted"), ("speaker_off_s", "Sound off"), ("local_mute", "Muted by you"), ("crown", "Admin"), ("screen_s", "Sharing screen"), ("camera_s", "Camera on"), ("record", "Recording")]
+    let left = [("ball_off", "Online"), ("ball_on", "Talking"), ("o_away", "Away"), ("mic_off_s", "Muted"), ("phones_off_s", "Deafened"), ("local_mute", "Muted by you"), ("crown", "Admin"), ("screen_s", "Sharing screen"), ("camera_s", "Camera on"), ("record", "Recording")]
     let right = [("room", "Voice"), ("room_music", "Stereo"), ("room_quiet", "No voice"), ("room_lock", "Locked or full"), ("phone", "Call"), ("house", "Default channel")]
     for n in 0..left.len() { let q = y + 26.0 + n.to_f32() * 25.0; k.icon_in(left[n].0, gfx.box(x, q - 9.0, 18.0, 18.0), 1.0); tag(mut k, left[n].1, x + 28.0, q) }
     for n in 0..right.len() { let q = y + 26.0 + n.to_f32() * 25.0; k.icon_in(right[n].0, gfx.box(x + half, q - 9.0, 18.0, 18.0), 1.0); tag(mut k, right[n].1, x + half + 28.0, q) }
     y += 296.0
     let _ = k.mid("Shortcuts", x, y, kit.BOLD, gfx.ink(0x003399))
-    let keys = [("⇧⌘M", "Mute microphone"), ("⇧⌘D", "Mute sound"), ("⇧⌘S", "Share screen"), ("⇧⌘R", "Record"), ("⌘F", "Find"), ("⌘S", "Join server"), ("⌘D", "Disconnect"), ("⌘,", "Settings"), ("⌘W", "Close chat"), ("⌘B ⌘I ⌘U", "Bold, italic, underline")]
+    let keys = [("⇧⌘M", "Mute microphone"), ("⇧⌘D", "Deafen"), ("⇧⌘S", "Share screen"), ("⇧⌘R", "Record"), ("⌘F", "Find"), ("⌘S", "Join server"), ("⌘D", "Disconnect"), ("⌘,", "Settings"), ("⌘W", "Close chat"), ("⌘B ⌘I ⌘U", "Bold, italic, underline")]
     for n in 0..keys.len() { let (cx, q) = (x + (if n % 2 == 1 { half } else { 0.0 }), y + 25.0 + (n / 2).to_f32() * 22.0); tag(mut k, keys[n].0, cx, q); let _ = k.mid(keys[n].1, cx + 96.0, q, kit.BASE, SOFT) }
 }
 
@@ -276,22 +276,25 @@ fn settings(mut k: kit.Kit, mut a: App, mut s: Sheet, b: gfx.Box) needs { mac.Sy
     let py = body.y + 18.0
     let pw = body.w - 36.0
     let set = false
-    let lw = k.column(["Nickname", "Input device", "Output device"])
+    let lw = k.column(["Nickname", "Input device", "Output device", "Screen shares"])
     match s.n[0] {
         0 => {
             tag(mut k, "Nickname", px, py + 14.0)
             if k.field("nick", gfx.box(px + lw, py, 240.0, 28.0), mut s.s[0], "", false, 30) == .Done { let n = s.s[0].clone(); a.rename(n) }
             if k.button("rename", gfx.box(px + lw + 248.0, py, 84.0, 28.0), "Save", s.s[0].trim() != a.set.nick && !s.s[0].trim().is_empty()) { let n = s.s[0].clone(); a.rename(n) }
             if k.button("picture", gfx.box(px + lw, py + 38.0, 140.0, 28.0), "Set Picture...", a.live()) { a.act(.SetPicture) }
-            let _ = k.mid("Startup", px, py + 98.0, kit.BOLD, kit.TEXT)
+            tag(mut k, "Appearance", px, py + 89.0)
+            let look: u64 = match a.set.theme { .Auto => 0, .Light => 1, .Dark => 2 }
+            if k.combo("look", gfx.box(px + lw, py + 76.0, 140.0, 26.0), ["Auto", "Light", "Dark"], mut look, true) { let theme: Theme = match look { 0 => .Auto, 1 => .Light, _ => .Dark }; a.act(.Look { theme }) }
+            let _ = k.mid("Startup", px, py + 132.0, kit.BOLD, kit.TEXT)
             let v = a.set.rejoin
-            if k.check("rejoin", px, py + 114.0, "Reconnect to the last server", mut v, true) { a.set.rejoin = v; a.save = true }
+            if k.check("rejoin", px, py + 148.0, "Reconnect to the last server", mut v, true) { a.set.rejoin = v; a.save = true }
             let up = a.set.updates
-            if k.check("updates", px, py + 141.0, "Update automatically", mut up, true) { a.set.updates = up; a.save = true; a.checks.push(.Auto { on: up }) }
-            let _ = k.mid("Notifications", px, py + 191.0, kit.BOLD, kit.TEXT)
+            if k.check("updates", px, py + 175.0, "Update automatically", mut up, true) { a.set.updates = up; a.save = true; a.checks.push(.Auto { on: up }) }
+            let _ = k.mid("Notifications", px, py + 225.0, kit.BOLD, kit.TEXT)
             for (n, name) in [(0u64, "Show joins and leaves in Activity"), (1, "Bounce the Dock icon for messages, pokes and calls"), (2, "Show a badge on the Dock icon")] {
                 let q = match n { 0 => a.set.joins, 1 => a.set.notify, _ => a.set.dock_badge }
-                if k.check("tell $n", px, py + 207.0 + n.to_f32() * 27.0, name, mut q, true) { match n { 0 => a.set.joins = q, 1 => a.set.notify = q, _ => a.set.dock_badge = q }; a.save = true }
+                if k.check("tell $n", px, py + 241.0 + n.to_f32() * 27.0, name, mut q, true) { match n { 0 => a.set.joins = q, 1 => a.set.notify = q, _ => a.set.dock_badge = q }; a.save = true }
             }
         }
         1 => {
@@ -336,20 +339,20 @@ fn settings(mut k: kit.Kit, mut a: App, mut s: Sheet, b: gfx.Box) needs { mac.Sy
             tag(mut k, "Output device", px, py + 13.0)
             let (names, ids, at) = device_list(a, false, a.set.ears.device)
             if k.combo("out", gfx.box(px + lw, py, pw - lw, 26.0), names, mut at, true) { a.set.ears.device = ids[at].clone(); set = true }
-            for (n, name) in [(0u64, "Voice"), (1, "Sounds")] {
-                let yy = py + 42.0 + n.to_f32() * 34.0
+            for (n, name) in [(0u64, "Voice"), (1, "Screen shares"), (2, "Games"), (3, "Alerts")] {
+                let yy = py + 38.0 + n.to_f32() * 32.0
                 tag(mut k, name, px, yy + 13.0)
-                let v = percent(if n == 0 { a.set.ears.voice } else { a.set.ears.sounds })
-                if k.slider("vol $n", gfx.box(px + lw + 6.0, yy, pw - lw - 80.0, 26.0), mut v, 0.0, 200.0, 5.0) { if n == 0 { a.set.ears.voice = decibels(v) } else { a.set.ears.sounds = decibels(v) }; set = true }
+                let v = percent(match n { 0 => a.set.ears.voice, 1 => a.set.ears.shares, 2 => a.set.ears.games, _ => a.set.ears.sounds })
+                if k.slider("vol $n", gfx.box(px + lw + 6.0, yy, pw - lw - 80.0, 26.0), mut v, 0.0, 200.0, 5.0) { let d = decibels(v); match n { 0 => a.set.ears.voice = d, 1 => a.set.ears.shares = d, 2 => a.set.ears.games = d, _ => a.set.ears.sounds = d }; set = true }
                 tag(mut k, "${v.to_u32()}%", px + pw - 48.0, yy + 13.0)
             }
-            if k.button("try", gfx.box(px + lw, py + 118.0, 140.0, 28.0), "Test", true) { a.sounds.push(.Play { name: "testsound" }) }
-            let _ = k.mid("Announcements", px, py + 180.0, kit.BOLD, kit.TEXT)
-            for (n, name) in [(2u64, "Voice and sounds"), (1, "Sounds only"), (0, "Off")] { if k.radio("sounds $n", px, py + 278.0 - (n + 1).to_f32() * 27.0, name, a.set.sounds.to_u64() == n, true) { a.set.sounds = n.to_u8(); a.save = true; if n > 0 { a.sound(if n == 1 { "chat_message_inbound" } else { "neutral_switched_tocurrentchannel" }) } } }
+            if k.button("try", gfx.box(px + lw, py + 172.0, 140.0, 28.0), "Test", true) { a.sounds.push(.Play { name: "testsound" }) }
+            let _ = k.mid("Announcements", px, py + 226.0, kit.BOLD, kit.TEXT)
+            for (n, name) in [(2u64, "Voice and sounds"), (1, "Sounds only"), (0, "Off")] { if k.radio("sounds $n", px, py + 324.0 - (n + 1).to_f32() * 27.0, name, a.set.sounds.to_u64() == n, true) { a.set.sounds = n.to_u8(); a.save = true; if n > 0 { a.sound(if n == 1 { "chat_message_inbound" } else { "neutral_switched_tocurrentchannel" }) } } }
         }
         _ => {
-            let names = ["Push to talk", "Push to mute", "Mute microphone", "Mute sound", "Away", "Hang up", "Volume up", "Volume down"]
-            let deeds: [Deed; 8] = [.PushToTalk, .PushToMute, .MuteMic, .MuteSound, .Away, .HangUp, .Volume, .VolumeDown]
+            let names = ["Push to talk", "Push to mute", "Mute microphone", "Deafen", "Away", "Hang up", "Volume up", "Volume down"]
+            let deeds: [Deed; 8] = [.PushToTalk, .PushToMute, .MuteMic, .Deafen, .Away, .HangUp, .Volume, .VolumeDown]
             for n in 0..names.len() {
                 let q = gfx.box(px, py + n.to_f32() * 34.0, pw, 32.0)
                 tag(mut k, names[n], px, q.y + 14.0)
@@ -374,6 +377,7 @@ fn settings(mut k: kit.Kit, mut a: App, mut s: Sheet, b: gfx.Box) needs { mac.Sy
 /// Streams in a window of their own: the picture from edge to edge.
 fn theatre(mut k: kit.Kit, mut a: App) needs { mac.Sys } {
     let b = gfx.box(0.0, 0.0, k.c.w, k.c.h)
+    k.c.dark = false
     k.c.fill(b, gfx.ink(0x0b0d10))
     if a.conns.is_empty() || a.conns[a.at].watching.is_empty() { a.apart = false; return }
     stream_view(mut k, mut a, b)

@@ -3,7 +3,8 @@ namespace uplink
 
 /// A server that has been joined: how to reach it, the key it proved, and what lets others in.
 @derive(std.Json) pub struct Mark { pub name: str, pub address: str, pub lan: str, pub key: str, pub code: str }
-@derive(std.Json) pub struct Loudness { pub uid: str, pub db: f32, pub muted: bool }
+/// How loud someone is, and what they share the sound of.
+@derive(std.Json, Eq) pub struct Loudness { pub uid: str, pub db: f32 = 0.0, pub muted: bool = false, pub share: f32 = 0.0, pub hushed: bool = false }
 
 @derive(std.Json, Copy, Eq) pub enum Talk { Push, Voice, Always }
 /// How the microphone is used.
@@ -23,9 +24,11 @@ namespace uplink
     /// How long the microphone stays open after the last sound, in milliseconds.
     pub delay: u32 = 256
 }
-@derive(std.Json, Eq) pub struct Playback { pub device: str = "", pub voice: f32 = 0.0, pub sounds: f32 = -6.0 }
+@derive(std.Json, Eq) pub struct Playback { pub device: str = "", pub voice: f32 = 0.0, pub shares: f32 = 0.0, pub games: f32 = -12.0, pub sounds: f32 = -6.0 }
 
-@derive(std.Json, Copy, Eq) pub enum Deed { PushToTalk, PushToMute, MuteMic, MuteSound, Away, HangUp, Volume, VolumeDown }
+@derive(std.Json, Copy, Eq) pub enum Theme { Auto, Light, Dark }
+
+@derive(std.Json, Copy, Eq) pub enum Deed { PushToTalk, PushToMute, MuteMic, Deafen, Away, HangUp, Volume, VolumeDown }
 /// A key that works whichever app is in front.
 @derive(std.Json) pub struct Hotkey { pub code: u16, pub mods: u32, pub label: str, pub deed: Deed }
 
@@ -55,8 +58,12 @@ namespace uplink
     pub stream_sound: bool
     pub width: f32
     pub height: f32
-    pub tree: f32
-    pub chat: f32
+    /// How wide the side with the channels and the chat is, and how much of its height the chat has.
+    pub side: f32 = 352.0
+    pub talk: f32 = 256.0
+    /// Whether who is chosen is told of over the screens they share.
+    pub details: bool = true
+    pub theme: Theme = .Auto
     /// cl_righthand and the colour of the crosshair in Counter-Strike.
     pub cs_left: bool = false
     pub cs_cross: u8 = 0
@@ -67,11 +74,13 @@ namespace uplink
 pub fn Settings.new(nick: str, secret: str) -> Settings {
     Settings {
         secret: secret.clone(), nick: nick.clone(), marks: [], last: "", rejoin: true, loud: [], mic: Capture {}, ears: Playback {}, hotkeys: [], sounds: 2, joins: true, dock_badge: true, updates: true, notify: true,
-        stream_fps: 60, stream_height: 1440, stream_mbps: 24, stream_sound: true, width: 720.0, height: 820.0, tree: 0.52, chat: 136.0,
+        stream_fps: 60, stream_height: 1440, stream_mbps: 24, stream_sound: true, width: 1280.0, height: 832.0,
     }
 }
 pub fn Settings.is_muted(s: Settings, uid: str) -> bool { for l in s.loud { if l.uid == uid { return l.muted } }; false }
 pub fn Settings.db_of(s: Settings, uid: str) -> f32 { for l in s.loud { if l.uid == uid { return l.db } }; 0.0 }
+/// What someone's shared screen is turned to, and whether it is silenced.
+pub fn Settings.share_of(s: Settings, uid: str) -> (f32, bool) { for l in s.loud { if l.uid == uid { return (l.share, l.hushed) } }; (0.0, false) }
 
 /// Reads settings; none from a text without an identity.
 pub fn read_settings(text: str) -> Option<Settings> {
@@ -100,6 +109,8 @@ pub struct Conn {
     pub et_tally: [u32;64] = [0;64], pub et_xp: u32 = 0, pub et_levels: u32 = 0, pub et_asked: u64 = 0
     pub playing: Vec<(u16, u16)> = []
     pub arena: u16 = wire.NO_MAP
+    /// The game to show once the match is left.
+    pub turn: Option<u64> = .None
     pub snapshot: wire.GameFrame = wire.GameFrame {}
     pub game_list: bool = true
     pub join_after: u16 = wire.NO_MAP
@@ -214,7 +225,15 @@ pub struct App {
     pub at: u64
     pub next: u32
     pub mic_muted: bool
-    pub sound_muted: bool
+    /// Hears nothing and says nothing; `mic_before` is whether the microphone was muted already.
+    pub deaf: bool
+    mic_before: bool = false
+    /// What the Mac looks like, for when the app is to look the same.
+    pub night: bool = false
+    /// The row pressed was the one on show already, so letting go of it puts its details away.
+    same: bool = false
+    /// Whether who is chosen is told of over a game.
+    told: bool = false
     pub away: bool
     pub recording: bool
     /// What is wrong with the microphone, if anything.
@@ -295,7 +314,7 @@ pub fn sheet(kind: Kind, title: str) -> Sheet { Sheet { kind, title: title.clone
 
 pub fn App.new(move set: Settings) -> App {
     App {
-        set, conns: [], at: 0, next: 1, mic_muted: false, sound_muted: false, away: false, recording: false, no_mic: "", level: -90.0, devices: [], trouble: "", link: "", find: .None, showing: [], sheets: [], orders: [], sounds: [], shows: [], jobs: [], aim: (0, false), held: [],
+        set, conns: [], at: 0, next: 1, mic_muted: false, deaf: false, away: false, recording: false, no_mic: "", level: -90.0, devices: [], trouble: "", link: "", find: .None, showing: [], sheets: [], orders: [], sounds: [], shows: [], jobs: [], aim: (0, false), held: [],
         front: true, missed: 0, quit: false, level_shown: -90.0, dir: "", country: "", picking: [], pictures: [], writes: [], wants_devices: false, find_now: false, caret_back: 0, want_file: (0, 0, "", 0), sharing: [], catching: false, caught: .None, ages: [], zone: 0, save: false,
         films: [], focus_chat: false, ask: [], apart: false, faces: [], select: .None, under: 0.0, pings: [], newer: "", restart: false, checks: [], counted: (0, 0), asked: (0, 0), now: 0, unix: 0,
     }
@@ -340,6 +359,8 @@ pub fn App.write_at(mut a: App, conn: u64, tab: u64, icon: str, text: str, ink: 
     a.conns[conn].tabs[tab].lines.push(line)
     if loud && a.conns[conn].tab != tab { a.conns[conn].tabs[tab].unread += 1 }
 }
+/// Whether the app is dark: as chosen, or else as the Mac is.
+pub fn App.dark(a: App) -> bool { match a.set.theme { .Light => false, .Dark => true, .Auto => a.night } }
 /// Something that happened, for Activity.
 pub fn App.write(mut a: App, conn: u64, icon: str, text: str, ink: gfx.Ink) { a.write_at(conn, 0, icon, text, ink, a.unix, false) }
 pub const NOTE: gfx.Ink = gfx.Ink { r: 0.137, g: 0.267, b: 0.42 }

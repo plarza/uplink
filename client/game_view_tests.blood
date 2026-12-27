@@ -3,7 +3,7 @@ namespace uplink
 test "Fun groups a map and its players without treating a player as a join" {
     let a = scene()
     a.conns[0].playing = [(7,275),(2,13),(3,275),(99,wire.NO_MAP)]
-    let rows = fun_rows(a.conns[0])
+    let rows = fun_rows(a.conns[0],a.prepared)
     assert rows.len() == 6
     assert rows[1] is .Lobby { map: 13,count: 1 }
     assert rows[2] is .Player { id: 2 }
@@ -103,7 +103,7 @@ test "A lobby that fills during installation cannot queue a join or displace voi
         enter_lobby(mut a,275)
         assert a.conns[0].join_after == 275
         a.conns[0].membership(65,275)
-        let rows = fun_rows(a.conns[0])
+        let rows = fun_rows(a.conns[0],a.prepared)
         assert rows.len() == 67 && rows[2] is .Lobby { map: 275, count: 64 }
         assert rows[66] is .Player { id: 65 }
         a.prepared = true

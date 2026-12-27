@@ -1,0 +1,63 @@
+namespace uplink
+
+test "settings from an earlier version are read, with what is new at its default" {
+    let old = "{\"secret\":\"${"0123456789abcdef".repeat(4)}\",\"nick\":\"a\",\"marks\":[],\"last\":\"\",\"rejoin\":true,\"loud\":[{\"uid\":\"u\",\"db\":-3.0,\"muted\":true}],\"mic\":{\"device\":\"\"},\"ears\":{\"device\":\"\",\"voice\":0.0,\"sounds\":-14.0},\"hotkeys\":[],\"sounds\":2,\"joins\":true,\"dock_badge\":true,\"notify\":true,\"stream_fps\":60,\"stream_height\":1440,\"stream_mbps\":24,\"stream_sound\":true,\"width\":1710.0,\"height\":1073.0,\"tree\":0.26,\"chat\":103.0}"
+    let s = read_settings(old) ?? Settings.new("", "")
+    assert s.nick == "a" && s.width == 1710.0 && s.side == 352.0 && s.theme == .Auto && s.details && s.ears.games == -12.0
+    assert s.is_muted("u") && s.share_of("u") == (0.0, false)
+}
+
+test "deafen takes the microphone along and gives back what was there" {
+    let a = scene()
+    a.act(.Deafen)
+    assert a.deaf && a.mic_muted
+    a.act(.Deafen)
+    assert !a.deaf && !a.mic_muted
+    a.act(.MicMute)
+    a.act(.Deafen)
+    a.act(.Deafen)
+    assert !a.deaf && a.mic_muted
+    // Speaking again is hearing again.
+    a.act(.Deafen)
+    a.act(.MicMute)
+    assert !a.deaf && !a.mic_muted
+}
+
+test "a shared screen is turned down without its owner's voice" {
+    let a = scene()
+    let p = a.conns[0].clients[1].clone()
+    a.loudness(0, p, true, .Some(-20.0), false)
+    assert a.set.share_of(p.uid) == (-20.0, false) && a.set.db_of(p.uid) == 0.0 && !a.set.is_muted(p.uid)
+    a.loudness(0, p, false, .None, true)
+    assert a.set.is_muted(p.uid) && a.set.share_of(p.uid) == (-20.0, false)
+    a.loudness(0, p, false, .None, true)
+    a.loudness(0, p, true, .Some(0.0), false)
+    assert a.set.loud.is_empty()
+}
+
+test "a name clicked again gives the pane to the picture, and another name shows its details" {
+    let a = scene()
+    a.act(.Watch { client: 2, kind: .Screen })
+    assert a.conns[0].pick == (Pick.Client { id: 2 }) && a.set.details
+    a.retell()
+    assert !a.set.details
+    a.tell()
+    assert a.set.details
+    // Over a match nothing is told of until it is asked for, and the screens keep what was chosen.
+    a.conns[0].membership(1, 275)
+    assert !a.told
+    a.retell()
+    assert a.told && a.set.details
+}
+
+test "choosing another game leaves the match first and then shows that game's menu" {
+    let a = scene()
+    a.prepared = true
+    a.conns[0].membership(1, 275)
+    open_title(mut a, 1)
+    assert a.conns[0].game_menu == PAUSE && a.orders.is_empty()
+    open_title(mut a, 0)
+    assert a.orders.len() == 1 && a.orders[0] is .Say { up: .Play { map: 65535, .. }, .. }
+    a.conns[0].membership(1, wire.NO_MAP)
+    assert a.conns[0].choosing && !a.conns[0].game_list && a.conns[0].title_index == 0 && a.conns[0].turn.is_none()
+}

@@ -394,7 +394,7 @@ priv fn CsEars.throws(mut r: CsEars, mut orders: Vec<audio.Order>, e: TfcEar, ol
 /// The bank and what this map is made of, before anything is heard in it.
 fn cs_ears_sync(mut a: App) needs { mac.Sys, gamerender.Metal } {
     let map = if a.live() { a.conns[a.at].arena } else { wire.NO_MAP }
-    if map == wire.NO_MAP || map/256 != 1 || !a.prepared || a.sound_muted || a.set.sounds == 0 { return }
+    if map == wire.NO_MAP || map/256 != 1 || !a.prepared || a.deaf { return }
     if !a.cs_ears.asked { a.cs_ears.asked = true; a.pack_queue.push(CS_BANK) }
     if a.cs_ears.map == map { return }
     let dir = "${pack_root(a.dir)}/Games/$map"

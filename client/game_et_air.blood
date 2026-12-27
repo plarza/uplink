@@ -122,7 +122,7 @@ fn EtAir.hear(mut a: EtAir, mut orders: Vec<audio.Order>, e: EtEar, frame: wire.
 /// Load the bank and the map on the way in, and fall silent on the way out.
 fn et_air_sync(mut a: App) needs { mac.Sys, gamerender.Metal } {
     let map = if a.live() { a.conns[a.at].arena } else { wire.NO_MAP }
-    let on = a.prepared && !a.sound_muted && a.set.sounds != 0 && map != wire.NO_MAP && map/256 == 2
+    let on = a.prepared && !a.deaf && map != wire.NO_MAP && map/256 == 2
     if !on {
         if !a.et_air.quiet { a.et_air = EtAir { asked: a.et_air.asked }; a.sounds.push(.Q3Loops { list: [] }) }
         return

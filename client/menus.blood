@@ -35,7 +35,7 @@ pub fn build(a: uplink.App, n: u64) -> Vec<kit.Item> {
         }
         1 => tidy([
             (true, kit.item("Mute Microphone", "Ctrl+Shift+M", "mic_off_s", .MicMute).ticked(a.mic_muted)),
-            (true, kit.item("Mute Sound", "Ctrl+Shift+D", "speaker_off_s", .SoundMute).ticked(a.sound_muted)),
+            (true, kit.item("Deafen", "Ctrl+Shift+D", "phones_off_s", .Deafen).ticked(a.deaf)),
             (true, kit.item("Away", "", "o_away", .Away).ticked(a.away)),
             (true, kit.rule()),
             (live, kit.item(if a.showing.contains(wire.Shown.Screen) { "Stop Sharing" } else { "Share Screen..." }, "Ctrl+Shift+S", "screen_s", .Screen)),
@@ -52,13 +52,20 @@ pub fn build(a: uplink.App, n: u64) -> Vec<kit.Item> {
             (live, kit.item("Find...", "Ctrl+F", "find", .Find)),
             (live && !a.conns[a.at].watching.is_empty(), kit.item(if a.apart { "Return Stream to Main Window" } else { "Pop Out Stream" }, "", "screen_s", .Theatre)),
             (live && a.conns[a.at].tab >= 2, kit.item("Close Chat", "Ctrl+W", "close", .CloseTab)),
-            (!live, kit.item("Find...", "", "", .None).when(false)),
+            (live && !a.conns[a.at].watching.is_empty() && !a.apart, kit.item("Details over Stream", "", "", .Details).ticked(a.set.details)),
+            (true, kit.rule()),
+            (true, kit.more("Appearance", "", looks(a))),
         ])
         3 => [kit.item("General...", "Alt+P", "", .Settings { page: 0 }), kit.item("Microphone...", "", "mic_s", .Settings { page: 1 }), kit.item("Sound...", "", "speaker_s", .Settings { page: 2 }), kit.item("Shortcuts...", "", "", .Settings { page: 3 })]
         _ => [kit.item("Icons and Shortcuts", "", "guide", .Guide), kit.item(if a.newer.is_empty() { "Check for Updates..." } else { "Restart to Install ${a.newer}" }, "", "update", if a.newer.is_empty() { .Update } else { .Restart }), kit.item("About Uplink", "", "logo", .About)]
     }
 }
 
+priv fn looks(a: uplink.App) -> Vec<kit.Item> {
+    let v: Vec<kit.Item> = []
+    for (name, theme) in [("Auto", uplink.Theme.Auto), ("Light", uplink.Theme.Light), ("Dark", uplink.Theme.Dark)] { v.push(kit.item(name, "", "", .Look { theme }).ticked(a.set.theme == theme)) }
+    v
+}
 /// The microphones or speakers there are, for choosing one.
 pub fn devices(a: uplink.App, mics: bool) -> Vec<kit.Item> {
     let now = if mics { a.set.mic.device.clone() } else { a.set.ears.device.clone() }
@@ -89,7 +96,7 @@ pub fn leaf(a: uplink.App, what: uplink.Pick) -> Vec<kit.Item> {
             if id == c.you {
                 return [
                     kit.item("Change Nickname...", "", "pencil", .Nick), kit.item("Set Picture...", "", "picture", .SetPicture), kit.rule(),
-                    kit.item("Mute Microphone", "", "mic_off_s", .MicMute).ticked(a.mic_muted), kit.item("Mute Sound", "", "speaker_off_s", .SoundMute).ticked(a.sound_muted), kit.item("Away", "", "o_away", .Away).ticked(a.away),
+                    kit.item("Mute Microphone", "", "mic_off_s", .MicMute).ticked(a.mic_muted), kit.item("Deafen", "", "phones_off_s", .Deafen).ticked(a.deaf), kit.item("Away", "", "o_away", .Away).ticked(a.away),
                 ]
             }
             let roles: Vec<kit.Item> = []

@@ -31,7 +31,7 @@ fn cs_room_open(mut a: App) {
 
 fn cs_room_sync(mut a: App) {
     if a.cs_room.emitters.is_empty() { return }
-    let map = if a.live() && !a.sound_muted && a.set.sounds != 0 && a.conns[a.at].arena/256 == 1 { a.conns[a.at].arena } else { wire.NO_MAP }
+    let map = if a.live() && !a.deaf && a.conns[a.at].arena/256 == 1 { a.conns[a.at].arena } else { wire.NO_MAP }
     let tick = if map == wire.NO_MAP { 0u32 } else { a.conns[a.at].snapshot.tick }
     if map == a.cs_room.map && tick == a.cs_room.tick { return }
     a.cs_room.map = map
