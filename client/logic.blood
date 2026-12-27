@@ -543,8 +543,8 @@ pub fn App.sound_news(mut a: App, n: audio.News) {
         .Level { db } => a.level = db
         .Speaks { conn, who, on } => if a.conn(conn) is .Some(i) { a.conns[i].talking.retain { t => t != who }; if on { a.conns[i].talking.push(who) } }
         .Problem { mic, why } => {
-            if mic { a.no_mic = if why.is_empty() { "" } else { "Microphone unavailable" }; a.tell_status() }
-            if !why.is_empty() && a.conns.len() > 0 { a.write(a.at, "wrong", if mic { "Microphone unavailable. Check access in System Settings > Privacy & Security > Microphone." } else { "Speakers unavailable" }, WRONG) }
+            if mic { a.no_mic = if why.is_empty() || why == audio.ASKING { why.clone() } else { "Microphone unavailable" }; a.wants_devices = true; a.tell_status() }
+            if !why.is_empty() && why != audio.ASKING && a.conns.len() > 0 { a.write(a.at, "wrong", if mic { "Microphone unavailable. Check access in System Settings > Privacy & Security > Microphone." } else { "Speakers unavailable" }, WRONG) }
         }
     }
 }

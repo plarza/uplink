@@ -131,6 +131,11 @@ pub shareable extern service Core {
     fn hurry(class: u32, rel: i32) -> i32 = "pthread_set_qos_class_self_np";
     fn this_thread() -> u32 = "mach_thread_self";
     fn promise(thread: u32, flavor: u32, @ptr rule: [u32], n: u32) -> i32 = "thread_policy_set";
+    @objc_class("AVCaptureDevice") fn c_capture() -> mac.Obj;
+    @objc("authorizationStatusForMediaType:") fn allowed(c: mac.Obj, kind: mac.Obj) -> i64;
+    @objc("requestAccessForMediaType:completionHandler:") fn ask(c: mac.Obj, kind: mac.Obj, done: mac.Obj);
+    @c_symbol("_NSConcreteGlobalBlock") fn block_kind() -> std.ffi.Ptr<u8>;
+    @c_symbol("uplink_mic_asked") fn f_asked() -> std.ffi.CFn<fn(u64, bool) -> ()>;
     @c_symbol("uplink_heard") fn f_heard() -> std.ffi.CFn<fn(u64, u64, u64, u32, u32, u64) -> i32>;
     @c_symbol("uplink_play") fn f_play() -> std.ffi.CFn<fn(u64, u64, u64, u32, u32, u64) -> i32>;
 }
@@ -199,6 +204,29 @@ fn pull_ring(r: std.sync.Shared<Ring>, mut x: Vec<f32>, n: u64, frames: u64) -> 
 fn address(sel: str, scope: str) -> Address { Address { sel: four(sel), scope: four(scope), el: 0 } }
 priv fn word(o: u32, a: Address) -> u32 needs { Core } { let n = Word { v: 4 }; let out: [u32; 1] = [0]; let _ = Core.get_words(o, a, 0, 0, mut n, mut out); out[0] }
 priv fn name_of(o: u32, sel: str) -> str needs { Core, mac.Sys } { let n = Word { v: 8 }; let out = mac.Out { raw: 0 }; if Core.get_obj(o, address(sel, "glob"), 0, 0, mut n, mut out) != 0 || out.raw == 0 { return "" }; let s = mac.read_text(mac.from_id(out.raw)); mac.Sys.release(mac.from_id(out.raw)); s }
+
+// ---- Leave to listen ----
+
+/// macOS answers nothing about a microphone while its question about it is on screen, and keeps whoever asked waiting.
+/// So until it is answered only the speakers are touched, through the one output that never looks at an input.
+priv const UNASKED: i64 = 0
+priv const ALLOWED: i64 = 3
+pub const ASKING: str = "Waiting for microphone access"
+priv fn allowed() -> i64 needs { Core, mac.Sys } { Core.allowed(Core.c_capture(), mac.text("soun")) }
+@c_fn("uplink_mic_asked")
+pub fn on_asked(block: u64, yes: bool) {}
+/// Has macOS ask, without waiting for the answer. The mixer looks for that itself.
+priv fn ask() needs { Core, mac.Sys, std.Unsafe } {
+    // A block as the compiler lays out one that holds nothing: its kind, its flags, what it calls, and its size.
+    let b = std.ffi.MutPtr.from_raw<u64>(Core.space(mac.size(6), mac.size(8)).raw())
+    b.write_at(0, Core.block_kind().raw())
+    b.write_at(1, 1 << 28)
+    b.write_at(2, Core.f_asked().raw())
+    b.write_at(3, b.raw() + 32)
+    b.write_at(5, 32)
+    Core.ask(Core.c_capture(), mac.text("soun"), mac.from_id(b.raw()))
+}
+
 /// Every device: its lasting name, its shown name, and whether it hears.
 pub fn devices() -> Vec<(str, str, bool)> needs { Core, mac.Sys } {
     let all = address("dev#", "glob")
@@ -207,11 +235,12 @@ pub fn devices() -> Vec<(str, str, bool)> needs { Core, mac.Sys } {
     let ids: Vec<u32> = Vec.filled((n.v / 4).to_u64(), 0u32)
     if ids.is_empty() || Core.get_words(1, all, 0, 0, mut n, mut ids) != 0 { return [] }
     let out: Vec<(str, str, bool)> = []
+    let known = allowed() != UNASKED
     for id in ids {
         let (uid, name) = (name_of(id, "uid "), name_of(id, "lnam"))
         // What voice processing makes for itself is not for choosing.
         if uid.is_empty() || name.starts_with("CADefaultDevice") || name.starts_with("VPAU") { continue }
-        for (scope, hears) in [("inpt", true), ("outp", false)] { let k = Word { v: 0 }; if Core.size_of(id, address("stm#", scope), 0, 0, mut k) == 0 && k.v > 0 { out.push((uid.clone(), name.clone(), hears)) } }
+        for (scope, hears) in [("inpt", true), ("outp", false)] { if hears && !known { continue }; let k = Word { v: 0 }; if Core.size_of(id, address("stm#", scope), 0, 0, mut k) == 0 && k.v > 0 { out.push((uid.clone(), name.clone(), hears)) } }
     }
     out
 }
@@ -247,7 +276,7 @@ priv fn unit(sub: str) -> Option<mac.Obj> needs { Core } {
 
 /// Opens what is needed: with voice processing one unit does both, otherwise each device has its own.
 priv fn open(want_mic: bool, cap: uplink.Capture, play: uplink.Playback, mic: std.sync.Shared<Ring>, ears: std.sync.Shared<Ring>, bell: mac.Obj) -> Result<Gear, str> needs { Core, mac.Sys, std.Unsafe } {
-    let g = Gear { units: [], boxes: [], hear: device_id(cap.device, true), say: device_id(play.device, false), voice: want_mic && cap.echo }
+    let g = Gear { units: [], boxes: [], hear: if want_mic { device_id(cap.device, true) } else { 0 }, say: device_id(play.device, false), voice: want_mic && cap.echo }
     let one = Word { v: 1 }
     let none = Word { v: 0 }
     let mono = Format { rate: 48000.0, id: four("lpcm"), flags: 9, packet: 4, per: 1, frame: 4, channels: 1, bits: 32, pad: 0 }
@@ -258,7 +287,7 @@ priv fn open(want_mic: bool, cap: uplink.Capture, play: uplink.Playback, mic: st
         made.push((u, true, true))
     } else {
         if want_mic { let .Some(u) = unit("ahal") else { return .Err("no microphone") }; made.push((u, true, false)) }
-        let .Some(u) = unit("ahal") else { shut(mut g); return .Err("no sound output") }
+        let .Some(u) = unit(if allowed() == UNASKED { "def " } else { "ahal" }) else { shut(mut g); return .Err("no sound output") }
         made.push((u, false, true))
     }
     for (u, hears, says) in made {
@@ -426,6 +455,8 @@ priv fn mixer(l: Lines, mic: std.sync.Shared<Ring>, ears: std.sync.Shared<Ring>,
     let mine: Vec<f32> = []
     let (state, again, retry): (u64, bool, u64) = (0, true, 0)
     let looked: u64 = 0
+    // Whether macOS lets the microphone be heard, whether it was made to ask, and what was last said about it.
+    let (may_hear, asked, barred): (i64, bool, str) = (if fake { ALLOWED } else { allowed() }, false, "")
     let ringing = false
     let ring_at: u64 = 0
     let frame: Vec<f32> = Vec.filled(voice.FRAME, 0.0f32)
@@ -538,7 +569,12 @@ priv fn mixer(l: Lines, mic: std.sync.Shared<Ring>, ears: std.sync.Shared<Ring>,
         // Opening the microphone starts the speakers over, so the sound the app opens with is let finish first.
         let opening = ui.pending.contains("startup") || ui.clips.view_of().any({ c => c.name == "startup" })
         let resting = muted && !testing && wire.since(now, muted_at) >= 16000 * MS
-        let want: u64 = if live && !resting && !opening { 2 } else if busy || wire.since(now, idle_from) < 2000 * MS { 1 } else { 0 }
+        let listen = live && !resting && !opening
+        if may_hear != ALLOWED && (listen || !barred.is_empty()) && wire.since(now, looked) > 1000 * MS { may_hear = allowed() }
+        if listen && may_hear == UNASKED && !asked { asked = true; ask() }
+        let why = if may_hear == ALLOWED { "" } else if !listen { barred.clone() } else if may_hear == UNASKED { ASKING } else { "not allowed" }
+        if why != barred { barred = why.clone(); stage.tell(.Sound { news: .Problem { mic: true, why } }) }
+        let want: u64 = if listen && may_hear == ALLOWED { 2 } else if busy || wire.since(now, idle_from) < 2000 * MS { 1 } else { 0 }
         if wire.since(now, looked) > 1000 * MS {
             looked = now
             // A headset plugged in or taken away, when the system's choice is followed.
